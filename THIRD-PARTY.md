@@ -36,10 +36,10 @@ cargo-about's own `--fail` lets several incomplete results through with a zero
 exit: a pinned clarification that no longer matches, a fetch that failed, and a
 crate's own licence text silently replaced by the generic one, with no
 copyright line. The script fails on all three. One fallback is accepted: the
-five macOS `objc2` crates - `block2`, `objc2`, `objc2-encode`,
-`objc2-foundation` and `objc2-core-bluetooth` - publish no licence text
-anywhere, only a note saying they are MIT, so they get the standard MIT text
-and their author's name.
+crates `packaging/third-party-notices.sh` names - among them the macOS `objc2`
+crates, such as `block2`, `objc2` and `objc2-core-bluetooth` - publish no
+licence text anywhere, only a note saying they are MIT, so they get the
+standard MIT text and their author's name.
 
 Every clarification in `about.toml` is pinned by SHA-256. When a dependency
 update changes one of those files, the script fails, and the checksum is
@@ -97,10 +97,11 @@ as one branch of an OR.
 | ICU4X - `icu_*`, `zerovec`, `yoke`, `tinystr` and their kin - via `parley` | Unicode-3.0 | The Unicode licence's notice, with the binary or in its documentation. Line breaking and bidi run on ICU's data, so this is linked, not only compiled against. |
 | `flagset` 0.4, via `datamatrix` | Apache-2.0 only | Its licence text, under section 4(a). There is no `NOTICE` file, and no copyright line to reproduce: the licence appendix is the unfilled template, and the only attribution is its author, Nathaniel McCallum. The first Apache-2.0-only dependency, admitted by name in `deny.toml`: it has no MIT or BSD branch, and Apache-2.0 is not on the allowlist. |
 
-Seven crates ship no licence file in their packages. For `bluez-async` and
+Some crates ship no licence file in their packages. For `bluez-async` and
 `bluez-generated`, on Linux, the text is fetched from upstream when the notices
-are generated. The five macOS `objc2` crates publish none anywhere, so theirs is
-the standard MIT text, with no copyright line to reproduce.
+are generated. The rest, the crates `packaging/third-party-notices.sh` names,
+publish none anywhere, so theirs is the standard MIT text, with no copyright
+line to reproduce.
 
 `siphasher`, via usvg, ships only a `COPYING` note naming its copyright
 holders - "The Rust Project Developers" and Frank Denis - and its two licences.
@@ -114,9 +115,10 @@ that licence asks nothing today.
 Three crates offer Zlib alone, and none asks anything of a binary: Zlib
 requires its notice only in a source distribution.
 
-- **`foldhash`** is compiled in, as `hashbrown`'s default hasher, which parley
-  and fontique ask for, and on Linux petgraph and tree_magic_mini, under
-  Slint's clipboard. `deny.toml` admits it by name.
+- **`foldhash`** is compiled in, as `hashbrown`'s default hasher, which parley,
+  fontique and Slint's `clru` ask for, and directly by `serde_json`'s
+  `preserve_order` and by `read-fonts` under skrifa 0.50. `deny.toml` admits it
+  by name.
 - **`slotmap`** is compiled in with the GUI, under Slint's `fontdb` and
   `taffy`, and is admitted by name with the rest of that stack (see below).
 - **`zlib-rs`** is an optional dependency of `flate2` that no feature enables.
@@ -127,7 +129,7 @@ requires its notice only in a source distribution.
 `relabel-render` imports raster and SVG artwork, so it ships `image` 0.25.10
 with its PNG, JPEG, BMP, GIF and WebP codecs - `png`, `zune-jpeg`, `gif`,
 `image-webp` and their kin - `base64` for the PNG a label embeds, and `resvg`
-and `usvg` 0.48 with `roxmltree`, `svgtypes`, `simplecss` and `kurbo`. Every
+and `usvg` 0.49 with `roxmltree`, `svgtypes`, `simplecss` and `kurbo`. Every
 one is MIT or offers MIT, so none needs more than the notice, and `cargo deny`
 passes with `deny.toml` unchanged.
 
@@ -146,18 +148,19 @@ binaries, is compiled but never called.
 ## File dialogs, and the file format's key order
 
 `relabel-gui` opens and saves labels through the platform's own file dialog,
-with `rfd` 0.17.2 on its default features. What that adds differs by platform:
-`rfd` and `pollster` 0.4 on Linux, `rfd` alone on Windows, and `rfd` and
-`dispatch2` 0.3 on macOS. `rfd` is MIT, `pollster` offers MIT in the older
-`Apache-2.0/MIT` spelling, which cargo-about reads as a choice, and `dispatch2`
-offers MIT beside Zlib and Apache-2.0. `rfd` carries two MIT notices, its own
-("Copyright (c) 2022 Bartłomiej Maryńczak") and one for the portal
-window-identifier code it took from ashpd ("Copyright (c) 2020 Bilal
-Elmoussaoui"), which sits deeper than cargo-about looks, so `about.toml` names
-both files. `dispatch2` publishes no licence text anywhere, so it joins the
-crates `packaging/third-party-notices.sh` accepts the canonical text for.
-rfd's `gtk3` feature stays off: it would bring nine C `-sys` crates and
-`target-lexicon`, whose licence `deny.toml` refuses.
+with `rfd` 0.18.0 on its default features. What that adds differs by platform:
+`rfd` and `pollster` 1.0 on Linux, `rfd` alone on Windows, and `rfd`,
+`dispatch2` 0.3 and `objc2-uniform-type-identifiers` 0.3 on macOS. `rfd` is
+MIT, `pollster` offers MIT beside Apache-2.0, and `dispatch2` and
+`objc2-uniform-type-identifiers` offer MIT beside Zlib and Apache-2.0. `rfd`
+carries two MIT notices, its own ("Copyright (c) 2022 Bartłomiej Maryńczak")
+and one for the portal window-identifier code it took from ashpd ("Copyright
+(c) 2020 Bilal Elmoussaoui"), which sits deeper than cargo-about looks, so
+`about.toml` names both files. `dispatch2` and `objc2-uniform-type-identifiers`
+publish no licence text anywhere, so they join the crates
+`packaging/third-party-notices.sh` accepts the canonical text for. rfd's `gtk3`
+feature stays off: it would bring nine C `-sys` crates and `target-lexicon`,
+whose licence `deny.toml` refuses.
 
 `relabel-render` turns on `serde_json`'s `preserve_order`, so the keys a later
 version wrote keep the order the file had them. That links `indexmap` 2.14
@@ -237,7 +240,8 @@ On Linux the GUI now links `libdbus-1` as well (see System libraries).
   It is also the one licence in the notice file that cargo-about cannot carry:
   a `LicenseRef` has no canonical text and a clarification does not give the
   tool one. `packaging/licenses/LicenseRef-Slint-Royalty-free-2.0.md` holds the
-  text, checked on every run against the copy each Slint crate ships, and
+  text, checked on every run against a pinned SHA-256 of the text Slint 1.19
+  ships, and against the slint crate's own copy when the cargo cache holds it, and
   `packaging/third-party-notices.sh` appends it the way it already appends the
   fonts' OFL.
 

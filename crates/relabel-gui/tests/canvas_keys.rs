@@ -173,7 +173,8 @@ fn control_z_reaches_the_canvas_from_a_focused_element() {
 
 /// A keyboard sends Ctrl+Shift+Z with the shifted character: winit's logical key
 /// keeps every modifier but Ctrl, so the text is "Z", and Slint's own shortcut
-/// table matches both cases for Redo for that reason (i-slint-core input.rs:991-996).
+/// table lower-cases the text before it matches Redo (i-slint-core
+/// input.rs:1175-1198).
 #[test]
 fn control_shift_z_as_a_keyboard_sends_it_redoes_on_the_canvas() {
     let (ui, canvas) = probe(reference_label());

@@ -834,6 +834,34 @@ fn trailing_whitespace_is_not_overhang() {
     assert!(!local.clip.is_clipped(), "{:?}", local.clip);
 }
 
+/// Spaces at the end of a line draw nothing and take no room: centred and
+/// end-aligned text sits where it would without them, and a line of nothing
+/// but spaces is not reported as text that does not fit.
+#[test]
+fn trailing_spaces_neither_move_aligned_text_nor_clip() {
+    let f = frame(20, 0, 200, 40);
+    let ink = |s: &str, align: TextAlign| {
+        let mut e = text_el(1, s, 20.0, f);
+        e.align = align;
+        let (g, r) = render(vec![Element::Text(e)]);
+        assert!(r.is_clean(), "{s:?}: {r:?}");
+        g.threshold(128)
+    };
+    for align in [TextAlign::Start, TextAlign::Center, TextAlign::End] {
+        let bare = ink("AB", align.clone());
+        assert_eq!(ink("AB   ", align.clone()), bare, "{align:?}");
+        let two = ink("AB\nCD", align.clone());
+        assert_eq!(ink("AB   \nCD", align.clone()), two, "{align:?}");
+    }
+    let (_, r) = render(vec![Element::Text(text_el(
+        1,
+        "AB\n   ",
+        20.0,
+        frame(20, 0, 200, 28),
+    ))]);
+    assert!(r.is_clean(), "{r:?}");
+}
+
 /// Cutting text at its frame changes nothing inside the frame: tiny-skia's
 /// clipper, which moves dots near a mask's edge, never runs on text.
 #[test]

@@ -206,7 +206,7 @@ fn an_element_hanging_off_the_top_gives_the_view_room_down_and_the_wheel_keeps_t
 }
 
 /// The toolkit's scroll event does not say whether travel came from a wheel or a
-/// trackpad (i-slint-backend-winit event_loop.rs:401-421), so a slow swipe straight
+/// trackpad (i-slint-backend-winit winitwindowadapter.rs:1710-1725), so a slow swipe straight
 /// down is turned as a wheel is, and its fractions are kept across.
 #[test]
 fn slow_trackpad_travel_straight_down_over_a_label_with_no_room_down_pans_across_by_the_distance_it_covered()

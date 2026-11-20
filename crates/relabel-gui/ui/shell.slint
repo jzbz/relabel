@@ -13,9 +13,12 @@ import { ElRow, InsSlot, Tool, Grips, SizePreset, IssueRow, ChoiceRow } from "ty
 // and a 12 px bar, rounded up for other fonts. Tall enough for the tallest kind's
 // pane beside a two-line status line, plus the File bar's row, 28 px and 8 px of
 // spacing, so the view keeps the 709 × 525 the view tests are stated against.
+// The status line's lines are as tall as the face Slint takes for system-ui,
+// which from Slint 1.19 it asks for before sans-serif: 672 is for two lines of
+// 15 px, as Adwaita Sans gives; it was 676 for Noto Sans's 17.
 export global DefaultWindow {
     out property <length> width: 1200px;
-    out property <length> height: 676px;
+    out property <length> height: 672px;
 }
 
 // The two panes, the keys that move between them, the view round the canvas, and
@@ -383,8 +386,9 @@ export component Designer {
                 //
                 // Both cases of the letter: a keyboard delivers Ctrl+Shift+Z with
                 // the shifted character, because winit's logical key keeps every
-                // modifier but Ctrl, and Slint's own shortcut table matches "z" |
-                // "Z" for Redo for that reason (i-slint-core input.rs:991-996).
+                // modifier but Ctrl, and Slint's own shortcut table lower-cases the
+                // text before it matches "z" for Redo (i-slint-core
+                // input.rs:1175-1198).
                 // Missed here, the key reaches a field's own text-level redo
                 // instead of the document's.
                 if (event.modifiers.control && (event.text == "z" || event.text == "Z")) {

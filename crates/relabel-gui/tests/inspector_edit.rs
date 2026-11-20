@@ -560,7 +560,8 @@ fn undoing_a_field_commit_made_during_a_drag_walks_back_through_states_that_exis
 
 /// Ctrl+Shift+Z as a real window delivers it: winit's `logical_key` is affected by
 /// every modifier except Ctrl (winit-0.30.13/src/event.rs:557), so the text is "Z",
-/// which Slint's own shortcut table expects for Redo (i-slint-core-1.17.1/input.rs:994).
+/// which Slint's own shortcut table lower-cases before it matches Redo (i-slint-core
+/// input.rs:1175-1198).
 #[test]
 fn ctrl_shift_z_from_inside_a_field_redoes_the_document_as_a_window_delivers_it() {
     let (ui, canvas) = probe(near_label());

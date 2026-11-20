@@ -45,7 +45,7 @@ use std::rc::Rc;
 pub const STEPS: [u32; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
 
 /// Logical pixels of wheel travel per zoom step: one notch, which the winit backend
-/// reports as a sixty-pixel line (i-slint-backend-winit event_loop.rs:401-421).
+/// reports as a sixty-pixel line (i-slint-backend-winit winitwindowadapter.rs:1710-1725).
 pub const NOTCH: f32 = 60.0;
 
 /// Device pixels of canvas every pan keeps in view on each axis. Two rather than
@@ -358,7 +358,7 @@ pub fn room_axis(scene_lo: i64, scene_len: i64, canvas_len: i64, view: i64) -> b
 /// modifiers and nothing else (i-slint-common builtin_structs.rs:65-75), `TouchArea`
 /// drops the phase (i-slint-core items/input_items.rs:193-197), and a wheel's lines and
 /// a trackpad's pixels arrive as the same logical pixels (i-slint-backend-winit
-/// event_loop.rs:401-421). So a trackpad swipe with nothing across is turned too. Either
+/// winitwindowadapter.rs:1710-1725). So a trackpad swipe with nothing across is turned too. Either
 /// sign of zero counts as nothing across: the scroll handler's own negation
 /// (shell.slint's `-e.delta-x`) makes the +0.0 of a wheel's absent axis a -0.0.
 ///

@@ -75,6 +75,7 @@ exceptions = [
     # --- everything below predates the GUI ---
     # Via datamatrix, for DataMatrix symbols. No NOTICE file.
     { crate = "flagset", allow = ["Apache-2.0"] },
-    # Via hashbrown's default hasher, which parley and fontique ask for.
+    # Via hashbrown's default hasher, which parley and fontique ask for, and
+    # directly via serde_json's preserve_order and read-fonts.
     { crate = "foldhash", allow = ["Zlib"] },
 ]

@@ -1,6 +1,6 @@
 //! SVG artwork, rendered to dots by resvg - at import, and only then.
 //!
-//! resvg 0.48 was built for SVG someone chose to open, and its defaults show
+//! resvg 0.49 was built for SVG someone chose to open, and its defaults show
 //! it: it reads any local file an `<image>` names, relative to the working
 //! directory when no resource directory is set; it sizes a pattern tile from
 //! the file with no cap, so a few hundred bytes can abort the process; and it

@@ -50,9 +50,9 @@ pub struct Face {
 /// its globs case-sensitively, and a camera writes `.JPG`. The decode sniffs the
 /// bytes and never trusts a name, so a filter can hide a file but never let a bad
 /// one through; "All files" is there for artwork saved under the wrong extension.
-/// It shows a file with no extension only through the portal: rfd 0.17.2 passes
-/// `*` to the portal as it is, but writes every extension as `*.{ext}` for zenity,
-/// and the `*.*` that makes there matches no such file.
+/// It shows a file with no extension through the portal and, from rfd 0.18,
+/// through zenity too: rfd passes `*` to both as it is, where 0.17 wrote `*.*` for
+/// zenity, which matches no such file.
 const IMAGES: &[&str] = &[
     "png", "PNG", "jpg", "JPG", "jpeg", "JPEG", "gif", "GIF", "bmp", "BMP", "webp", "WEBP", "svg",
     "SVG",
@@ -133,7 +133,7 @@ pub const NO_DIALOG_WITHIN: Duration = Duration::from_millis(150);
 /// (i-slint-core future.rs:60-86); on macOS it builds the sheet on the first poll,
 /// which is on the main thread. The blocking API would stop the window drawing,
 /// and on Linux waits for the portal with no timeout at all (rfd
-/// portal/mod.rs:129-144).
+/// portal/mod.rs:119-143).
 pub struct NativeChooser<H: slint::ComponentHandle + 'static> {
     window: slint::Weak<H>,
 }
@@ -161,7 +161,12 @@ impl<H: slint::ComponentHandle + 'static> Chooser for NativeChooser<H> {
         for (filter, extensions) in filters {
             dialog = dialog.add_filter(filter, extensions);
         }
-        if let Some(folder) = folder {
+        // Only a folder that is still there: rfd 0.18 starts zenity with it as the
+        // working directory (rfd zenity.rs:69-71), so a folder that has gone away
+        // stops zenity starting at all, and Open, Save as and Add image would all
+        // read as no dialog until it came back. Without one, the dialog starts
+        // where it would with no folder asked for.
+        if let Some(folder) = folder.filter(|f| f.is_dir()) {
             dialog = dialog.set_directory(folder);
         }
         if let Some(name) = name {
@@ -172,7 +177,7 @@ impl<H: slint::ComponentHandle + 'static> Chooser for NativeChooser<H> {
         }
         // Read now, while the window is on screen: rfd takes the raw handle when it
         // is set, and a handle that cannot be read leaves the dialog with no parent
-        // rather than failing (rfd file_dialog.rs:96-102).
+        // rather than failing (rfd file_dialog.rs:101-107).
         let dialog = dialog.set_parent(&host.window().window_handle());
         slint::spawn_local(async move {
             let chosen = if save {

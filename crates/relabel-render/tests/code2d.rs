@@ -533,15 +533,13 @@ fn rendered_datamatrix_symbols_decode_back_to_their_data() {
     }
 }
 
-/// Beyond Latin-1 the symbol carries a UTF-8 ECI, and rxing cannot check this
-/// case. Its Base256 decoding appends the bytes as UTF-8 text behind a second
-/// ECI of its own (`ECIStringBuilder::append_string`), so it returns the text
-/// mis-decoded and twice; upstream ZXing appends the raw bytes instead.
-///
-/// So the ECI is checked against the standard's own arithmetic, and the
-/// rendered symbol is read back through the encoding crate's decoder - which
-/// proves the drawing, not the encoder. Whether a given handheld scanner
-/// honours the ECI is not known.
+/// Beyond Latin-1 the symbol carries a UTF-8 ECI. The ECI is checked against
+/// the standard's own arithmetic, and the rendered symbol is read back twice:
+/// through the encoding crate's decoder, which proves the drawing, not the
+/// encoder, and through rxing, which shares no code with it. rxing reads this
+/// case from 0.9.4, whose Base256 decoding appends the raw bytes as upstream
+/// ZXing does; 0.9.3 returned the text mis-decoded and twice. Whether a given
+/// handheld scanner honours the ECI is not known.
 #[test]
 fn text_beyond_latin1_carries_a_utf8_eci() {
     let data = "€5 日本";
@@ -569,13 +567,7 @@ fn text_beyond_latin1_carries_a_utf8_eci() {
     let n = sym.data_codewords().len();
     assert_eq!(datamatrix::data::decode_str(&codewords[..n]).unwrap(), data);
 
-    // rxing's present answer, pinned so that a fixed rxing is noticed and
-    // made the check here instead.
-    assert_ne!(
-        read_dm(&p).as_deref(),
-        Ok(data),
-        "rxing now reads UTF-8 ECI data correctly; use it for this test"
-    );
+    assert_eq!(read_dm(&p).as_deref(), Ok(data));
 }
 
 #[test]

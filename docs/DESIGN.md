@@ -16,7 +16,7 @@ Conventions are taken from [rPGP](https://github.com/jzbz/rpgp) — the author's
 Slint + Rust OpenPGP manager, referred to throughout as *rpgp* — deliberately
 and without variation:
 
-- Cargo workspace, `resolver = "3"`, `edition = "2024"`, `license = "MIT"`, an explicit `rust-version` floor that reflects what cargo will actually enforce (Slint 1.17 declares 1.92 throughout its tree, so 1.92).
+- Cargo workspace, `resolver = "3"`, `edition = "2024"`, `license = "MIT"`, an explicit `rust-version` at the latest stable Rust, 1.100, so the MSRV-aware resolver holds no dependency back (the highest any dependency declares is Slint 1.19's 1.95).
 - Core crates carry no GUI types. No `slint::` type reaches the protocol layer and no protocol type with a Slint dependency reaches a callback signature.
 - `[workspace.dependencies]` entries are commented with *why the feature set is what it is*, not with what the crate does.
 - Pure Rust where it is achievable, and an explicit "what is **not** pure Rust" table in the README where it is not.
@@ -384,7 +384,7 @@ Four crates plus a development CLI. rpgp's core/gui split, extended where a boun
 
 ```
 relabel/
-├─ Cargo.toml                 workspace, resolver 3, edition 2024, rust-version 1.92
+├─ Cargo.toml                 workspace, resolver 3, edition 2024, rust-version 1.100
 ├─ crates/
 │  ├─ relabel-proto/          bytes in, bytes out. No I/O, no async, no GUI.
 │  ├─ relabel-render/         document model → 1-bit plane. No printer, no I/O.
@@ -575,21 +575,21 @@ The job engine owns retries, the deadline, the copies/pages fallback for D110-cl
 | `futures-util` | 0.3 | | Notification streams. |
 | `serialport` | 4.10 | `default-features = false` | USB CDC, and Bluetooth Classic for free on Windows/macOS via OS-created serial nodes. Default `libudev` links C libudev on Linux; dropping it costs only USB VID/PID metadata in enumeration, which no NIIMBOT publishes anyway. **MPL-2.0** — file-level copyleft, fine to link from MIT, recorded in `THIRD-PARTY.md`. |
 | `socket2` | 0.6 | *(Linux, deferred)* | Only if a Classic-only model turns up; raw RFCOMM channel 1. |
-| `slint` | 1.18.1 | `default-features = false` + `std`, `compat-1-2`, `accessibility`, `backend-winit`, `renderer-femtovg-wgpu`, `renderer-software`, `unstable-wgpu-29` | Identical to rpgp, for identical reasons: `backend-default` compiles in Qt whenever `qmake` is on PATH and then prefers it at runtime, and `renderer-femtovg` is OpenGL, deprecated on macOS. |
-| `slint-build` | 1.18.1 | | Build dependency. |
-| `tiny-skia` | 0.12 | | Pure-Rust 2D rasteriser, BSD-3-Clause, no C. **Already compiled** in a Slint 1.18 build via resvg → usvg, so it costs zero new crates. |
-| `parley` | **0.11.1** | | Shaping, line breaking and font fallback. The same 0.11.1 Slint 1.18 compiles, so the graph holds one copy of parley, parley_data, fontique and harfrust, and wherever Slint is built alongside, its system-font backends, `complex-scripts` and `accesskit` reach relabel-render's copy; relabel-render asks none of them (see `Cargo.toml`). Re-exports fontique, so no separate dependency. |
-| `skrifa` | **0.47** | | Glyph outlines into `tiny_skia::PathBuilder` via `OutlinePen`. Newer than the 0.44 Slint 1.18, parley 0.11 and swash share, so the graph holds two copies; no skrifa type crosses the parley boundary. |
+| `slint` | 1.19.0 | `default-features = false` + `std`, `compat-1-2`, `accessibility`, `backend-winit`, `renderer-software`, `raw-window-handle-06` | As rpgp, for the same reasons: `backend-default` compiles in Qt whenever `qmake` is on PATH and then prefers it at runtime, and `renderer-femtovg` is OpenGL, deprecated on macOS. Unlike rpgp, no femtovg at all: the canvas is a nearest-neighbour blit the software renderer draws on whole device pixels, and leaving it out keeps six Apache-2.0-only OpenGL crates out of the licence exceptions. `raw-window-handle-06` is only for `Window::window_handle()`, which rfd's `set_parent` takes. |
+| `slint-build` | 1.19.0 | | Build dependency. |
+| `tiny-skia` | 0.12 | | Pure-Rust 2D rasteriser, BSD-3-Clause, no C. **Already compiled** in a Slint 1.19 build via resvg → usvg, so it costs zero new crates. |
+| `parley` | **0.12.0** | | Shaping, line breaking and font fallback. The same 0.12 Slint 1.19 compiles, so the graph holds one copy of parley, parley_engine, parley_data, fontique and harfrust, and wherever Slint is built alongside, its system-font backends, `complex-scripts` and `bytemuck` reach relabel-render's copy; relabel-render asks none of them (see `Cargo.toml`). Re-exports fontique, so no separate dependency. |
+| `skrifa` | **0.50** | | Glyph outlines into `tiny_skia::PathBuilder` via `OutlinePen`. Newer than the 0.44 Slint 1.19, parley 0.12, swash and usvg share, so the graph holds two copies; no skrifa type crosses the parley boundary. |
 | `image` | 0.25.10 | `default-features = false`, `png`, `jpeg`, `bmp`, `gif`, `webp` | Import of user artwork, decoded once and stored as a grey PNG. Not for dithering: `imageops::colorops::dither` panics on anything narrower than two pixels (RENDER-DESIGN §4.7). Pure Rust for every one of these — only `avif-native` drags in libdav1d; `webp` is `image-webp`, pure Rust. |
-| `resvg` | 0.48.1 | `default-features = false` | SVG artwork, rendered at import only. Slint 1.18 compiles the same 0.48.1 for `@image-url`, so there is one copy, and in the GUI build Slint's `text`, `raster-images` and `svgz` are on in it. relabel-render asks for none of them and reaches none: SVG text is refused by name, no image is loaded, and usvg is handed a parsed document. Built alone it leaves `text` and `raster-images`, whose decoders ignore `image`'s limits, off; `roxmltree` comes with usvg regardless. |
+| `resvg` | 0.49.0 | `default-features = false` | SVG artwork, rendered at import only. Slint 1.19 compiles the same 0.49.0 for `@image-url`, so there is one copy, and in the GUI build Slint's `text`, `raster-images` and `svgz` are on in it. relabel-render asks for none of them and reaches none: SVG text is refused by name, no image is loaded, and usvg is handed a parsed document. Built alone it leaves `text` and `raster-images`, whose decoders ignore `image`'s limits, off; `roxmltree` comes with usvg regardless. |
 | `barcoders` | 2.0 | | Code128 A/B/C, EAN-13/8, UPC-A, Code39, Code93, Code11, ITF/STF, Codabar. `encode()` returns a `Vec<u8>` of raw 0/1 modules with no rendering attached — exactly what a device-pixel blitter wants. Low activity but not abandoned. |
-| `qrcode` | 0.14 | `default-features = false` | Zero transitive dependencies with defaults off. Its defaults pull `image`, `svg`, `pic`, `eps`, none of which we want. |
+| `qrcode` | 0.15 | `default-features = false` | Zero transitive dependencies with defaults off. Its defaults pull `image`, `svg`, `pic`, `eps` and `std`, none of which we want. |
 | `serde` | 1 | `derive` | The `.relabel` label document. |
 | `serde_json` | 1 | | Document format, and the `devices.json` parse in `build.rs`. |
 | `dirs` | 7 | *(deferred)* | Config, saved printers, recent labels. Deferred to the slice that adds settings or recent files: until then a file dialog starts in the current file's folder or at the platform's own default. Take 7.0.0 then, which fixes the Windows `preference_dir` trap RENDER-DESIGN §2.4 records for 6, and admit the MPL-2.0 `option-ext` it brings through `dirs-sys`, which `deny.toml` refuses today. |
-| `rfd` | 0.17.2 | defaults (`xdg-portal`, `wayland`) | File dialogs: the xdg-desktop-portal on Linux, IFileDialog on Windows, a sheet on macOS. Nothing is compiled from C: on Linux it loads libdbus-1 with `dlopen` at run time and runs zenity when there is no portal. `gtk3` stays off, for its nine C `-sys` crates and a licence `deny.toml` refuses. Only the async API, inside `slint::spawn_local`, parented through Slint's `raw-window-handle-06`. |
+| `rfd` | 0.18.0 | defaults (`xdg-portal`, `wayland`) | File dialogs: the xdg-desktop-portal on Linux, IFileDialog on Windows, a sheet on macOS. Nothing is compiled from C: on Linux it loads libdbus-1 with `dlopen` at run time and runs zenity when there is no portal. `gtk3` stays off, for its nine C `-sys` crates and a licence `deny.toml` refuses. Only the async API, inside `slint::spawn_local`, parented through Slint's `raw-window-handle-06`. |
 | `open` | 5 | | Hands a URL to `xdg-open` / `open`. |
-| `arboard` | 3 | `default-features = false`, `wayland-data-control` | Slint exposes no clipboard API. |
+| `arboard` | 3 | *(deferred)* | For the Protocol Log pane's copy-to-clipboard, not built yet; Slint exposes no clipboard API. No manifest names it today: the arboard in `Cargo.lock` is Slint 1.19's winit backend's, which uses it on X11, Windows and macOS and smithay-clipboard on Wayland. |
 | `yeslogic-fontconfig-sys` | 6 | `dlopen`, Linux/FreeBSD only | **Not used directly.** Named so feature unification turns `dlopen` on for fontique's copy, which removes the build-time `pkg_config::find_library("fontconfig").unwrap()` from the whole graph. The top-level `slint` crate re-exports no feature that does this, so a direct target-conditional dependency is the only manifest-level route. |
 | `winresource` | 0.1 | Windows build dep | Icon, version info and a DPI-aware manifest in the `.exe`; without it the resource section is empty. |
 | `libfuzzer-sys` / `arbitrary` | — | `fuzz/`, not a workspace member | Decoder fuzzing. |
@@ -619,7 +619,7 @@ Verified end to end by a working proof of concept that renders a 384×320 B21 la
 
 ```
 Label (document)
-  → parley 0.11 layout  →  skrifa 0.47 outlines  →  tiny_skia::PathBuilder
+  → parley 0.12 layout  →  skrifa 0.50 outlines  →  tiny_skia::PathBuilder
   → barcoders / qrcode  →  fill_rect at integer module size, anti_alias = false
   → image / resvg       →  scaled blit
   = tiny_skia::Pixmap (premultiplied RGBA)
@@ -865,5 +865,5 @@ Every place the research disagreed with itself, and what relabel does. Kept toge
 | 16 | `PrinterCheckLine 0x86` — client-sent or printer-sent? | Both exist. Client-sent every 200 rows on B21_V1/B21_L2B only; printer-sent `0xD3` is an unsolicited received-row count that relabel logs and, later, may use as a genuine drop check. |
 | 17 | Heartbeat layout by length or by model id? | By length, as niimbluelib does — but every flag it yields is display-only, never a gate. |
 | 18 | Advanced2 charge: enum or percent? Flag polarity? Temp units? | Unresolved. Displayed with hedged labels; never blocks a print. |
-| 19 | Which Slint text-stack crates come from `default`? | `parley 0.10`, `fontique 0.10`, `skrifa 0.42`, `harfrust 0.8` do. `swash`, `zeno` and the second `skrifa 0.44` arrive via the software renderer, femtovg and the compiler — not via `shared-parley`. Pin parley/skrifa regardless; that is what unification requires. Since Slint 1.18, relabel-render's parley 0.11.1 is Slint's own again; its skrifa 0.47 is not. See `Cargo.toml`. |
+| 19 | Which Slint text-stack crates come from `default`? | `parley 0.10`, `fontique 0.10`, `skrifa 0.42`, `harfrust 0.8` do. `swash`, `zeno` and the second `skrifa 0.44` arrive via the software renderer, femtovg and the compiler — not via `shared-parley`. Pin parley/skrifa regardless; that is what unification requires. Since Slint 1.18, relabel-render's parley is Slint's own again, 0.12 with Slint 1.19; its skrifa 0.50 is not. See `Cargo.toml`. |
 | 20 | Can `niimprint-rs` be reused? | No. It does not compile on macOS or Windows at all, and its single print flow matches no niimbluelib task. Write `relabel-proto` from scratch. |

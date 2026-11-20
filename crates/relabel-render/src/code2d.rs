@@ -15,7 +15,7 @@
 //!
 //! # Fences around both encoders
 //!
-//! `qrcode` 0.14.1 needs two. A Micro QR version handed to `with_version` can
+//! `qrcode` 0.15.0 needs two. A Micro QR version handed to `with_version` can
 //! underflow and panic, in release builds too, so the document cannot express
 //! one and a test keeps this crate from naming one. And its segmenter takes
 //! UTF-8 for Shift JIS often enough to matter, so [`qr`] builds each symbol
@@ -551,7 +551,7 @@ mod grid_tests {
         }
     }
 
-    /// Micro QR must stay unreachable: in `qrcode` 0.14.1 a Micro version can
+    /// Micro QR must stay unreachable: in `qrcode` 0.15.0 a Micro version can
     /// underflow and panic, in release builds too. The document cannot express
     /// one; this keeps the code from naming one, in every source file under
     /// `src/` - found by walking the directory, so a new module cannot be

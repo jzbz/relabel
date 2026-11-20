@@ -71,6 +71,14 @@ fn key(ui: &InsProbe, k: Key) {
     settle();
 }
 
+/// Tab, and time for the scroll it starts to end: Slint brings the item taking
+/// the keyboard into view with an animated scroll (i-slint-core
+/// window.rs:1644-1648), which mock time moves only when told.
+fn tab(ui: &InsProbe) {
+    press(ui.window(), Key::Tab, false, false);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+}
+
 fn ctrl(ui: &InsProbe, k: &str) {
     press(ui.window(), k, false, true);
     settle();
@@ -307,11 +315,11 @@ fn in_a_short_window_the_pane_ends_above_the_status_line() {
         // Tab is back on Close.
         key(&ui, Key::Home);
         for _ in 0..5 {
-            key(&ui, Key::Tab);
+            tab(&ui);
         }
         assert!(!shown("Trademark"), "{height}: five lines in");
         assert!(shown("Third-party notices"), "{height}: the fifth line");
-        key(&ui, Key::Tab);
+        tab(&ui);
         assert!(shown("Trademark"), "{height}: Tab reached the last line");
         key(&ui, Key::Tab);
         key(&ui, Key::Return);
@@ -341,7 +349,7 @@ fn in_a_very_short_window_the_pane_still_ends_above_the_status_line() {
         shorten(&ui, 960.0, height);
         // In the shortest window the canvas, which has the keyboard, is laid out
         // to nothing, and Slint takes the keyboard from an element out of view
-        // before it delivers a key (i-slint-core window.rs:1306-1310), so F1
+        // before it delivers a key (i-slint-core window.rs:1429-1434), so F1
         // reaches nothing there; the File bar button still opens the pane.
         if height < 160.0 {
             activate(&ui, PANE);
@@ -432,7 +440,7 @@ fn in_a_very_short_window_the_pane_still_ends_above_the_status_line() {
         // Tab: the six lines, then the widget, brought into view; Close is the
         // next stop.
         for _ in 0..7 {
-            key(&ui, Key::Tab);
+            tab(&ui);
         }
         if seen >= 0 {
             assert!(

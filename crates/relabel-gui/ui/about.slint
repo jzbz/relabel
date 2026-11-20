@@ -5,8 +5,8 @@ import { AboutSlint, Button, Palette } from "std-widgets.slint";
 // while its lines do not all fit, or while everything above Close scrolls: Slint
 // marks a line a Flickable has scrolled
 // wholly away as hidden to a screen reader (i-slint-backend-winit
-// accesskit.rs:761-763), and Tab reaches it there and scrolls it into view
-// (i-slint-core window.rs:1528-1531), as the print pane's issue rows are
+// accesskit.rs:776-778), and Tab reaches it there and scrolls it into view
+// (i-slint-core window.rs:1644-1648), as the print pane's issue rows are
 // reached. The FocusScope is the whole line, so the scroll reveals all of it, and
 // takes no click, so the pointer reaches the scroll beneath.
 component AboutLine inherits Rectangle {
@@ -58,8 +58,8 @@ component AboutLine inherits Rectangle {
 // A popup in the file popups' one place, for their reasons (files.slint): no-auto-
 // close, so a click elsewhere reaches nothing and no chord acts on the document
 // behind it; Escape closes it through its own FocusScope; Tab goes round inside
-// it; and the handler that ends it closes it before it calls out. Slint 1.18 has no
-// dialog role (i-slint-common enums.rs:466-531), so it is a group box named for
+// it; and the handler that ends it closes it before it calls out. Slint 1.19 has no
+// dialog role (i-slint-common enums.rs:467-535), so it is a group box named for
 // what it is.
 export component AboutPane inherits PopupWindow {
     in property <string> version;

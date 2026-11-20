@@ -353,6 +353,14 @@ impl TextEngine {
         b.push_default(StyleProperty::FontWidth(FontWidth::CONDENSED));
         b.push_default(generic);
         b.push_default(StyleProperty::FontWeight(weight));
+        // parley 0.12 defaults to Preserve, under which spaces at the end of a
+        // line hang only as far as they overflow it, so `align` would place
+        // fitting trailing spaces as if they were ink. PreserveBreaks makes
+        // them always hang, as 0.11 did; the builder collapses nothing either
+        // way, and this property only decides the hanging.
+        b.push_default(StyleProperty::WhiteSpaceCollapse(
+            parley::WhiteSpaceCollapse::PreserveBreaks,
+        ));
         let mut layout: Layout<()> = b.build(text);
         layout.break_all_lines(Some(width));
         layout.align(alignment, AlignmentOptions::default());
@@ -459,7 +467,7 @@ impl TextEngine {
                 let raw_coords = r.normalized_coords();
                 let coords: Vec<NormalizedCoord> = raw_coords
                     .iter()
-                    .map(|&c| NormalizedCoord::from_bits(c))
+                    .map(|&c| NormalizedCoord::from_bits(c.to_bits()))
                     .collect();
                 let outlines = fref.outline_glyphs();
                 let size = Size::new(r.font_size());
@@ -467,7 +475,7 @@ impl TextEngine {
                     data.as_ptr() as usize,
                     font.index,
                     r.font_size().to_bits(),
-                    raw_coords.to_vec(),
+                    raw_coords.iter().map(|c| c.to_bits()).collect(),
                 );
                 let hint = match raster {
                     GlyphRaster::Hinted => {
@@ -580,11 +588,11 @@ impl TextEngine {
                 whole = whole.saturating_add(1);
             }
             top = bottom;
-            widest = widest.max(m.advance - m.trailing_whitespace);
+            widest = widest.max(m.advance - m.hanging_advance);
             // Both tests are needed: the empty line after a final newline has
             // no glyph run but a positive advance, and spaces wrapped onto a
             // line of their own are a glyph run with nothing but whitespace.
-            let drawn = m.advance - m.trailing_whitespace > 0.0
+            let drawn = m.advance - m.hanging_advance > 0.0
                 && line
                     .items()
                     .any(|i| matches!(i, PositionedLayoutItem::GlyphRun(_)));

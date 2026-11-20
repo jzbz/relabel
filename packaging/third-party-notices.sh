@@ -87,6 +87,7 @@ no_text='block2|objc2|objc2-encode|objc2-foundation|objc2-core-bluetooth'
 no_text="$no_text|objc-sys|objc2-app-kit|objc2-cloud-kit|objc2-core-data"
 no_text="$no_text|objc2-core-foundation|objc2-core-graphics|objc2-core-image"
 no_text="$no_text|objc2-core-text|objc2-core-video|objc2-quartz-core|dispatch"
+no_text="$no_text|objc2-uniform-type-identifiers"
 no_text="$no_text|dispatch2"
 no_text="$no_text|accesskit|accesskit_atspi_common|accesskit_consumer"
 no_text="$no_text|accesskit_macos|accesskit_unix|accesskit_windows|accesskit_winit"
@@ -105,15 +106,16 @@ fi
 # Slint's licence, which cargo-about cannot carry: a LicenseRef has no
 # canonical text, and a clarification does not give one to a licence the tool
 # has never heard of. The text lives in the repository rather than being read
-# out of a cargo cache at release time, and is checked here against the copy
-# every Slint crate ships, so it cannot quietly go stale.
+# out of a cargo cache at release time. It is checked here against the hash
+# of the text Slint 1.19 ships and, when the cargo cache holds the slint 1.19
+# crate, against that crate's copy; the loop checks nothing when it does not.
 slint_text="$root/packaging/licenses/LicenseRef-Slint-Royalty-free-2.0.md"
 slint_sha=5167f5056e850419106ab6265efbdca7cba4d99c849d1445ca0bbf6a1e2315fe
 if [ "$(sha256sum "$slint_text" | cut -d' ' -f1)" != "$slint_sha" ]; then
-    echo "$slint_text is not the text Slint 1.18 ships; nothing was written to $out" >&2
+    echo "$slint_text is not the text Slint 1.19 ships; nothing was written to $out" >&2
     exit 1
 fi
-for src in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/slint-1.18.*/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md; do
+for src in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/slint-1.19.*/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md; do
     [ -f "$src" ] || continue
     if ! cmp -s "$src" "$slint_text"; then
         echo "$slint_text differs from $src; nothing was written to $out" >&2
@@ -130,7 +132,7 @@ done
     for c in slint slint-macros i-slint-common i-slint-compiler i-slint-core \
         i-slint-core-macros i-slint-backend-selector i-slint-backend-winit \
         i-slint-renderer-software; do
-        echo "  - $c 1.18.1 <https://github.com/slint-ui/slint>"
+        echo "  - $c 1.19.0 <https://github.com/slint-ui/slint>"
     done
     echo "    Authors: SixtyFPS GmbH <info@slint.dev>"
     echo

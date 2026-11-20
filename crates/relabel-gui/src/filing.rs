@@ -489,7 +489,7 @@ pub struct Filing {
     wait: Wait,
     /// A dialog still on screen while the question about closing is asked over
     /// it. Nothing can take a native dialog down - rfd's builder has no way to
-    /// close one (rfd file_dialog.rs:187-333) - so it stays pending until it
+    /// close one (rfd file_dialog.rs:214-383) - so it stays pending until it
     /// answers: it is the pending dialog again when the question ends with the
     /// window still open, and an answer that arrives while the question is
     /// showing is said to have been dropped.
@@ -883,7 +883,7 @@ impl Filing {
             ));
         }
         // The folder and the name separately: the portal backend never sets a
-        // whole starting path (rfd xdg_desktop_portal.rs:249-262).
+        // whole starting path (rfd xdg_desktop_portal.rs:251-263).
         let ask = Ask::SaveAs {
             folder: self.folder(),
             name: self.name().unwrap_or_else(|| now.suggest.clone()),

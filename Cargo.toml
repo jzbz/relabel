@@ -13,13 +13,14 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-# What cargo will actually enforce, not what the edition alone asks for. The
-# edition's own floor is 1.85, but slint 1.18 declares 1.92 throughout its tree
-# and cargo enforces the maximum over the whole graph. relabel-proto carries no
-# Slint dependency and still checks on 1.85; relabel-render needs 1.88, the
-# floor fontique and ICU4X declare. The toolkit is the rest of the difference,
-# exactly as it is in rpgp.
-rust-version = "1.92"
+# The latest stable Rust, not the least the graph needs, so that the
+# MSRV-aware resolver holds no dependency back. The edition's own floor is
+# 1.85; the highest any dependency declares is Slint 1.19's 1.95, and cargo
+# enforces the maximum over the whole graph. relabel-proto carries no Slint
+# dependency and still checks on 1.85. parley, fontique and ICU4X declare
+# 1.88, but relabel-render itself needs 1.97, for usize::isolate_lowest_one in
+# artwork.rs.
+rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/jzbz/relabel"
 
@@ -71,11 +72,12 @@ code128 = { version = "0.2.1", default-features = false, features = ["std"] }
 # its Code 93 is used: both have wrong entries in their tables.
 barcoders = { version = "2.0", default-features = false, features = ["std"] }
 # QR. With default features off it has no dependencies at all; the defaults
-# pull `image` and two vector renderers relabel does not use. Micro QR is never
-# requested: in 0.14.1 a Micro version can underflow and panic, in release
-# builds too, and `relabel-render` has a test that keeps its code from naming
-# one.
-qrcode = { version = "0.14.1", default-features = false }
+# pull `image` and three vector renderers relabel does not use, and `std`,
+# which only implements `std::error::Error` for its error type. Micro QR is
+# never requested: in 0.15.0, as in 0.14.1, a Micro version can underflow and
+# panic, in release builds too, and `relabel-render` has a test that keeps its
+# code from naming one.
+qrcode = { version = "0.15.0", default-features = false }
 # DataMatrix, including the DMRE rectangles, which suit a long, narrow label.
 # no_std + alloc; brings `arrayvec` and `flagset`, the latter Apache-2.0 only
 # (see THIRD-PARTY.md). Three of its behaviours are fenced off in
@@ -89,25 +91,26 @@ datamatrix = "0.3.3"
 # rasterises the same everywhere. `complex-scripts` is not asked for here: it
 # swaps in ICU's dictionary and LSTM segmenters for Thai, Lao, Khmer, Myanmar
 # and CJK, which the embedded faces cannot draw, and added 3.8 MB to a release
-# binary when measured on 0.10. Slint 1.18 asks for this same 0.11.1 with its
-# default system-font backends, `complex-scripts` and `accesskit`, so the
-# graph holds one copy each of parley, parley_data, fontique and harfrust, and
-# wherever Slint is built alongside - the GUI, or any build of the whole
-# workspace - all three unify into the copy relabel-render lays text out with.
-# The backends are then compiled in but never asked: text.rs builds its
-# collection with system fonts off, and relabel-render calls nothing of
-# parley's AccessKit support. relabel-render built alone, as the CLI is, has
-# none of them. Every corpus label renders the same either way; only text in
-# those scripts can break differently.
-parley = { version = "0.11.1", default-features = false, features = ["std"] }
+# binary when measured on 0.10. Slint 1.19 asks for this same 0.12 with its
+# default system-font backends, `complex-scripts` and `bytemuck`, so the graph
+# holds one copy each of parley, parley_engine, parley_data, fontique and
+# harfrust, and wherever Slint is built alongside - the GUI, or any build of
+# the whole workspace - all three unify into the copy relabel-render lays text
+# out with. The backends are then compiled in but never asked: text.rs builds
+# its collection with system fonts off. relabel-render built alone, as the CLI
+# is, has none of them. Every corpus label renders the same either way; only
+# text in those scripts can break differently. Not 0.13, the newest: that
+# would put a second parley stack beside Slint's.
+parley = { version = "0.12.0", default-features = false, features = ["std"] }
 # Glyph outlines and hinting: the autohinter here is the only hinting measured
 # to keep a one-to-two-dot stem the same width across a glyph. See
-# relabel-render's text module. Newer than the 0.44 that Slint 1.18, parley
-# 0.11 and swash share, so the graph holds two skrifa copies, each over its own
-# read-fonts: 0.44 for them, and this one. That is safe because no skrifa type
-# crosses the parley boundary - text.rs builds its own FontRef from the raw
-# font bytes parley hands back. Re-measure the hinted stems when this moves.
-skrifa = "0.47.0"
+# relabel-render's text module. Newer than the 0.44 that Slint 1.19, parley
+# 0.12, swash and usvg share, so the graph holds two skrifa copies, each over
+# its own read-fonts: 0.44 for them, and this one. That is safe because no
+# skrifa type crosses the parley boundary - text.rs builds its own FontRef from
+# the raw font bytes parley hands back. Re-measure the hinted stems when this
+# moves.
+skrifa = "0.50.0"
 
 # Raster artwork: decoding what a user imports, and the PNG an image element
 # embeds. Pure Rust for every format enabled here; AVIF (a C decoder), TIFF
@@ -124,13 +127,14 @@ image = { version = "=0.25.10", default-features = false, features = [
 # Default features off: no `text` - SVG text is refused, and would put fontdb
 # and a Zlib-only crate into relabel-render's own graph, not only the GUI's -
 # and no `raster-images`, whose decoders ignore `image`'s limits. Pinned
-# exactly: usvg's API changes between releases. Slint 1.18 asks for this same
-# 0.48.1, so resvg and usvg are in the graph once, and wherever Slint is built
+# exactly: usvg's API changes between releases. Slint 1.19 asks for this same
+# 0.49.0, so resvg and usvg are in the graph once, and wherever Slint is built
 # alongside, its `text`, `raster-images` and `svgz` unify into this copy.
 # relabel-render's svg module reaches none of them: it refuses `<text>` and
 # `<image>` by name before usvg builds its tree, its image resolvers load
 # nothing, and it hands usvg a parsed UTF-8 document, never compressed bytes.
-resvg = { version = "=0.48.1", default-features = false }
+# Not 0.50, the newest: that would put a second resvg and usvg beside Slint's.
+resvg = { version = "=0.49.0", default-features = false }
 # The embedded PNG travels in the label's JSON as base64 text.
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 
@@ -138,10 +142,10 @@ base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 # nothing with the encoder that made it. rqrr is a port of quirc. rxing is a
 # port of ZXing: the only pure-Rust DataMatrix decoder found that shares no
 # code with the encoder, and a second QR reader - one that, unlike rqrr, reads
-# a Kanji-mode segment as the Shift JIS the standard says it is. Neither ships
-# in a binary.
+# a Kanji-mode segment as the Shift JIS the standard says it is, and, from
+# 0.9.4, DataMatrix text after a UTF-8 ECI. Neither ships in a binary.
 rqrr = { version = "0.11", default-features = false }
-rxing = { version = "0.9", default-features = false, features = ["decoders", "datamatrix", "qrcode", "encoding_rs"] }
+rxing = { version = "0.9.4", default-features = false, features = ["decoders", "datamatrix", "qrcode", "encoding_rs"] }
 
 [profile.release]
 opt-level = 3

@@ -3,7 +3,7 @@
 //! A press on an element always moves that element: the rule is decided at the
 //! press by what is under the pointer, with no threshold, timer or direction in it,
 //! so the table below deliberately covers every threshold an interactive Flickable
-//! would have used (i-slint-core flickable.rs:366-370) and every one must land
+//! would have used (i-slint-core flickable.rs:481-487) and every one must land
 //! exactly. And nothing a press does may change the view's geometry under the
 //! pointer, because the toolkit cancels a press whose clipping ancestor stops
 //! containing it inside the dispatch that pressed (input.rs:1410-1441).

@@ -148,8 +148,8 @@ export component LabelCanvas {
         }
         key-pressed(event) => {
             // Both cases: a keyboard sends Ctrl+Shift+Z with the shifted character,
-            // which is why Slint's own shortcut table matches "z" | "Z" for Redo
-            // (i-slint-core input.rs:991-996).
+            // which is why Slint's own shortcut table lower-cases the text before it
+            // matches "z" for Redo (i-slint-core input.rs:1175-1198).
             if (event.modifiers.control && (event.text == "z" || event.text == "Z")) {
                 if (event.modifiers.shift) { root.redo(); } else { root.undo(); }
                 return EventResult.accept;

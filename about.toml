@@ -16,8 +16,8 @@ accepted = [
     "Unicode-3.0",
     # flagset, via datamatrix, is Apache-2.0 only.
     "Apache-2.0",
-    # foldhash, via hashbrown's default hasher for parley and fontique, and on
-    # Linux for petgraph and tree_magic_mini under Slint's clipboard, is Zlib
+    # foldhash, via hashbrown's default hasher for parley, fontique and Slint's
+    # clru, and directly via serde_json's preserve_order and read-fonts, is Zlib
     # only.
     "Zlib",
     # Slint, taken on its royalty-free branch rather than GPL-3.0. Not an SPDX

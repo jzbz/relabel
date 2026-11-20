@@ -711,7 +711,7 @@ const fn one_piece() -> [bool; 256] {
     let mut bits: usize = 1;
     while bits < 256 {
         // Grow a piece from the lowest neighbour until it stops growing.
-        let mut piece = bits & bits.wrapping_neg();
+        let mut piece = bits.isolate_lowest_one();
         loop {
             let mut grown = piece;
             let mut a = 0;

@@ -428,8 +428,8 @@ fn a_second_identical_refusal_changes_the_live_region_so_it_is_announced_again()
 }
 
 /// A real keyboard delivers Ctrl+Shift+Z with the shifted character, and Slint's
-/// own `KeyEvent::shortcut` matches `"z" | "Z"` for Redo for exactly that reason
-/// (i-slint-core input.rs:991-996). A capture that knew only "z" would let the key
+/// own `KeyEvent::shortcut` lower-cases the text before it matches `"z"` for Redo
+/// (i-slint-core input.rs:1175-1198). A capture that knew only "z" would let the key
 /// fall through to the LineEdit's own text-level redo.
 #[test]
 fn ctrl_shift_z_as_a_keyboard_sends_it_redoes_while_the_keyboard_is_in_the_inspector() {
