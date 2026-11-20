@@ -5,7 +5,9 @@ import { IssueRow, ChoiceRow } from "types.slint";
 // Every word, face, flag and focus target comes from Rust (`proof`, `printing`);
 // the pane decides nothing. Its one field, Copies, is filled once as the pane
 // opens and never bound: what is typed goes to Rust on every edit, and Rust keeps
-// it for the next opening.
+// it for the next opening. The density and the label type are not fields: each
+// shows only what Rust holds, and every press goes to Rust, which says what they
+// hold now.
 //
 // A popup in the file popups' one place, for their reasons (files.slint): no-auto-
 // close, so a click elsewhere reaches nothing and no chord acts on the document
@@ -32,6 +34,286 @@ component ChoiceSlot {
             clicked => {
                 root.clicked();
             }
+        }
+    }
+}
+
+// One arrow beside the density, for the pointer only.
+component StepArrow {
+    in property <string> face;
+    callback clicked();
+    width: 24px;
+    Rectangle {
+        border-width: 1px;
+        border-radius: 4px;
+        border-color: Palette.border;
+        background: touch.pressed ? Palette.border : Palette.control-background;
+        Text {
+            text: root.face;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: AccessibleRole.none;
+        }
+    }
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// The density a print goes with, as a spin button of relabel's own: the role and
+// the actions of the inspector's numeric field (inspector.slint), with no text to
+// type, so it never shows a density the model does not take. Up and Down, the two
+// arrows and an assistive technology's increment and decrement step it, and its
+// set-value writes it; Rust clamps a step to the model's range, refuses a written
+// value outside it, and the value shown is Rust's. The arrows are for the pointer
+// and are not Tab stops, as SpinBox's are not (spinbox-base.slint).
+component DensityField {
+    in property <int> value;
+    in property <int> minimum;
+    in property <int> maximum;
+    in property <string> says;
+    callback stepped(by: int);
+    callback written(text: string);
+
+    accessible-role: AccessibleRole.spinbox;
+    accessible-label: "Density";
+    accessible-description: root.says;
+    accessible-value: root.value;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: 1;
+    accessible-action-set-value(v) => {
+        root.written(v);
+    }
+    accessible-action-increment => {
+        root.stepped(1);
+    }
+    accessible-action-decrement => {
+        root.stepped(-1);
+    }
+    forward-focus: scope;
+    min-height: 24px;
+
+    scope := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.UpArrow) {
+                root.stepped(1);
+                return EventResult.accept;
+            }
+            if (event.text == Key.DownArrow) {
+                root.stepped(-1);
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+
+        HorizontalLayout {
+            spacing: 2px;
+            Rectangle {
+                min-width: 32px;
+                border-width: 1px;
+                border-radius: 4px;
+                border-color: scope.has-focus ? Palette.accent-background : Palette.border;
+                background: Palette.control-background;
+                Text {
+                    text: root.value;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    // The spin button above says it.
+                    accessible-role: AccessibleRole.none;
+                }
+            }
+            StepArrow {
+                face: "-";
+                clicked => {
+                    root.stepped(-1);
+                }
+            }
+            StepArrow {
+                face: "+";
+                clicked => {
+                    root.stepped(1);
+                }
+            }
+        }
+    }
+}
+
+// One of the connected model's label types, as a radio button of relabel's own: a
+// fixed slot, for the choice slot's reason, checked from Rust and never by itself,
+// so what it shows is what Rust holds. Space, Return, a click and an assistive
+// technology's default action each ask Rust for it. Each is a Tab stop, as
+// RadioButton is. An unused slot leaves the layout as the choice slot does, and
+// carries the 4 px before it itself, so an unused one adds no gap to the row.
+component TypeSlot {
+    in property <string> face;
+    in property <bool> used;
+    in property <bool> checked;
+    in property <int> index;
+    callback chosen();
+    // An arrow while it holds the keyboard: -1 for Left and Up, 1 for Right and
+    // Down, which the group turns into choosing the slot before or after.
+    callback stepped(by: int);
+
+    visible: root.used;
+    min-width: root.used ? inner.min-width + 4px : 0px;
+    max-width: root.used ? inner.preferred-width + 4px : 0px;
+    min-height: 24px;
+    accessible-role: AccessibleRole.radio-button;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-label: root.face;
+    accessible-item-index: root.index;
+    accessible-action-default => {
+        root.chosen();
+    }
+    forward-focus: scope;
+
+    Rectangle {
+        x: 4px;
+        width: Math.max(0px, parent.width - 4px);
+        border-width: scope.has-focus ? 1px : 0px;
+        border-color: Palette.accent-background;
+        border-radius: 4px;
+    }
+    inner := HorizontalLayout {
+        x: 4px;
+        width: Math.max(0px, parent.width - 4px);
+        padding-left: 4px;
+        padding-right: 4px;
+        spacing: 6px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Palette.foreground;
+                Rectangle {
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: root.checked ? Palette.foreground : transparent;
+                }
+            }
+        }
+        Text {
+            text: root.face;
+            vertical-alignment: center;
+            accessible-role: AccessibleRole.none;
+        }
+    }
+    TouchArea {
+        x: 4px;
+        width: Math.max(0px, parent.width - 4px);
+        clicked => {
+            root.chosen();
+        }
+    }
+    scope := FocusScope {
+        x: 4px;
+        y: 0px;
+        width: Math.max(0px, parent.width - 4px);
+        height: parent.height;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.chosen();
+                return EventResult.accept;
+            }
+            if (event.text == Key.LeftArrow || event.text == Key.UpArrow) {
+                root.stepped(-1);
+                return EventResult.accept;
+            }
+            if (event.text == Key.RightArrow || event.text == Key.DownArrow) {
+                root.stepped(1);
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+    }
+}
+
+// The label types as a radio group: a slot for each type the model lists, at most
+// five, the registry's most, checked from Rust and never by itself. An arrow on a
+// label type chooses the one before or after it and takes the keyboard with it,
+// as in a radio group; past either end it stays where it is, as the density does.
+// Each label type is still a Tab stop of its own.
+component TypeGroup {
+    in property <[string]> faces;
+    in property <int> current;
+    callback chosen(index: int);
+
+    accessible-role: AccessibleRole.radio-group;
+    accessible-label: "Label type";
+    accessible-item-count: Math.min(root.faces.length, 5);
+
+    function step(to: int) {
+        if (to < 0 || to >= Math.min(root.faces.length, 5)) {
+            return;
+        }
+        root.chosen(to);
+        if (to == 0) {
+            type0.focus();
+        } else if (to == 1) {
+            type1.focus();
+        } else if (to == 2) {
+            type2.focus();
+        } else if (to == 3) {
+            type3.focus();
+        } else {
+            type4.focus();
+        }
+    }
+
+    HorizontalLayout {
+        Text {
+            text: "Label type";
+            vertical-alignment: center;
+            accessible-role: AccessibleRole.none;
+        }
+        type0 := TypeSlot {
+            face: root.faces[0];
+            used: root.faces.length > 0;
+            checked: root.current == 0;
+            index: 0;
+            chosen => { root.chosen(0); }
+            stepped(by) => { root.step(0 + by); }
+        }
+        type1 := TypeSlot {
+            face: root.faces[1];
+            used: root.faces.length > 1;
+            checked: root.current == 1;
+            index: 1;
+            chosen => { root.chosen(1); }
+            stepped(by) => { root.step(1 + by); }
+        }
+        type2 := TypeSlot {
+            face: root.faces[2];
+            used: root.faces.length > 2;
+            checked: root.current == 2;
+            index: 2;
+            chosen => { root.chosen(2); }
+            stepped(by) => { root.step(2 + by); }
+        }
+        type3 := TypeSlot {
+            face: root.faces[3];
+            used: root.faces.length > 3;
+            checked: root.current == 3;
+            index: 3;
+            chosen => { root.chosen(3); }
+            stepped(by) => { root.step(3 + by); }
+        }
+        type4 := TypeSlot {
+            face: root.faces[4];
+            used: root.faces.length > 4;
+            checked: root.current == 4;
+            index: 4;
+            chosen => { root.chosen(4); }
+            stepped(by) => { root.step(4 + by); }
         }
     }
 }
@@ -71,30 +353,63 @@ export component PreviewPane inherits PopupWindow {
     in property <float> job-done;
     in property <string> job-says;
     in property <string> image-label;
+    // The density and the label type a print goes with, shown with Print and only
+    // then: the density, its range, what its spin button says, the model's label
+    // types in its own order (at most five, the registry's most) and which is
+    // chosen. A label type past the fifth would not be offered.
+    in property <bool> settings-shown;
+    in property <int> density;
+    in property <int> density-min;
+    in property <int> density-max;
+    in property <string> density-says;
+    in property <string> density-range;
+    in property <[string]> label-types;
+    in property <int> label-type;
     // Where the keyboard goes: 0 the primary slot, 1 Close, 2 the first choice
     // (`printing::Focus::token`). Read as the pane opens, and again whenever Rust
     // moves the serial, which it does only while the pane is open.
     in property <int> focus-to;
     in property <int> focus-serial;
     // The most height the pane may take, which the window decides. Past it the issue
-    // list scrolls, so the buttons below it stay on screen; while a printer is
-    // chosen the list steps aside for the choices.
+    // list scrolls, and once the list is at its least the image gives way, so the
+    // buttons below them stay on screen; while a printer is chosen the list steps
+    // aside for the choices.
     in property <length> room;
 
     // 0 the primary slot, 1 Close, 2 the job slot.
     callback act(what: int);
     callback choose(index: int);
     callback copies-edited(text: string);
+    callback density-stepped(by: int);
+    callback density-written(text: string);
+    callback label-type-chosen(index: int);
+    // The height the image may take, as the pane opens and whenever it changes.
+    callback image-room-changed(room: length);
 
     close-policy: PopupClosePolicy.no-auto-close;
     height: Math.min(layout.preferred-height, root.room);
 
+    // What the image takes down the pane now, with the spacing above it: the dots,
+    // or the two halves and the 8 between them.
+    property <length> image-slot: root.plane-px-w == 0 ? 0px : root.grey-px-w == 0 ? root.plane-px-h * 1phx + 8px : (root.plane-px-h + root.grey-px-h) * 1phx + 16px;
+    // The height the image, or the two halves and the 8 between them, may take:
+    // the room, less everything else at its least - the issue list scrolled to its
+    // least - and less the spacing above the image. It does not depend on the
+    // image, so fitting the image to it moves it no further. print.rs fits the
+    // image to it, and the most it fits to is the box it always had, so where the
+    // window has the room nothing changes.
+    property <length> image-room: root.room - (layout.min-height - root.image-slot) - 8px;
+
     init => {
         copies.text = root.copies-start;
         root.land();
+        root.image-room-changed(root.image-room);
     }
     changed focus-serial => {
         root.land();
+    }
+    changed image-room => {
+        root.image-room-changed(root.image-room);
     }
 
     function land() {
@@ -158,7 +473,8 @@ export component PreviewPane inherits PopupWindow {
                 }
                 // In device pixels, as the canvas's plane is (canvas.slint): the size
                 // is the image's own, so fill is a one-to-one blit, and nearest
-                // neighbour keeps the dots square.
+                // neighbour keeps the dots square. Fitted by print.rs to the
+                // pane's width and to `image-room`, never squeezed here.
                 if root.plane-px-w > 0 && root.grey-px-w == 0: HorizontalLayout {
                     alignment: center;
                     Image {
@@ -177,7 +493,9 @@ export component PreviewPane inherits PopupWindow {
                 // their left edges aligned, so a column of dots sits above its grey.
                 // The captions are for the eye: each image is named for itself, so
                 // a screen reader hears the dots first, then the grey, and no caption.
-                // In the single image's slot and no taller (print.rs, SPLIT_H).
+                // In the single image's slot and no taller (print.rs, SPLIT_H). Each
+                // caption is as tall as its image, so a row is never taller than its
+                // image and `image-slot` is what the halves take.
                 if root.plane-px-w > 0 && root.grey-px-w > 0: HorizontalLayout {
                     alignment: center;
                     GridLayout {
@@ -186,6 +504,7 @@ export component PreviewPane inherits PopupWindow {
                             Text {
                                 text: "Dots";
                                 width: 56px;
+                                height: root.plane-px-h * 1phx;
                                 vertical-alignment: center;
                                 accessible-role: AccessibleRole.none;
                             }
@@ -204,6 +523,7 @@ export component PreviewPane inherits PopupWindow {
                             Text {
                                 text: "Greys";
                                 width: 56px;
+                                height: root.grey-px-h * 1phx;
                                 vertical-alignment: center;
                                 accessible-role: AccessibleRole.none;
                             }
@@ -229,11 +549,12 @@ export component PreviewPane inherits PopupWindow {
                 }
                 // A list of items, as the canvas's elements are (canvas.slint): each
                 // row is a Tab stop, through a FocusScope that takes no pointer events,
-                // so a screen reader can go through them one by one. The only part of
-                // the pane that gives way when the window is short: it scrolls, and a
-                // row the keyboard reaches is scrolled into view (i-slint-core
-                // window.rs:1300-1304), and Tab still stops on a row the scroll has
-                // clipped (window.rs:1325-1328).
+                // so a screen reader can go through them one by one. The first part
+                // of the pane that gives way when the window is short, and the image
+                // the second: the list scrolls, and a row the keyboard reaches is
+                // scrolled into view, with an animated scroll from Slint 1.19
+                // (i-slint-core 1.19 window.rs:1645-1648), and Tab still stops on a
+                // row the scroll has clipped (window.rs:1728-1731).
                 //
                 // Hidden while a printer is chosen: four choices and the list at its
                 // least are taller than the room the default window leaves, and the
@@ -306,6 +627,51 @@ export component PreviewPane inherits PopupWindow {
                         choice: root.choices[3];
                         used: root.choices.length > 3;
                         clicked => { root.choose(3); }
+                    }
+                }
+                // The density and the label type, shown with Print and gone otherwise:
+                // before a printer is connected, while found printers are offered,
+                // while closing and during a job, when the facts line says what
+                // applies. Before the button row in the tree, so Shift+Tab from Close
+                // still reaches Print, Copies and Disconnect first. The label types go
+                // under the density when the pane is too narrow for both on one line.
+                if root.settings-shown: FlexboxLayout {
+                    spacing-horizontal: 32px;
+                    spacing-vertical: 4px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "Density";
+                            vertical-alignment: center;
+                            // The spin button is named for it.
+                            accessible-role: AccessibleRole.none;
+                        }
+                        DensityField {
+                            value: root.density;
+                            minimum: root.density-min;
+                            maximum: root.density-max;
+                            says: root.density-says;
+                            stepped(by) => {
+                                root.density-stepped(by);
+                            }
+                            written(text) => {
+                                root.density-written(text);
+                            }
+                        }
+                        Text {
+                            text: root.density-range;
+                            vertical-alignment: center;
+                            color: Palette.foreground.transparentize(35%);
+                            // The spin button's description says it.
+                            accessible-role: AccessibleRole.none;
+                        }
+                    }
+                    TypeGroup {
+                        faces: root.label-types;
+                        current: root.label-type;
+                        chosen(index) => {
+                            root.label-type-chosen(index);
+                        }
                     }
                 }
                 // Not live, and never a Tab stop: the status line says a job's start,

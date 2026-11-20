@@ -309,3 +309,72 @@ fn a_close_ahead_of_the_news_promises_only_what_the_link_keeps() {
     plug.finish(Duration::from_secs(5));
     assert_eq!(plug.finished(), Some(Finished::Clean));
 }
+
+/// A D110_M that answers `SetDensity` with "not supported": no printer has been
+/// seen to, and this is the reply the job skips.
+fn d110_m_without_density() -> Responder {
+    FakePrinter::d110_m()
+        .per_label(Duration::from_millis(100))
+        .not_supporting(0x21)
+        .responder()
+}
+
+/// The density and label type chosen in the pane reach the printer over the
+/// real link, before every label, and a chosen density the printer skips is
+/// said once the job has ended.
+#[test]
+fn a_chosen_density_and_label_type_reach_the_printer() {
+    let in_pane = |ui: &InsProbe, role: AccessibleRole, label: &'static str| {
+        ElementQuery::from_root(ui)
+            .match_accessible_role(role)
+            .match_predicate(move |h| h.accessible_label().is_some_and(|l| l == label))
+            .find_first()
+            .unwrap_or_else(|| panic!("no {label:?}"))
+    };
+    let (ui, _wired, plug) = probe();
+    connect(&ui, &plug);
+    in_pane(&ui, AccessibleRole::Spinbox, "Density").set_accessible_value("1");
+    in_pane(&ui, AccessibleRole::RadioButton, "Transparent").invoke_accessible_default_action();
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+    set_copies(&ui, "2");
+    button_of(&ui, "Print").invoke_accessible_default_action();
+    let printed = plug.pump_until(Duration::from_secs(10), || {
+        ui.get_status() == "Printed 2 labels on D110_M-GB28010920."
+    });
+    assert!(printed, "the status says {:?}", ui.get_status());
+    let transport = plug.mock.transport().expect("a printer was opened");
+    let sent = transport.received();
+    let of = |id: u8| -> Vec<Vec<u8>> {
+        sent.iter()
+            .filter(|f| f.id == id)
+            .map(|f| f.data.clone())
+            .collect()
+    };
+    let (densities, types) = (of(0x21), of(0x23));
+    assert!(
+        densities.len() >= 2 && densities.iter().all(|d| d == &[1]),
+        "{densities:?}"
+    );
+    assert!(
+        types.len() >= 2 && types.iter().all(|t| t == &[5]),
+        "{types:?}"
+    );
+    plug.finish(Duration::from_secs(5));
+    assert_eq!(plug.finished(), Some(Finished::Clean));
+
+    let (ui, _wired, plug) = probe_over(MockDevice::new(
+        D110_M_NAME,
+        true,
+        Behaviour::Answers(d110_m_without_density),
+    ));
+    connect(&ui, &plug);
+    in_pane(&ui, AccessibleRole::Spinbox, "Density").invoke_accessible_increment_action();
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+    button_of(&ui, "Print").invoke_accessible_default_action();
+    let said = "Printed on D110_M-GB28010920. D110_M-GB28010920 did not take density 4 and \
+                printed at its own setting.";
+    let ended = plug.pump_until(Duration::from_secs(10), || ui.get_status() == said);
+    assert!(ended, "the status says {:?}", ui.get_status());
+    plug.finish(Duration::from_secs(5));
+    assert_eq!(plug.finished(), Some(Finished::Clean));
+}

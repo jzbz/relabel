@@ -67,6 +67,14 @@ export component AppWindow inherits Window {
     in property <float> preview-job-done <=> shell.preview-job-done;
     in property <string> preview-job-says <=> shell.preview-job-says;
     in property <string> preview-image-label <=> shell.preview-image-label;
+    in property <bool> preview-settings-shown <=> shell.preview-settings-shown;
+    in property <int> preview-density <=> shell.preview-density;
+    in property <int> preview-density-min <=> shell.preview-density-min;
+    in property <int> preview-density-max <=> shell.preview-density-max;
+    in property <string> preview-density-says <=> shell.preview-density-says;
+    in property <string> preview-density-range <=> shell.preview-density-range;
+    in property <[string]> preview-label-types <=> shell.preview-label-types;
+    in property <int> preview-label-type <=> shell.preview-label-type;
     in property <int> preview-focus-to <=> shell.preview-focus-to;
     in property <int> preview-focus-serial <=> shell.preview-focus-serial;
 
@@ -116,6 +124,10 @@ export component AppWindow inherits Window {
     callback preview-act(what: int);
     callback preview-choose(index: int);
     callback preview-copies-edited(text: string);
+    callback preview-density-stepped(by: int);
+    callback preview-density-written(text: string);
+    callback preview-label-type-chosen(index: int);
+    callback preview-image-room(room: length);
     callback about-closed();
 
     public function show-fields() {
@@ -194,6 +206,10 @@ export component AppWindow inherits Window {
         preview-act(w) => { root.preview-act(w); }
         preview-choose(i) => { root.preview-choose(i); }
         preview-copies-edited(t) => { root.preview-copies-edited(t); }
+        preview-density-stepped(b) => { root.preview-density-stepped(b); }
+        preview-density-written(t) => { root.preview-density-written(t); }
+        preview-label-type-chosen(i) => { root.preview-label-type-chosen(i); }
+        preview-image-room(r) => { root.preview-image-room(r); }
         about-closed() => { root.about-closed(); }
     }
 }

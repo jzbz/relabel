@@ -14,12 +14,14 @@ mod label;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use relabel_core::job::{PrintOptions, Timeouts, print};
+use relabel_core::job::{
+    BadSetting, Chosen, PrintOptions, Setting, Settings, Timeouts, print, print_saying,
+};
 use relabel_core::printer::Identity;
 use relabel_core::transport::ble::{self, BleTransport};
 use relabel_core::{Session, handshake};
 use relabel_proto::{
-    Frame, HeadSpec, LabelType, PrintDirection, encode_page,
+    Frame, HeadSpec, PrintDirection, encode_page,
     image::CountsMode,
     parse::{self, TagRead},
     payload,
@@ -88,7 +90,8 @@ enum Cmd {
         file: PathBuf,
         #[arg(long, default_value = "1")]
         copies: u16,
-        /// Defaults to the model's own default.
+        /// Defaults to the model's own default. One outside the model's own
+        /// range is refused, with the range, and nothing is printed.
         #[arg(long)]
         density: Option<u8>,
         /// Floyd-Steinberg by default: it reproduces tone across the whole
@@ -171,7 +174,8 @@ enum Cmd {
         /// Which axis lies across the head, for --check and --dry-run.
         #[arg(long, value_enum, default_value = "left")]
         direction: Dir,
-        /// Defaults to the model's own default.
+        /// Defaults to the model's own default. One outside the model's own
+        /// range is refused, with the range, and nothing is printed.
         #[arg(long)]
         density: Option<u8>,
         /// Print a text preview of the first label.
@@ -273,6 +277,12 @@ async fn main() -> Result<()> {
         },
         _ => None,
     };
+
+    // As `label` refuses it, and before anything connects: a job of no copies
+    // would still start, send its rows and end.
+    if let Cmd::Print { copies: 0, .. } = &cli.cmd {
+        bail!("--copies 0 would print nothing");
+    }
 
     let adapter = ble::adapter().await?;
 
@@ -380,14 +390,7 @@ async fn run(cli: &Cli, session: &Session, id: &Identity, t: &Timeouts) -> Resul
                 page.frames.len()
             );
             println!("Read off where the paper runs out - that is the label length.");
-            let opts = PrintOptions {
-                density: model.map(|m| m.density.2).unwrap_or(2),
-                label_type: model
-                    .and_then(|m| m.label_types.first().copied())
-                    .unwrap_or(LabelType::Gap),
-                ..PrintOptions::default()
-            }
-            .for_model(id.model_id);
+            let opts = checked_options(id, None)?;
             print(session, id.flow(), &[page], &opts, |_| {}).await?;
             println!("Done.");
             Ok(())
@@ -472,6 +475,14 @@ async fn run(cli: &Cli, session: &Session, id: &Identity, t: &Timeouts) -> Resul
             preview,
             ..
         } => {
+            // Checked before anything is drawn or sent.
+            let opts = PrintOptions {
+                copies: *copies,
+                ..checked_options(id, *density)?
+            };
+            if let Some(says) = unchecked_says(id, *density) {
+                println!("{says}");
+            }
             let model = id.model;
             let head = id.printhead_px();
             let direction = model.map(|m| m.direction).unwrap_or(PrintDirection::Top);
@@ -494,15 +505,6 @@ async fn run(cli: &Cli, session: &Session, id: &Identity, t: &Timeouts) -> Resul
                 page.wire_bytes()
             );
 
-            let opts = PrintOptions {
-                density: density.or(model.map(|m| m.density.2)).unwrap_or(2),
-                label_type: model
-                    .and_then(|m| m.label_types.first().copied())
-                    .unwrap_or(LabelType::Gap),
-                copies: *copies,
-                ..PrintOptions::default()
-            }
-            .for_model(id.model_id);
             if opts.copies_per_job == Some(1) && *copies > 1 {
                 println!(
                     "This model prints one label per job, so {copies} copies will go as \
@@ -517,17 +519,72 @@ async fn run(cli: &Cli, session: &Session, id: &Identity, t: &Timeouts) -> Resul
             );
 
             let mut last = 0;
-            print(session, id.flow(), &[page], &opts, |p| {
-                if p.page != last {
-                    last = p.page;
-                    println!("  page {} of {}", p.page, p.total);
-                }
-            })
+            let mut skipped = false;
+            print_saying(
+                session,
+                id.flow(),
+                &[page],
+                &opts,
+                |p| {
+                    if p.page != last {
+                        last = p.page;
+                        println!("  page {} of {}", p.page, p.total);
+                    }
+                },
+                |s| skipped |= s == Setting::Density,
+            )
             .await?;
             println!("Done.");
+            if let Some(says) = not_taken_says(id, *density, skipped) {
+                println!("{says}");
+            }
             Ok(())
         }
     }
+}
+
+/// The options a print on this printer goes with: the model's own density and
+/// label type, or `--density` once it is checked against the model's range.
+/// relabel-core's [`PrintOptions::chosen`] does the checking, so the editor's
+/// Print and the command line refuse the same densities. With no `--density`
+/// nothing is refused, which is how the ruler calls it. On a printer relabel
+/// does not know the model of there is no range to check against, so
+/// `--density` goes as given, as it always did, and [`unchecked_says`] says so.
+pub(crate) fn checked_options(id: &Identity, density: Option<u8>) -> Result<PrintOptions> {
+    let chosen = Chosen {
+        density,
+        label_type: None,
+    };
+    match PrintOptions::chosen(id, chosen) {
+        Ok(opts) => Ok(opts),
+        Err(BadSetting::NoModel) => Ok(PrintOptions::for_identity(id, density)),
+        Err(bad @ BadSetting::Density { .. }) => {
+            Err(anyhow::anyhow!("--{bad}, so nothing was printed"))
+        }
+        Err(bad) => Err(anyhow::anyhow!("{bad}")),
+    }
+}
+
+/// Said before a print whose `--density` could not be checked, because relabel
+/// does not know the printer's model.
+pub(crate) fn unchecked_says(id: &Identity, density: Option<u8>) -> Option<String> {
+    match (id.model, density) {
+        (None, Some(d)) => Some(format!(
+            "relabel does not know this printer's model, so --density {d} is sent unchecked."
+        )),
+        _ => None,
+    }
+}
+
+/// Said after a print whose `--density` the printer answered "not supported",
+/// as the editor says it: the label printed at the printer's own setting. A
+/// density that is the default is not mentioned, since the printer's own value
+/// may well be the default.
+pub(crate) fn not_taken_says(id: &Identity, density: Option<u8>, skipped: bool) -> Option<String> {
+    let d = density.filter(|d| skipped && *d != Settings::defaults(id.model).density)?;
+    Some(format!(
+        "The printer did not take density {d} and printed at its own setting."
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -667,7 +724,101 @@ fn parse_hex(parts: &[String]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_hex;
+    use super::{
+        Identity, PrintOptions, checked_options, not_taken_says, parse_hex, unchecked_says,
+    };
+    use relabel_proto::{LabelType, models};
+
+    fn identity(model_id: Option<u16>) -> Identity {
+        let candidates: Vec<_> = model_id
+            .map(models::by_wire_id)
+            .into_iter()
+            .flatten()
+            .collect();
+        Identity {
+            model_id,
+            model: candidates.first().copied(),
+            candidates,
+            ..Identity::default()
+        }
+    }
+
+    /// `--density` is checked against the model's own range, through the same
+    /// check the editor's Print uses, and refused with the range when outside
+    /// it; with no `--density` the model's default goes, as before, and on a
+    /// printer of no known model `--density` goes unchecked, as before.
+    #[test]
+    fn density_outside_the_models_range_is_refused_with_the_range() {
+        let d110_m = identity(Some(2320));
+        let opts = checked_options(&d110_m, None).unwrap();
+        assert_eq!((opts.density, opts.label_type), (3, LabelType::Gap));
+        // Inside the range, the whole of the options the old formula gave.
+        assert_eq!(opts, PrintOptions::for_identity(&d110_m, None));
+        for d in 1..=5 {
+            let opts = checked_options(&d110_m, Some(d)).unwrap();
+            assert_eq!(opts.density, d);
+            assert_eq!(opts, PrintOptions::for_identity(&d110_m, Some(d)));
+        }
+        assert_eq!(
+            checked_options(&d110_m, Some(6)).unwrap_err().to_string(),
+            "--density 6 is outside the D110_M's range, 1 to 5, so nothing was printed"
+        );
+        assert_eq!(
+            checked_options(&identity(Some(2304)), Some(5))
+                .unwrap_err()
+                .to_string(),
+            "--density 5 is outside the D110's range, 1 to 3, so nothing was printed"
+        );
+        // A printer of no known model has no range: `--density` goes as given,
+        // as it did before it was checked, and is said to be unchecked.
+        let unknown = identity(Some(9999));
+        assert_eq!(checked_options(&unknown, None).unwrap().density, 2);
+        assert_eq!(unchecked_says(&unknown, None), None);
+        for d in [0, 3, 9, 255] {
+            let (opts, old) = (
+                checked_options(&unknown, Some(d)).unwrap(),
+                PrintOptions::for_identity(&unknown, Some(d)),
+            );
+            assert_eq!(opts.density, d);
+            assert_eq!(opts, old);
+        }
+        assert_eq!(
+            unchecked_says(&unknown, Some(3)).as_deref(),
+            Some("relabel does not know this printer's model, so --density 3 is sent unchecked.")
+        );
+        assert_eq!(unchecked_says(&d110_m, Some(3)), None);
+        // A model with one density says so, rather than "3 to 3".
+        assert_eq!(
+            checked_options(&identity(Some(5376)), Some(4))
+                .unwrap_err()
+                .to_string(),
+            "--density 4 is not the ET10's one density, 3, so nothing was printed"
+        );
+    }
+
+    /// A `--density` the printer answered "not supported" is said after the
+    /// print, unless it was the model's default or the printer took it.
+    #[test]
+    fn a_density_not_taken_is_said_unless_it_is_the_default() {
+        let d110_m = identity(Some(2320));
+        assert_eq!(
+            not_taken_says(&d110_m, Some(5), true).as_deref(),
+            Some("The printer did not take density 5 and printed at its own setting.")
+        );
+        assert_eq!(not_taken_says(&d110_m, Some(5), false), None, "taken");
+        assert_eq!(not_taken_says(&d110_m, Some(3), true), None, "the default");
+        assert_eq!(not_taken_says(&d110_m, None, true), None, "nothing chosen");
+        let d110 = identity(Some(2304));
+        assert_eq!(
+            not_taken_says(&d110, Some(2), true),
+            None,
+            "the D110's default"
+        );
+        assert!(not_taken_says(&d110, Some(3), true).is_some());
+        let unknown = identity(Some(9999));
+        assert_eq!(not_taken_says(&unknown, Some(2), true), None);
+        assert!(not_taken_says(&unknown, Some(4), true).is_some());
+    }
 
     #[test]
     fn hex_accepts_spaced_and_joined_forms() {

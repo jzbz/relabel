@@ -4,7 +4,8 @@
 //! on the exact command sequence and payload widths that go out, per flow.
 
 use relabel_core::job::{
-    PrintOptions, Reached, RunEnd, RunNews, RunReport, Timeouts, print, print_labels,
+    Chosen, PrintOptions, Reached, RunEnd, RunNews, RunReport, Setting, Timeouts, print,
+    print_labels, print_saying,
 };
 use relabel_core::session::Session;
 use relabel_core::transport::mock::{
@@ -13,7 +14,7 @@ use relabel_core::transport::mock::{
 use relabel_core::{Identity, JobError, SessionError, handshake};
 use relabel_proto::payload::HeartbeatKind;
 use relabel_proto::{
-    BitPlane, EncodedPage, Frame, HeadSpec, PrintDirection, PrintFlow, PrinterErrorCode,
+    BitPlane, EncodedPage, Frame, HeadSpec, LabelType, PrintDirection, PrintFlow, PrinterErrorCode,
     encode_page, models,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -580,6 +581,17 @@ async fn run(
     session: &Session,
     labels: u16,
     stop: &AtomicBool,
+    also: impl FnMut(RunNews),
+) -> (RunReport, Vec<RunNews>) {
+    run_at(session, labels, Chosen::default(), stop, also).await
+}
+
+/// [`run`] at the density and label type `chosen` names.
+async fn run_at(
+    session: &Session,
+    labels: u16,
+    chosen: Chosen,
+    stop: &AtomicBool,
     mut also: impl FnMut(RunNews),
 ) -> (RunReport, Vec<RunNews>) {
     let id = d110_m();
@@ -588,7 +600,7 @@ async fn run(
         session,
         id.flow(),
         &label(),
-        &PrintOptions::for_identity(&id, None),
+        &PrintOptions::chosen(&id, chosen).expect("a setting the D110_M takes"),
         labels,
         HeartbeatKind::for_protocol(id.protocol),
         stop,
@@ -599,6 +611,24 @@ async fn run(
     )
     .await;
     (report, news)
+}
+
+/// Where `got` differs from `want`, frame by frame: the same number of frames,
+/// and at every place they differ, one setting frame (`0x21` or `0x23`) in
+/// place of the other. The places, so a caller can count them.
+fn swapped_settings(got: &[Frame], want: &[Frame], how: &str) -> Vec<usize> {
+    assert_eq!(got.len(), want.len(), "{how}: as many frames");
+    let mut at = Vec::new();
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        if g != w {
+            assert!(
+                matches!((g.id, w.id), (0x21, 0x23) | (0x23, 0x21)),
+                "{how}: frame {i} is {g:?} where {w:?} was sent"
+            );
+            at.push(i);
+        }
+    }
+    at
 }
 
 fn count(frames: &[Frame], id: u8) -> usize {
@@ -981,4 +1011,221 @@ async fn each_label_has_its_own_budget() {
     assert_eq!(e, JobError::DeadlineExceeded { ms: 25_000 });
     assert_eq!(counts.labels_out(), 1);
     assert_eq!(counts.labels_cut(), 1, "PrintEnd arrived mid-label");
+}
+
+// --- Density and label type (12j) ---
+
+/// relabel-cli's `print` command's options as it built them inline before it
+/// called `PrintOptions::chosen`: `--density` passed through unchecked.
+fn old_cli_print_options(id: &Identity, density: Option<u8>, copies: u16) -> PrintOptions {
+    let model = id.model;
+    PrintOptions {
+        density: density.or(model.map(|m| m.density.2)).unwrap_or(2),
+        label_type: model
+            .and_then(|m| m.label_types.first().copied())
+            .unwrap_or(LabelType::Gap),
+        copies,
+        ..PrintOptions::default()
+    }
+    .for_model(id.model_id)
+}
+
+fn density(d: Option<u8>) -> Chosen {
+    Chosen {
+        density: d,
+        label_type: None,
+    }
+}
+
+/// The command line's proven path, byte for byte: for no `--density` and for
+/// every density the D110_M takes, the checked options send exactly the frames
+/// the old unchecked formula sent, for one copy and for two, and the density
+/// byte is the one asked for.
+#[tokio::test(start_paused = true)]
+async fn the_command_lines_frames_are_unchanged_for_every_density_it_takes() {
+    let id = d110_m();
+    for d in [None, Some(1), Some(2), Some(3), Some(4), Some(5)] {
+        for copies in [1, 2] {
+            let (old, old_handle, _) = on(FakePrinter::d110_m());
+            let before = old_cli_print_options(&id, d, copies);
+            print(&old, id.flow(), &[label()], &before, |_| {})
+                .await
+                .unwrap();
+
+            let (new, new_handle, _) = on(FakePrinter::d110_m());
+            let after = PrintOptions {
+                copies,
+                ..PrintOptions::chosen(&id, density(d)).unwrap()
+            };
+            print(&new, id.flow(), &[label()], &after, |_| {})
+                .await
+                .unwrap();
+
+            let sent = new_handle.received();
+            assert_eq!(
+                sent,
+                old_handle.received(),
+                "density {d:?}, {copies} copies"
+            );
+            let byte = |id: u8| sent.iter().find(|f| f.id == id).map(|f| f.data.clone());
+            assert_eq!(byte(0x21), Some(vec![d.unwrap_or(3)]), "SetDensity");
+            assert_eq!(byte(0x23), Some(vec![1]), "SetLabelType, gaps");
+        }
+    }
+}
+
+/// The editor's path at a chosen density and label type: the same frames as
+/// the default run but for the two setting bytes, label type first on the
+/// D110_M's flow.
+#[tokio::test(start_paused = true)]
+async fn a_chosen_density_and_label_type_change_only_their_own_bytes() {
+    let (s, handle, _) = on(FakePrinter::d110_m());
+    let (report, _) = run(&s, 2, &AtomicBool::new(false), |_| {}).await;
+    assert_eq!(report.end, RunEnd::Done);
+    let plain = handle.received();
+
+    let (s, handle, counts) = on(FakePrinter::d110_m());
+    let chosen = Chosen {
+        density: Some(5),
+        label_type: Some(LabelType::Transparent),
+    };
+    let (report, news) = run_at(&s, 2, chosen, &AtomicBool::new(false), |_| {}).await;
+    assert_eq!(report.end, RunEnd::Done);
+    assert_eq!(counts.labels_out(), 2);
+    assert!(
+        !news.iter().any(|n| matches!(n, RunNews::Skipped { .. })),
+        "{news:?}"
+    );
+    let picked = handle.received();
+    assert_eq!(picked.len(), plain.len());
+    for (i, (p, q)) in plain.iter().zip(&picked).enumerate() {
+        match p.id {
+            0x21 => assert_eq!(
+                (p.data.clone(), q.data.clone()),
+                (vec![3], vec![5]),
+                "frame {i}"
+            ),
+            0x23 => assert_eq!(
+                (p.data.clone(), q.data.clone()),
+                (vec![1], vec![5]),
+                "frame {i}"
+            ),
+            _ => assert_eq!(p, q, "frame {i}"),
+        }
+    }
+    let ids: Vec<u8> = picked.iter().map(|f| f.id).collect();
+    let lt = ids.iter().position(|i| *i == 0x23).unwrap();
+    let de = ids.iter().position(|i| *i == 0x21).unwrap();
+    assert!(lt < de, "label type is set first on this flow");
+}
+
+/// A printer that answers a setting with "not supported" is still skipped,
+/// sent the frames a printer that takes it is sent, in the same order, and the
+/// skip is now said for each label it happens to, as `RunNews` on the editor's
+/// path and through `print_saying` on the command line's, so a caller that
+/// chose the value can say so. `print` sends the same frames and says nothing.
+///
+/// Only a resend differs. The fake, as the D110_M does, refuses the first
+/// setting after a label once with the bare busy byte, and relabel sends it
+/// again. On the D110_M's flow the label type goes first, so where it is
+/// answered "not supported" the refusal falls on the density instead, and the
+/// density is sent twice where the label type was: one frame swapped, in a run
+/// of the same length, for each label after the first. A skipped density, sent
+/// second, changes no frame at all.
+#[tokio::test(start_paused = true)]
+async fn a_setting_answered_not_supported_is_skipped_and_said() {
+    // What a printer that takes every setting is sent, on each path.
+    let (s, taking, _) = on(FakePrinter::d110_m());
+    let _ = run_at(&s, 2, density(Some(5)), &AtomicBool::new(false), |_| {}).await;
+    let (cli, cli_taking, _) = on(FakePrinter::d110_m());
+    let id = d110_m();
+    let opts = PrintOptions::chosen(&id, density(Some(5))).unwrap();
+    print(&cli, id.flow(), &[label()], &opts, |_| {})
+        .await
+        .unwrap();
+    for (command, setting) in [(0x21, Setting::Density), (0x23, Setting::LabelType)] {
+        let (s, handle, counts) = on(FakePrinter::d110_m().not_supporting(command));
+        let (report, news) = run_at(&s, 2, density(Some(5)), &AtomicBool::new(false), |_| {}).await;
+        assert_eq!(
+            report,
+            RunReport {
+                printed: 2,
+                of: 2,
+                end: RunEnd::Done
+            },
+            "{setting:?}"
+        );
+        assert_eq!(counts.labels_out(), 2, "{setting:?}");
+        let skipped: Vec<RunNews> = news
+            .iter()
+            .copied()
+            .filter(|n| matches!(n, RunNews::Skipped { .. }))
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                RunNews::Skipped {
+                    n: 1,
+                    of: 2,
+                    setting
+                },
+                RunNews::Skipped {
+                    n: 2,
+                    of: 2,
+                    setting
+                }
+            ]
+        );
+        // Each label's skip comes after its start and before its rows.
+        let at = |want: RunNews| news.iter().position(|n| *n == want).unwrap();
+        assert!(at(RunNews::Starting { n: 1, of: 2 }) < at(skipped[0]));
+        assert!(at(skipped[0]) < at(RunNews::Sending { n: 1, of: 2 }));
+        // Sent once each, never again: "not supported" is not a refusal.
+        assert_eq!(count(&handle.received(), command), 2, "{setting:?}");
+        let swapped = swapped_settings(
+            &handle.received(),
+            &taking.received(),
+            &format!("{setting:?}: the frames"),
+        );
+        let after_the_first = if command == 0x23 { 1 } else { 0 };
+        assert_eq!(swapped.len(), after_the_first, "{setting:?}: {swapped:?}");
+
+        // The command line's path takes the same reply the same way, with the
+        // same frames as a printer that takes it, and says the skip once for its
+        // one job through `print_saying`; `print` sends the same and says nothing.
+        let (cli, cli_handle, _) = on(FakePrinter::d110_m().not_supporting(command));
+        let (mut progress, mut said) = (0, Vec::new());
+        print_saying(
+            &cli,
+            id.flow(),
+            &[label()],
+            &opts,
+            |_| progress += 1,
+            |s| said.push(s),
+        )
+        .await
+        .unwrap();
+        assert_eq!(said, [setting]);
+        let ids = cli_handle.received_ids();
+        assert!(
+            ids.iter().any(|i| matches!(i, 0x83..=0x85)),
+            "the rows went: {ids:?}"
+        );
+        assert_eq!(count(&cli_handle.received(), command), 1, "{setting:?}");
+        assert_eq!(
+            cli_handle.received(),
+            cli_taking.received(),
+            "{setting:?}: the command line's frames"
+        );
+        assert!(progress > 0, "{setting:?}: the job went on");
+        let (quiet, quiet_handle, _) = on(FakePrinter::d110_m().not_supporting(command));
+        print(&quiet, id.flow(), &[label()], &opts, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            quiet_handle.received(),
+            cli_handle.received(),
+            "{setting:?}"
+        );
+    }
 }

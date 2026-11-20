@@ -16,8 +16,10 @@ codes, DataMatrix symbols and placed images, with halftoning for photographs.
 It binds a label to rows of CSV data and checks every row before anything
 prints, and `relabel-cli label` prints the result. The GUI makes, opens, edits
 and saves labels, connects to a printer over Bluetooth, shows exactly what will
-print on it, and prints it, up to 99 copies at a time; printing from the GUI
-has yet to be checked on paper. See
+print on it, and prints it, up to 99 copies at a time, at a density and on a
+label type chosen from the model's own range and list. GUI printing has been
+checked on paper on the D110_M; a density or label type other than its
+defaults has not. See
 [Milestones](docs/DESIGN.md#7-milestones) and
 [the renderer's plan](docs/RENDER-PLAN.md) for the order things land in.
 
@@ -151,7 +153,8 @@ cargo test --workspace
 `relabel-cli` is how the stack gets pointed at a printer while something is
 being brought up. The GUI's own route is Control+P, which opens the print pane
 on the open label; Connect in it finds the printer and identifies it, and Print,
-with Copies beside it, prints what the pane shows:
+with Copies beside it and the density and label type above, prints what the
+pane shows:
 
 ```bash
 cargo run -p relabel-gui -- crates/relabel-render/tests/corpus/v1/kitchen-sink.relabel
@@ -183,6 +186,14 @@ Print something:
 ```bash
 cargo run -p relabel-cli -- print --copies 1 label.png
 ```
+
+`--density` takes a value from the model's own range, which `info` shows, and
+one outside it is refused with the range before anything is printed; without
+it the model's default is used. On a printer whose model relabel does not
+know there is no range to check, so the value is sent as given, as it always
+was, and said to be unchecked. A density the printer answers as not supported
+is said after the print, unless it was the default. `--copies 0` is refused
+before anything connects.
 
 Print a `.relabel` file once for each row of the CSV file it names. Every row
 is bound, drawn and checked first, and a row that would print a wrong or

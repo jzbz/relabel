@@ -14,11 +14,12 @@ use i_slint_backend_testing::{AccessibleLiveness, AccessibleRole, ElementHandle}
 use relabel_core::link::mock::{self, D110_M_NAME, MockDevice, MockOpener};
 use relabel_core::link::{DeviceKey, Facts, Failure, Heard, LinkAfter, Order, Seen};
 use relabel_core::{
-    HandshakeStep, JobError, Reached, RunEnd, RunNews, RunReport, SessionError, TransportError,
+    Chosen, HandshakeStep, JobError, Reached, RunEnd, RunNews, RunReport, SessionError, Setting,
+    Settings, TransportError,
 };
 use relabel_gui::choose::Chooser;
 use relabel_gui::plug::{NativePlug, Plug};
-use relabel_gui::printing::{MAX_CHOICES, failure_says, job_says};
+use relabel_gui::printing::{MAX_CHOICES, Sent, failure_says, job_says};
 use relabel_gui::view::Opening;
 use relabel_gui::{Started, start, wire_window};
 use relabel_proto::payload::IDENTITY_READS;
@@ -147,6 +148,18 @@ fn heard_printer(key: u32, name: &str, heard: bool) -> Seen {
 fn d110_m() -> Facts {
     mock::facts(2320, D110_M_NAME)
 }
+
+/// What a print on the D110_M sends with nothing chosen.
+const D3_GAP: Settings = Settings {
+    density: 3,
+    label_type: LabelType::Gap,
+};
+
+/// The same, as Print orders it: the pane sends what it shows.
+const D110_M_OWN: Chosen = Chosen {
+    density: Some(3),
+    label_type: Some(LabelType::Gap),
+};
 
 /// Control+P, Connect, one D110_M found and connected on the first ticket.
 fn connected(ui: &InsProbe, plug: &HeldPlug, facts: Facts) {
@@ -990,9 +1003,9 @@ fn same_extent(ui: &InsProbe, how: &str) {
     );
 }
 
-/// The issue list is the part of the pane that gives way: at its longest the pane
-/// still ends inside the window, with Close on screen, and Tab still reaches every
-/// row and both buttons.
+/// The issue list is the first part of the pane that gives way: at its longest
+/// the pane still ends inside the window, with Close on screen, and Tab still
+/// reaches every row and both buttons.
 #[test]
 fn a_long_issue_list_scrolls_inside_a_pane_that_fits_the_window() {
     let (_dir, a) = with_label("long_list", &many_issues_label());
@@ -1318,7 +1331,8 @@ fn print_sends_the_proofs_own_page() {
             1,
             Order::Print {
                 page: page.clone(),
-                labels: 1
+                labels: 1,
+                chosen: D110_M_OWN,
             }
         ))
     );
@@ -1338,7 +1352,14 @@ fn print_sends_the_proofs_own_page() {
     key(&ui, Key::Return);
     assert_eq!(
         plug.orders().last(),
-        Some(&(1, Order::Print { page, labels: 3 }))
+        Some(&(
+            1,
+            Order::Print {
+                page,
+                labels: 3,
+                chosen: D110_M_OWN
+            }
+        ))
     );
     assert_eq!(ui.get_status(), "Printing 3 labels on D110_M-GB28010920.");
 }
@@ -1838,7 +1859,7 @@ fn longest_job_failure() -> RunReport {
     reports
         .into_iter()
         .max_by_key(|r| {
-            job_says(D110_M_NAME, r, LinkAfter::Up, (3, LabelType::Gap))
+            job_says(D110_M_NAME, r, LinkAfter::Up, &Sent::at(D3_GAP))
                 .chars()
                 .count()
         })
@@ -1852,7 +1873,7 @@ fn longest_job_failure() -> RunReport {
 #[test]
 fn the_pane_fits_with_the_job_line() {
     let report = longest_job_failure();
-    let words = job_says(D110_M_NAME, &report, LinkAfter::Up, (3, LabelType::Gap));
+    let words = job_says(D110_M_NAME, &report, LinkAfter::Up, &Sent::at(D3_GAP));
     for (label, list) in layout_labels() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
             for case in ["printing", "failed"] {
@@ -1932,6 +1953,38 @@ fn the_pane_fits_with_the_job_line() {
                         "{how}: {name} ends at {end}, past a pane ending at {bottom}"
                     );
                 }
+                // Once the job has ended, the density and the label types, each
+                // inside the pane.
+                let mut inside = Vec::new();
+                let settings: Vec<ElementHandle> = pane
+                    .query_descendants()
+                    .match_predicate(|h| {
+                        matches!(
+                            h.accessible_role(),
+                            Some(AccessibleRole::Spinbox | AccessibleRole::RadioButton)
+                        )
+                    })
+                    .find_all();
+                if case == "failed" {
+                    assert_eq!(settings.len(), 3, "{how}: the density and two label types");
+                    for s in &settings {
+                        inside.push(("a setting", ends_at(s)));
+                        let right = s.absolute_position().x + s.size().width;
+                        assert!(
+                            right <= pane.size().width,
+                            "{how}: a setting ends at {right} across a pane {} wide",
+                            pane.size().width
+                        );
+                    }
+                } else {
+                    assert_eq!(settings.len(), 0, "{how}: none during the job");
+                }
+                for (name, end) in inside {
+                    assert!(
+                        end <= bottom,
+                        "{how}: {name} ends at {end}, past a pane ending at {bottom}"
+                    );
+                }
                 // Across: the button row, at its widest once the job has ended,
                 // stays inside the pane, measured from the pane's own left.
                 if case == "failed" {
@@ -1949,6 +2002,235 @@ fn the_pane_fits_with_the_job_line() {
             }
         }
     }
+}
+
+// --- Density and label type ---
+
+fn density_field(ui: &InsProbe) -> Option<ElementHandle> {
+    group_of(ui, "Print")
+        .expect("the print pane is shown")
+        .query_descendants()
+        .match_accessible_role(AccessibleRole::Spinbox)
+        .match_predicate(|h| h.accessible_label().is_some_and(|l| l == "Density"))
+        .find_first()
+}
+
+/// A density chosen in the pane draws nothing again: the proof, its revision
+/// and its generation stay, the keyboard stays on the density through each
+/// step's push, and Print straight after sends the proof's own page with the
+/// choice. The job's skip of a chosen density is said after its ending, on the
+/// status line and the step line.
+#[test]
+fn a_chosen_density_draws_nothing_again_and_goes_with_the_print() {
+    let (_dir, a) = with_a("density_print");
+    let plug = Rc::new(HeldPlug::default());
+    let (ui, wired) = probe(&a, plug.clone());
+    connected(&ui, &plug, d110_m());
+    let before = wired.prints.proof().expect("proved");
+    let page = before.page.clone().expect("a page");
+    let status = ui.get_status();
+    // From Close, six stops back is the density; each Down after the first
+    // reaches it only if the push the step before took left the keyboard there.
+    for _ in 0..6 {
+        press(ui.window(), Key::Tab, true, false);
+        settle();
+    }
+    let value = |ui: &InsProbe| {
+        density_field(ui)
+            .and_then(|f| f.accessible_value())
+            .map(|v| v.to_string())
+    };
+    for want in ["2", "1", "1"] {
+        key(&ui, Key::DownArrow);
+        assert_eq!(value(&ui).as_deref(), Some(want), "1 is the least");
+    }
+    // And back to Close.
+    for _ in 0..6 {
+        press(ui.window(), Key::Tab, false, false);
+        settle();
+    }
+    let after = wired.prints.proof().expect("proved");
+    assert_eq!(
+        (after.rev, after.generation, after.stamp),
+        (before.rev, before.generation, before.stamp)
+    );
+    assert_eq!(ui.get_status(), status, "a step says nothing");
+    assert!(
+        pane_text(&ui, "Size and sending").ends_with(" \u{b7} density 1, labels with gaps"),
+        "{}",
+        pane_text(&ui, "Size and sending")
+    );
+
+    print_by_keyboard(&ui);
+    assert_eq!(
+        plug.orders().last(),
+        Some(&(
+            1,
+            Order::Print {
+                page,
+                labels: 1,
+                chosen: Chosen {
+                    density: Some(1),
+                    label_type: Some(LabelType::Gap),
+                },
+            }
+        ))
+    );
+    news(&plug, RunNews::Checking);
+    news(&plug, RunNews::Starting { n: 1, of: 1 });
+    news(
+        &plug,
+        RunNews::Skipped {
+            n: 1,
+            of: 1,
+            setting: Setting::Density,
+        },
+    );
+    ended(&plug, 1, 1, RunEnd::Done);
+    let said = "Printed on D110_M-GB28010920. D110_M-GB28010920 did not take density 1 and \
+                printed at its own setting.";
+    assert_eq!(ui.get_status(), said);
+    assert_eq!(pane_text(&ui, "Printer link"), said);
+    // The choice is still there for the next print.
+    assert_eq!(
+        density_field(&ui)
+            .and_then(|f| f.accessible_value())
+            .as_deref(),
+        Some("1")
+    );
+}
+
+/// A choice lasts the window's life, per model: it is there again when the
+/// pane is closed and opened again, and when the D110_M is disconnected, a D110
+/// connected and the D110_M connected once more; the D110 starts from its own
+/// defaults meanwhile.
+#[test]
+fn a_choice_survives_closing_the_pane_and_a_reconnect() {
+    let (_dir, a) = with_a("choice_kept");
+    let plug = Rc::new(HeldPlug::default());
+    let (ui, _wired) = probe(&a, plug.clone());
+    connected(&ui, &plug, d110_m());
+    for _ in 0..2 {
+        density_field(&ui)
+            .expect("the density")
+            .invoke_accessible_increment_action();
+        settle();
+    }
+    type_radio(&ui, "Transparent").invoke_accessible_default_action();
+    settle();
+    let chosen = |ui: &InsProbe| {
+        (
+            density_field(ui)
+                .and_then(|f| f.accessible_value())
+                .map(|v| v.to_string()),
+            type_radio(ui, "Transparent").accessible_checked(),
+            type_radio(ui, "Gap").accessible_checked(),
+        )
+    };
+    let five_clear = (Some("5".to_string()), Some(true), Some(false));
+    assert_eq!(chosen(&ui), five_clear);
+
+    key(&ui, Key::Escape);
+    assert!(group_of(&ui, "Print").is_none(), "Escape closed it");
+    ctrl(&ui, "p");
+    assert_eq!(chosen(&ui), five_clear, "after Escape and Control+P");
+
+    for (closed, (name, facts, want)) in (1..).zip([
+        (
+            "D110-X",
+            mock::facts(2304, "D110-X"),
+            (Some("2".to_string()), Some(false), Some(true)),
+        ),
+        (D110_M_NAME, d110_m(), five_clear.clone()),
+    ]) {
+        activate(&ui, "Disconnect");
+        hear(&plug, Heard::Closed { ticket: closed });
+        let ticket = closed + 1;
+        activate(&ui, "Connect");
+        hear(
+            &plug,
+            Heard::Found {
+                ticket,
+                seen: vec![heard_printer(0, name, true)],
+            },
+        );
+        hear(&plug, Heard::Ready { ticket, facts });
+        assert_eq!(chosen(&ui), want, "{name}");
+    }
+}
+
+fn type_radio(ui: &InsProbe, face: &str) -> ElementHandle {
+    let wanted = face.to_string();
+    group_of(ui, "Print")
+        .expect("the print pane is shown")
+        .query_descendants()
+        .match_accessible_role(AccessibleRole::RadioButton)
+        .match_predicate(move |h| h.accessible_label().is_some_and(|l| l == wanted.as_str()))
+        .find_first()
+        .unwrap_or_else(|| panic!("no label type {face:?} in the pane"))
+}
+
+/// The range is the connected model's: a D110 has its own, nothing is offered
+/// once it is disconnected, and a D110_M connected next has its.
+#[test]
+fn the_range_is_the_connected_models() {
+    let (_dir, a) = with_a("range_per_model");
+    let plug = Rc::new(HeldPlug::default());
+    let (ui, _wired) = probe(&a, plug.clone());
+    ctrl(&ui, "p");
+    assert!(density_field(&ui).is_none(), "nothing connected");
+    activate(&ui, "Connect");
+    hear(
+        &plug,
+        Heard::Found {
+            ticket: 1,
+            seen: vec![heard_printer(0, "D110-X", true)],
+        },
+    );
+    hear(
+        &plug,
+        Heard::Ready {
+            ticket: 1,
+            facts: mock::facts(2304, "D110-X"),
+        },
+    );
+    let field = density_field(&ui).expect("the D110's density");
+    assert_eq!(
+        (
+            field.accessible_value().as_deref(),
+            field.accessible_value_minimum(),
+            field.accessible_value_maximum()
+        ),
+        (Some("2"), Some(1.0), Some(3.0))
+    );
+    activate(&ui, "Disconnect");
+    hear(&plug, Heard::Closed { ticket: 1 });
+    assert!(density_field(&ui).is_none());
+
+    activate(&ui, "Connect");
+    hear(
+        &plug,
+        Heard::Found {
+            ticket: 2,
+            seen: vec![heard_printer(0, D110_M_NAME, true)],
+        },
+    );
+    hear(
+        &plug,
+        Heard::Ready {
+            ticket: 2,
+            facts: d110_m(),
+        },
+    );
+    let field = density_field(&ui).expect("the D110_M's density");
+    assert_eq!(
+        (
+            field.accessible_value().as_deref(),
+            field.accessible_value_minimum(),
+            field.accessible_value_maximum()
+        ),
+        (Some("3"), Some(1.0), Some(5.0))
+    );
 }
 
 // --- The grey half ---
@@ -2179,4 +2461,175 @@ fn a_long_issue_list_with_art_scrolls_inside_the_pane() {
     key(&ui, Key::Return);
     assert!(group_of(&ui, "Print").is_none(), "Return pressed Close");
     assert_eq!(plug.orders(), []);
+}
+
+/// The probe at `width` by `height` logical pixels, as about_flow sizes it, with
+/// the window's own size given in device pixels: the testing backend hands back
+/// a logical size it is given as that many device pixels, so at any scale but 1
+/// print.rs would otherwise fit the image to a narrower window than the pane is
+/// laid out in.
+fn sized(ui: &InsProbe, width: f32, height: f32) {
+    let scale = ui.window().scale_factor();
+    ui.set_probe_width(width);
+    ui.set_probe_height(height);
+    ui.window().set_size(slint::PhysicalSize::new(
+        (width * scale).round() as u32,
+        (height * scale).round() as u32,
+    ));
+    settle();
+}
+
+/// Whether the dots of a page `dots` tall are drawn at a whole number of pixels
+/// to the dot, or of dots to the pixel, never at a fraction: a height of `dots`
+/// times a whole number, or `dots` shared out a whole number to the pixel, the
+/// last pixel taking what is left.
+fn whole_dots(ui: &InsProbe, dots: u32) -> bool {
+    let px = u32::try_from(ui.get_preview_plane_px_h()).unwrap_or(0);
+    px > 0 && (px % dots == 0 || (1..=64).any(|k| dots.div_ceil(k) == px))
+}
+
+/// Everything a connected pane offers - each setting, Copies, Print and Close -
+/// runs across inside the pane and ends at or above its bottom, and so does
+/// every image.
+fn all_inside(ui: &InsProbe, how: &str, halves: usize) {
+    let pane = group_of(ui, "Print").expect("the print pane is shown");
+    let (pane_w, bottom) = (pane.size().width, PANE_TOP + pane.size().height);
+    let mut offered: Vec<ElementHandle> = pane
+        .query_descendants()
+        .match_predicate(|h| {
+            matches!(
+                h.accessible_role(),
+                Some(AccessibleRole::Spinbox | AccessibleRole::RadioButton)
+            )
+        })
+        .find_all();
+    assert!(!offered.is_empty(), "{how}: the settings are shown");
+    offered.extend([
+        copies_field(ui),
+        button_of(ui, "Print"),
+        button_of(ui, "Close"),
+    ]);
+    for h in &offered {
+        let (x, right) = (
+            h.absolute_position().x,
+            h.absolute_position().x + h.size().width,
+        );
+        assert!(
+            x >= 0.0 && right <= pane_w && ends_at(h) <= bottom,
+            "{how}: {:?} runs from {x} to {right} and ends at {}, in a pane {pane_w} wide \
+             ending at {bottom}",
+            h.accessible_label(),
+            ends_at(h)
+        );
+    }
+    images_fit(ui, how, halves);
+}
+
+/// The density, the label types and Close stay inside the connected pane in
+/// smaller windows, for the D110_M and for a model with five label types (the
+/// B18, wire id 3584): in a pane too narrow for the whole row the label types
+/// go under the density, on one line of their own. The pane is 920 pixels wide
+/// in a window 960 or wider, so 1200 stands for those; measured headless under
+/// Slint 1.19, the B18's row stays on one line in a pane 801 wide and wraps in
+/// one 800 wide, a window 840 wide, so 900 and 800 stand either side.
+///
+/// Down, the pane gives way rather than the row: past the room the issue list
+/// scrolls to its least, and then the image is fitted to what is left, at a
+/// whole number of pixels to the dot or of dots to the pixel. So in 12i's 1093
+/// by 560 window, freshly connected and after the longest job failure wrapped on
+/// the step line, the settings, Copies, Print and Close lie inside the pane at
+/// every scale, with and without the grey half, and so does the 960 by 480
+/// window. What is asserted is that containment, never a height a face decides.
+/// In a window 1093 wide and far shorter - 440 tall for the reference label, 520
+/// with the longest issue list and the grey half - the image gives way whatever
+/// the face; in the default window it keeps its whole box, and it has it back
+/// once a short window grows again.
+#[test]
+fn the_settings_stay_inside_the_pane_in_smaller_windows() {
+    for (width, height) in [
+        (1200.0, 676.0),
+        (900.0, 676.0),
+        (800.0, 600.0),
+        (700.0, 560.0),
+        (1093.0, 560.0),
+        (960.0, 480.0),
+    ] {
+        for (wire, name) in [(2320u16, D110_M_NAME), (3584, "B18-X")] {
+            let (_dir, a) = with_a(&format!("smaller_{width}_{height}_{wire}"));
+            let plug = Rc::new(HeldPlug::default());
+            let (ui, _wired) = probe(&a, plug.clone());
+            sized(&ui, width, height);
+            connected(&ui, &plug, mock::facts(wire, name));
+            let how = format!("{name} in {width} x {height}");
+            let pane = group_of(&ui, "Print").expect("the print pane is shown");
+            let settings: Vec<ElementHandle> = pane
+                .query_descendants()
+                .match_predicate(|h| {
+                    matches!(
+                        h.accessible_role(),
+                        Some(AccessibleRole::Spinbox | AccessibleRole::RadioButton)
+                    )
+                })
+                .find_all();
+            let types = if wire == 2320 { 2 } else { 5 };
+            assert_eq!(settings.len(), 1 + types, "{how}");
+            all_inside(&ui, &how, 1);
+            assert!(
+                whole_dots(&ui, 96),
+                "{how}: {}",
+                ui.get_preview_plane_px_h()
+            );
+            // One line while the row fits, two once it does not.
+            let wrapped = settings[1].absolute_position().y > settings[0].absolute_position().y;
+            assert_eq!(wrapped, wire != 2320 && width <= 840.0, "{how}");
+        }
+    }
+
+    // At scale 1, measured headless, each short window is over 100 pixels short
+    // of what the pane needs with the whole image, and over 60 taller than what it
+    // needs once the image has given way.
+    for (label, list, short_h) in [
+        (reference_label(), "none", 440.0),
+        (many_issues_with_art(), "art-eight", 520.0),
+    ] {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for failed in [false, true] {
+                let how = format!("{list} issues at scale {scale}, failed {failed}");
+                let (_dir, a) =
+                    with_label(&format!("smaller_short_{list}_{scale}_{failed}"), &label);
+                let plug = Rc::new(HeldPlug::default());
+                let (ui, _wired) = probe_on(start(Some(&a)), plug.clone(), scale);
+                sized(&ui, 1200.0, 672.0);
+                connected(&ui, &plug, d110_m());
+                let full = ui.get_preview_plane_px_h();
+                all_inside(&ui, &format!("{how}, 1200 x 672"), halves_of(list));
+                // Made short with the pane open.
+                sized(&ui, 1093.0, 560.0);
+                if failed {
+                    set_copies(&ui, "99");
+                    activate(&ui, "Print");
+                    hear(
+                        &plug,
+                        Heard::JobEnded {
+                            ticket: 1,
+                            report: longest_job_failure(),
+                            link: LinkAfter::Up,
+                        },
+                    );
+                    assert!(find_button(&ui, "Print").is_some(), "{how}: Print is back");
+                }
+                all_inside(&ui, &format!("{how}, 1093 x 560"), halves_of(list));
+                assert!(ui.get_preview_plane_px_h() <= full, "{how}");
+                assert!(whole_dots(&ui, 96), "{how}");
+                sized(&ui, 1093.0, short_h);
+                all_inside(&ui, &format!("{how}, 1093 x {short_h}"), halves_of(list));
+                let short = ui.get_preview_plane_px_h();
+                assert!(short < full, "{how}: {short} of {full} in 1093 x {short_h}");
+                assert!(whole_dots(&ui, 96), "{how}: {short}");
+                sized(&ui, 1200.0, 672.0);
+                assert_eq!(ui.get_preview_plane_px_h(), full, "{how}: given back");
+                all_inside(&ui, &format!("{how}, 1200 x 672 again"), halves_of(list));
+            }
+        }
+    }
 }

@@ -67,12 +67,15 @@
 //!
 //! [`Order::Print`] runs [`crate::job::print_labels`] on the connected printer:
 //! a liveness check, then one one-copy job per label, with the options
-//! `relabel-cli label` uses ([`PrintOptions::for_identity`]). Every Print gets
-//! exactly one answer: [`Heard::PrintRefused`] with nothing sent, or
+//! `relabel-cli label` uses ([`PrintOptions::chosen`]): the model's own density
+//! and label type, or the ones the Print chose, checked against the model. Every
+//! Print gets exactly one answer: [`Heard::PrintRefused`] with nothing sent, or
 //! [`Heard::JobEnded`], with [`Heard::Job`] news before it.
 
 use crate::error::{JobError, SessionError, TransportError};
-use crate::job::{PrintOptions, Reached, RunEnd, RunNews, RunReport, Timeouts, print_labels};
+use crate::job::{
+    BadSetting, Chosen, PrintOptions, Reached, RunEnd, RunNews, RunReport, Timeouts, print_labels,
+};
 use crate::printer::{HandshakeStep, Identity, handshake_with};
 use crate::session::{Closer, Session};
 use crate::transport::ble::{self, BleTransport};
@@ -140,9 +143,14 @@ pub enum Order {
     /// Stop whatever is in progress, close any link, and end the actor.
     Shutdown,
     /// Print this page as `labels` labels, one one-copy job each, on the
-    /// connected printer. Answered with [`Heard::JobEnded`] or
+    /// connected printer, at the density and label type `chosen` names and the
+    /// model's own for what it leaves out. Answered with [`Heard::JobEnded`] or
     /// [`Heard::PrintRefused`], and nothing else.
-    Print { page: EncodedPage, labels: u16 },
+    Print {
+        page: EncodedPage,
+        labels: u16,
+        chosen: Chosen,
+    },
     /// Start no more labels once the one in hand has printed. Ignored, with no
     /// answer, when no job is running.
     StopAfterLabel,
@@ -159,6 +167,8 @@ pub enum PrintRefusal {
     BadCount,
     /// The printer's head is unknown or ambiguous, or narrower than the page.
     WrongHead,
+    /// The chosen density or label type is not one the printer's model takes.
+    BadSetting(BadSetting),
 }
 
 /// Whether the link was still up when a job ended.
@@ -251,9 +261,11 @@ pub struct Facts {
     pub max_write: usize,
     /// Whether relabel can draw for this printer at all.
     pub printable: Result<(), NotPrintable>,
-    /// The density a print on it is sent with.
+    /// The density a print on it is sent with when none is chosen: the model's
+    /// default ([`crate::Settings::defaults`]).
     pub print_density: u8,
-    /// The label type a print on it is sent with.
+    /// The label type a print on it is sent with when none is chosen: the first
+    /// its model lists.
     pub print_label_type: LabelType,
 }
 
@@ -664,6 +676,8 @@ impl JobSoFar {
                 self.reached = Reached::Settings;
                 self.in_flight = false;
             }
+            // Nothing moves: the job goes on without it.
+            RunNews::Skipped { .. } => {}
         }
     }
 
@@ -742,8 +756,12 @@ impl Actor {
                     self.close_link().await;
                     return;
                 }
-                Order::Print { page, labels } => {
-                    next = self.print(ticket, page, labels).await;
+                Order::Print {
+                    page,
+                    labels,
+                    chosen,
+                } => {
+                    next = self.print(ticket, page, labels, chosen).await;
                 }
                 // Nothing is running, so there is nothing to stop.
                 Order::StopAfterLabel => {}
@@ -878,13 +896,19 @@ impl Actor {
         }
     }
 
-    /// Print `page` as `labels` one-copy jobs on the connected printer. See
-    /// the module note.
+    /// Print `page` as `labels` one-copy jobs on the connected printer, at the
+    /// settings `chosen` names. See the module note.
     ///
     /// Returns the order to carry out next: the last one that arrived
     /// mid-job other than Print and StopAfterLabel, except that a Shutdown,
     /// once kept, stays.
-    async fn print(&mut self, ticket: u64, page: EncodedPage, labels: u16) -> Option<(u64, Order)> {
+    async fn print(
+        &mut self,
+        ticket: u64,
+        page: EncodedPage,
+        labels: u16,
+        chosen: Chosen,
+    ) -> Option<(u64, Order)> {
         let refuse = |why| Heard::PrintRefused { ticket, why };
         let Some(live) = self.link.as_mut() else {
             self.say(refuse(PrintRefusal::NotConnected));
@@ -900,8 +924,14 @@ impl Actor {
             return None;
         }
 
+        let opts = match PrintOptions::chosen(&live.identity, chosen) {
+            Ok(opts) => opts,
+            Err(bad) => {
+                self.say(refuse(PrintRefusal::BadSetting(bad)));
+                return None;
+            }
+        };
         let flow = live.identity.flow();
-        let opts = PrintOptions::for_identity(&live.identity, None);
         let check = HeartbeatKind::for_protocol(live.identity.protocol);
         let stop = AtomicBool::new(false);
         let mut next: Option<(u64, Order)> = None;

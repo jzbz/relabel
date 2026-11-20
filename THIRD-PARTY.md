@@ -205,21 +205,22 @@ On Linux the GUI now links `libdbus-1` as well (see System libraries).
   use in an embedded system and exposing Slint's API, neither of which this
   does.
 
-  **Section 2 is met by the About pane, on a reading still to be settled.** It
-  requires either Slint's `AboutSlint` widget in an About screen or dialog
-  "that is accessible from the top level menu of the Application"
-  (`packaging/licenses/LicenseRef-Slint-Royalty-free-2.0.md:25`), or Slint's
-  attribution badge on a public page, preferably where the binaries are
-  downloaded. The licence names the widget itself, so an About screen with only
-  a line of text naming Slint is not what it asks for. relabel has no menu bar.
-  Its top level is the File bar, which this project reads as the top level
+  **Section 2 is met by the About pane, on a reading still to be settled, and
+  by the README's badge wherever the README is a public page.** It requires
+  either Slint's `AboutSlint` widget in an About screen or dialog "that is
+  accessible from the top level menu of the Application"
+  (`packaging/licenses/LicenseRef-Slint-Royalty-free-2.0.md:25`),
+  or Slint's attribution badge on a public page, preferably where the binaries
+  are downloaded. The licence names the widget itself, so an About screen with
+  only a line of text naming Slint is not what it asks for. relabel has no menu
+  bar. Its top level is the File bar, which this project reads as the top level
   menu the licence means, and the File bar's sixth button, About, opens the
   About pane, as F1 does. That reading is relabel's own and has not been put to
-  Slint; publishing the badge would meet section 2 without it. The pane shows
-  the widget as Slint ships it - the MadeWithSlint logo, the line with Slint's
-  version and address, and the click that opens slint.dev - beside relabel's
-  own version, copyright, licence and repository
-  (`crates/relabel-gui/ui/about.slint`).
+  Slint; the badge, which the README carries (below), meets section 2 without
+  it wherever the README is a public page. The pane shows the widget as Slint
+  ships it - the MadeWithSlint logo, the line with Slint's version and
+  address, and the click that opens slint.dev - beside relabel's own version,
+  copyright, licence and repository (`crates/relabel-gui/ui/about.slint`).
   Tests hold it there: `tests/about_flow.rs` finds the widget's logo in the
   pane, at a size that shows it and wholly inside it, in the default window and
   in two shorter ones, where relabel's lines scroll so that the widget stays
@@ -234,8 +235,11 @@ On Linux the GUI now links `libdbus-1` as well (see System libraries).
   from the keyboard, which it does not: the click is the pointer's alone, and
   the address it opens is in the line a screen reader reads. The widget's line
   says the Slint version it came with, so it follows an update by itself. The
-  badge is published nowhere: putting it on the README or a release page is a
-  decision of its own, and the one that would close the question above.
+  badge is in the README's Licence section, linked to slint.dev, which meets
+  section 2(b) wherever the README is a public page and closes the question
+  above there. The licence prefers the page the binaries are downloaded from,
+  and relabel publishes no binaries yet: a release page should carry the badge
+  too.
 
   It is also the one licence in the notice file that cargo-about cannot carry:
   a `LicenseRef` has no canonical text and a clarification does not give the

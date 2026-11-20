@@ -709,7 +709,7 @@ pub trait ChoiceItem: Clone + 'static {
 ///
 /// Over the file half rather than beside it, because the pane is opened by a file
 /// command and shares the popups' one place (`filing`), and closing it is a file
-/// command too. Setters, the one getter the focus serial needs, and the three
+/// command too. Setters, the one getter the focus serial needs, and the six
 /// callbacks: every sentence, face, flag and focus target is `printing`'s or
 /// `proof`'s, and the pane decides nothing.
 pub trait PrintHost: FileHost {
@@ -752,6 +752,18 @@ pub trait PrintHost: FileHost {
     fn set_preview_job_done(&self, done: f32);
     fn set_preview_job_says(&self, says: slint::SharedString);
     fn set_preview_image_label(&self, label: slint::SharedString);
+    /// The density and the label type a print goes with, shown with Print and
+    /// only then: the density, its range in numbers and in words, what its spin
+    /// button says, the model's label types in its own order and which of them is
+    /// chosen. Each shows what is pushed, and nothing it is pressed to.
+    fn set_preview_settings_shown(&self, shown: bool);
+    fn set_preview_density(&self, density: i32);
+    fn set_preview_density_min(&self, min: i32);
+    fn set_preview_density_max(&self, max: i32);
+    fn set_preview_density_says(&self, says: slint::SharedString);
+    fn set_preview_density_range(&self, range: slint::SharedString);
+    fn set_preview_label_types(&self, faces: slint::ModelRc<slint::SharedString>);
+    fn set_preview_label_type(&self, index: i32);
     /// Where the keyboard goes: `printing::Focus::token`. Read by the pane when it
     /// opens, and again whenever the serial below changes.
     fn set_preview_focus_to(&self, to: i32);
@@ -765,6 +777,15 @@ pub trait PrintHost: FileHost {
     fn on_preview_choose(&self, f: impl FnMut(i32) + 'static);
     /// The Copies field's text, on every edit.
     fn on_preview_copies_edited(&self, f: impl FnMut(slint::SharedString) + 'static);
+    /// The density stepped by one, up or down.
+    fn on_preview_density_stepped(&self, f: impl FnMut(i32) + 'static);
+    /// A density written whole, as an assistive technology writes one.
+    fn on_preview_density_written(&self, f: impl FnMut(slint::SharedString) + 'static);
+    /// A label type, by its place in the model's list.
+    fn on_preview_label_type_chosen(&self, f: impl FnMut(i32) + 'static);
+    /// The height the pane leaves its image, in logical pixels: as it opens, and
+    /// whenever the window, or what the pane shows besides the image, moves it.
+    fn on_preview_image_room(&self, f: impl FnMut(f32) + 'static);
 }
 
 /// Bind a compiled shell window and its two structs to [`crate::print`]. Once for
@@ -881,6 +902,30 @@ macro_rules! impl_print_host {
             fn set_preview_image_label(&self, label: slint::SharedString) {
                 <$win>::set_preview_image_label(self, label)
             }
+            fn set_preview_settings_shown(&self, shown: bool) {
+                <$win>::set_preview_settings_shown(self, shown)
+            }
+            fn set_preview_density(&self, density: i32) {
+                <$win>::set_preview_density(self, density)
+            }
+            fn set_preview_density_min(&self, min: i32) {
+                <$win>::set_preview_density_min(self, min)
+            }
+            fn set_preview_density_max(&self, max: i32) {
+                <$win>::set_preview_density_max(self, max)
+            }
+            fn set_preview_density_says(&self, says: slint::SharedString) {
+                <$win>::set_preview_density_says(self, says)
+            }
+            fn set_preview_density_range(&self, range: slint::SharedString) {
+                <$win>::set_preview_density_range(self, range)
+            }
+            fn set_preview_label_types(&self, faces: slint::ModelRc<slint::SharedString>) {
+                <$win>::set_preview_label_types(self, faces)
+            }
+            fn set_preview_label_type(&self, index: i32) {
+                <$win>::set_preview_label_type(self, index)
+            }
             fn set_preview_focus_to(&self, to: i32) {
                 <$win>::set_preview_focus_to(self, to)
             }
@@ -901,6 +946,18 @@ macro_rules! impl_print_host {
             }
             fn on_preview_copies_edited(&self, f: impl FnMut(slint::SharedString) + 'static) {
                 <$win>::on_preview_copies_edited(self, f)
+            }
+            fn on_preview_density_stepped(&self, f: impl FnMut(i32) + 'static) {
+                <$win>::on_preview_density_stepped(self, f)
+            }
+            fn on_preview_density_written(&self, f: impl FnMut(slint::SharedString) + 'static) {
+                <$win>::on_preview_density_written(self, f)
+            }
+            fn on_preview_label_type_chosen(&self, f: impl FnMut(i32) + 'static) {
+                <$win>::on_preview_label_type_chosen(self, f)
+            }
+            fn on_preview_image_room(&self, f: impl FnMut(f32) + 'static) {
+                <$win>::on_preview_image_room(self, f)
             }
         }
     };

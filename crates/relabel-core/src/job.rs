@@ -30,7 +30,7 @@ use crate::error::JobError;
 use crate::printer::Identity;
 use crate::session::{PrinterEvent, Session};
 use relabel_proto::{
-    EncodedPage, LabelType, PrintFlow,
+    EncodedPage, LabelType, ModelSpec, PrintFlow,
     parse::PrintStatus,
     payload::{self, PageColor},
 };
@@ -44,7 +44,7 @@ use tokio::time::{Instant, timeout};
 /// Taken from the tighter of the two published sets, the one that came from
 /// hardware rather than from a library's defaults. All of them are settings
 /// because the only way to know is to try.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeouts {
     pub default: Duration,
     pub settings: Duration,
@@ -83,7 +83,7 @@ impl Default for Timeouts {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrintOptions {
     pub density: u8,
     pub label_type: LabelType,
@@ -119,12 +119,11 @@ impl PrintOptions {
         self
     }
 
-    /// What `relabel-cli label` prints one label with on this printer: the
-    /// model's default density unless `density` says otherwise, else 2; the
-    /// first label type the model lists, else labels with gaps; one copy.
-    ///
-    /// The command line spells the same expression out itself; a unit test
-    /// holds the two together.
+    /// What a print on this printer goes with when nothing is chosen, or with
+    /// `density` taken as it is: the model's default density unless `density`
+    /// says otherwise, else 2; the first label type the model lists, else
+    /// labels with gaps; one copy. Nothing is checked: [`PrintOptions::chosen`]
+    /// is the same with a chosen value checked against the model.
     pub fn for_identity(id: &Identity, density: Option<u8>) -> PrintOptions {
         let model = id.model;
         PrintOptions {
@@ -136,6 +135,162 @@ impl PrintOptions {
             ..PrintOptions::default()
         }
         .for_model(id.model_id)
+    }
+
+    /// [`PrintOptions::for_identity`] with nothing chosen, and with whatever
+    /// `chosen` names in place of the defaults once [`Settings::choose`] has
+    /// checked it against the printer's model. Every print relabel sends is
+    /// built here: the command line's `print` and `label`, with `--density`,
+    /// its `ruler`, with nothing chosen, and the editor's, with the print
+    /// pane's choice. The one exception is `print --density` on a printer of no
+    /// known model, which this refuses and the command line sends as given,
+    /// through [`PrintOptions::for_identity`]. With nothing chosen it is exactly `for_identity(id,
+    /// None)`. The check is against `id.model`, the first model the wire id
+    /// names; on an id several models share, that one allows nothing the
+    /// others do not (a unit test holds the registry to it).
+    pub fn chosen(id: &Identity, chosen: Chosen) -> Result<PrintOptions, BadSetting> {
+        let s = Settings::choose(id.model, chosen)?;
+        Ok(PrintOptions {
+            density: s.density,
+            label_type: s.label_type,
+            ..PrintOptions::for_identity(id, None)
+        })
+    }
+}
+
+/// The density and label type a print is sent with, before every label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    pub density: u8,
+    pub label_type: LabelType,
+}
+
+/// A density and a label type someone chose, each `None` for the model's own
+/// default. Lasts as long as whoever holds it: relabel keeps no settings file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Chosen {
+    pub density: Option<u8>,
+    pub label_type: Option<LabelType>,
+}
+
+/// Which setting a printer was sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Setting {
+    Density,
+    LabelType,
+}
+
+/// Why a chosen density or label type cannot be sent to a printer. Nothing is
+/// sent when one is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadSetting {
+    /// A value was chosen for a printer relabel does not know the model of, so
+    /// there is no range or list to check it against.
+    NoModel,
+    /// The density is outside the model's own range, `min` to `max`, which is
+    /// one density when they are the same.
+    Density {
+        model: &'static str,
+        density: u8,
+        min: u8,
+        max: u8,
+    },
+    /// The label type is not one the model lists.
+    LabelType {
+        model: &'static str,
+        label_type: LabelType,
+    },
+}
+
+impl std::fmt::Display for BadSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BadSetting::NoModel => f.write_str(
+                "relabel does not know this printer's model, so it has no density range or label \
+                 types to check a choice against",
+            ),
+            BadSetting::Density {
+                model,
+                density,
+                min,
+                max,
+            } if min == max => write!(
+                f,
+                "density {density} is not the {model}'s one density, {min}"
+            ),
+            BadSetting::Density {
+                model,
+                density,
+                min,
+                max,
+            } => write!(
+                f,
+                "density {density} is outside the {model}'s range, {min} to {max}"
+            ),
+            BadSetting::LabelType { model, label_type } => write!(
+                f,
+                "label type {} ({}) is not one the {model} lists",
+                label_type.code(),
+                label_type.label()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BadSetting {}
+
+impl Settings {
+    /// What a print goes with when nothing is chosen, as
+    /// [`PrintOptions::for_identity`] gives it: the model's default density,
+    /// else 2; the first label type it lists, else labels with gaps.
+    pub fn defaults(model: Option<&ModelSpec>) -> Settings {
+        Settings {
+            density: model.map(|m| m.density.2).unwrap_or(2),
+            label_type: model
+                .and_then(|m| m.label_types.first().copied())
+                .unwrap_or(LabelType::Gap),
+        }
+    }
+
+    /// The defaults, with what `chosen` names in their place, each checked
+    /// against the model: a density inside its own range, `density.0` to
+    /// `density.1`, and a label type it lists. Out of range is refused, never
+    /// clamped, so nobody prints at a density they did not ask for. A choice for
+    /// a printer with no model is refused, since there is nothing to check it
+    /// against; nothing chosen is never refused.
+    pub fn choose(
+        model: Option<&'static ModelSpec>,
+        chosen: Chosen,
+    ) -> Result<Settings, BadSetting> {
+        let mut s = Settings::defaults(model);
+        if chosen == Chosen::default() {
+            return Ok(s);
+        }
+        let Some(m) = model else {
+            return Err(BadSetting::NoModel);
+        };
+        if let Some(density) = chosen.density {
+            let (min, max, _) = m.density;
+            if !(min..=max).contains(&density) {
+                return Err(BadSetting::Density {
+                    model: m.name,
+                    density,
+                    min,
+                    max,
+                });
+            }
+            s.density = density;
+        }
+        if let Some(label_type) = chosen.label_type {
+            if !m.label_types.contains(&label_type) {
+                return Err(BadSetting::LabelType {
+                    model: m.name,
+                    label_type,
+                });
+            }
+            s.label_type = label_type;
+        }
+        Ok(s)
     }
 }
 
@@ -158,6 +313,9 @@ enum Stage {
     Rows,
     /// The printer's own figures, while the job waits for its counter.
     Waiting(Progress),
+    /// The printer answered a setting with "not supported", and the job went
+    /// on without it.
+    Skipped(Setting),
 }
 
 /// How far the label in hand had got when a run of labels ended. Ordered, so
@@ -192,6 +350,10 @@ pub enum RunNews {
     },
     /// Label `n`'s job ended with its counter reached.
     Printed { n: u16, of: u16 },
+    /// The printer answered label `n`'s `setting` with "not supported", so the
+    /// job went on without it and the label prints at whatever the printer
+    /// holds. Said for each label it happens to.
+    Skipped { n: u16, of: u16, setting: Setting },
 }
 
 /// How a run of labels ended.
@@ -309,6 +471,7 @@ pub async fn print_labels(
                         });
                     }
                 }
+                Stage::Skipped(setting) => on_news(RunNews::Skipped { n, of, setting }),
             },
         )
         .await;
@@ -346,7 +509,22 @@ pub async fn print(
     flow: PrintFlow,
     pages: &[EncodedPage],
     opts: &PrintOptions,
+    on_progress: impl FnMut(Progress),
+) -> Result<(), JobError> {
+    print_saying(session, flow, pages, opts, on_progress, |_| {}).await
+}
+
+/// [`print()`], sending exactly the same frames, with each setting the printer
+/// answered "not supported" handed to `on_skipped`, once for every job it
+/// happens in. The job goes on without it either way, and the label prints at
+/// whatever the printer holds, so a caller that chose the value can say so.
+pub async fn print_saying(
+    session: &Session,
+    flow: PrintFlow,
+    pages: &[EncodedPage],
+    opts: &PrintOptions,
     mut on_progress: impl FnMut(Progress),
+    mut on_skipped: impl FnMut(Setting),
 ) -> Result<(), JobError> {
     if pages.is_empty() {
         return Ok(());
@@ -375,14 +553,14 @@ pub async fn print(
                 pages,
                 &batch_opts,
                 Instant::now(),
-                &mut |stage: Stage| {
-                    if let Stage::Waiting(p) = stage {
-                        on_progress(Progress {
-                            page: base + p.page,
-                            total: grand_total,
-                            ..p
-                        })
-                    }
+                &mut |stage: Stage| match stage {
+                    Stage::Waiting(p) => on_progress(Progress {
+                        page: base + p.page,
+                        total: grand_total,
+                        ..p
+                    }),
+                    Stage::Skipped(setting) => on_skipped(setting),
+                    Stage::Rows => {}
                 },
             )
             .await?;
@@ -391,11 +569,18 @@ pub async fn print(
         return Ok(());
     }
 
-    one_job(session, flow, pages, opts, started, &mut |stage: Stage| {
-        if let Stage::Waiting(p) = stage {
-            on_progress(p)
-        }
-    })
+    one_job(
+        session,
+        flow,
+        pages,
+        opts,
+        started,
+        &mut |stage: Stage| match stage {
+            Stage::Waiting(p) => on_progress(p),
+            Stage::Skipped(setting) => on_skipped(setting),
+            Stage::Rows => {}
+        },
+    )
     .await
 }
 
@@ -471,21 +656,24 @@ async fn run(
     let t = &opts.timeouts;
 
     // Settings first, in the order this flow wants them. A setting the printer
-    // answers with 0x00 (not supported) is skipped; a 0xDB fault report fails
-    // the job before any row is sent, and PrintEnd still follows. (A bare 0x00
-    // byte in the setting's own reply is a refusal, sent again by
-    // `accepted_step`.)
+    // answers with a frame of command 0x00 (not supported) is skipped, and the
+    // skip is reported, so a caller that chose the value can say it was not
+    // taken; a 0xDB fault report fails the job before any row is sent, and
+    // PrintEnd still follows. (A bare 0x00 byte in the setting's own reply is a
+    // refusal, sent again by `accepted_step`.)
     let density = payload::set_density(opts.density);
     let label_type = payload::set_label_type(opts.label_type);
+    let density = (density, "SetDensity", Setting::Density);
+    let label_type = (label_type, "SetLabelType", Setting::LabelType);
     let ordered = if flow.label_type_before_density() {
-        [(label_type, "SetLabelType"), (density, "SetDensity")]
+        [label_type, density]
     } else {
-        [(density, "SetDensity"), (label_type, "SetLabelType")]
+        [density, label_type]
     };
-    for (f, step) in ordered {
+    for (f, step, setting) in ordered {
         match accepted_step(session, f, t.settings, step, t).await {
             Ok(_) => {}
-            Err(JobError::Session(e)) if e.is_unsupported() => {}
+            Err(JobError::Session(e)) if e.is_unsupported() => on_stage(Stage::Skipped(setting)),
             Err(e) => return Err(e),
         }
     }
@@ -682,7 +870,8 @@ mod tests {
         }
     }
 
-    /// relabel-cli's `label.rs`, spelled out as it is there.
+    /// relabel-cli's `label.rs`, spelled out as it was there before the
+    /// command line called [`PrintOptions::chosen`].
     fn cli_formula(id: &Identity, density: Option<u8>) -> PrintOptions {
         let model = id.model;
         PrintOptions {
@@ -694,17 +883,6 @@ mod tests {
             ..PrintOptions::default()
         }
         .for_model(id.model_id)
-    }
-
-    fn fields(o: &PrintOptions) -> (u8, LabelType, u16, PageColor, Option<u16>, Duration) {
-        (
-            o.density,
-            o.label_type,
-            o.copies,
-            o.color,
-            o.copies_per_job,
-            o.timeouts.job,
-        )
     }
 
     #[test]
@@ -730,11 +908,275 @@ mod tests {
             for density in [None, Some(1), Some(5)] {
                 let id = identity(model_id);
                 assert_eq!(
-                    fields(&PrintOptions::for_identity(&id, density)),
-                    fields(&cli_formula(&id, density)),
+                    PrintOptions::for_identity(&id, density),
+                    cli_formula(&id, density),
                     "model {model_id:?}, density {density:?}"
                 );
             }
         }
+    }
+
+    /// The command line's proven path, held: for every model in the registry,
+    /// every density inside its range and no density at all give exactly the
+    /// options the old inline formula gave, so the frames are the same; and
+    /// every density outside it is refused rather than sent.
+    #[test]
+    fn chosen_is_the_old_formula_inside_the_range_and_refused_outside_it() {
+        let mut ids: Vec<u16> = models::MODELS
+            .iter()
+            .flat_map(|m| m.wire_ids.iter().copied())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert!(ids.len() >= 70, "{} wire ids", ids.len());
+        for wire in ids {
+            let id = identity(Some(wire));
+            let m = id.model.expect("a registry id has a model");
+            let (min, max, default) = m.density;
+            assert!((min..=max).contains(&default), "{}", m.name);
+            let nothing = PrintOptions::chosen(&id, Chosen::default()).expect("nothing chosen");
+            assert_eq!(nothing, cli_formula(&id, None), "{}", m.name);
+            for density in min..=max {
+                let chosen = Chosen {
+                    density: Some(density),
+                    label_type: None,
+                };
+                let got = PrintOptions::chosen(&id, chosen).expect("inside the range");
+                assert_eq!(
+                    got,
+                    cli_formula(&id, Some(density)),
+                    "{} at density {density}",
+                    m.name
+                );
+            }
+            for density in (0..min).chain(max.saturating_add(1)..=u8::MAX) {
+                let chosen = Chosen {
+                    density: Some(density),
+                    label_type: None,
+                };
+                let refused = PrintOptions::chosen(&id, chosen).map(|o| o.density);
+                assert_eq!(
+                    refused,
+                    Err(BadSetting::Density {
+                        model: m.name,
+                        density,
+                        min,
+                        max
+                    }),
+                    "{} at density {density}",
+                    m.name
+                );
+                // The range in words, or the one density a model has.
+                let words = refused.unwrap_err().to_string();
+                let range = if min == max {
+                    format!("is not the {}'s one density, {min}", m.name)
+                } else {
+                    format!("is outside the {}'s range, {min} to {max}", m.name)
+                };
+                assert_eq!(words, format!("density {density} {range}"));
+            }
+        }
+        // No model: nothing chosen is the old formula's density 2 and gaps, and
+        // anything chosen is refused, with nothing to check it against.
+        let id = identity(None);
+        let nothing = PrintOptions::chosen(&id, Chosen::default()).unwrap();
+        assert_eq!(nothing, cli_formula(&id, None));
+        for chosen in [
+            Chosen {
+                density: Some(3),
+                label_type: None,
+            },
+            Chosen {
+                density: None,
+                label_type: Some(LabelType::Gap),
+            },
+        ] {
+            assert_eq!(
+                PrintOptions::chosen(&id, chosen).map(|o| o.density),
+                Err(BadSetting::NoModel)
+            );
+        }
+    }
+
+    /// The D110_M, the one printer this has run on: 1 to 5, default 3; gaps or
+    /// transparent, default gaps; never continuous tape. Beside it, the D110's
+    /// narrower range and the ET10's single density in words.
+    #[test]
+    fn the_d110_m_takes_densities_1_to_5_and_two_label_types() {
+        let m = models::lookup(2320);
+        assert_eq!(m.map(|m| m.name), Some("D110_M"));
+        assert_eq!(
+            models::by_wire_id(2320).count(),
+            1,
+            "2320 is the D110_M alone"
+        );
+        assert_eq!(
+            Settings::defaults(m),
+            Settings {
+                density: 3,
+                label_type: LabelType::Gap
+            }
+        );
+        let pick = |density, label_type| {
+            Settings::choose(
+                m,
+                Chosen {
+                    density,
+                    label_type,
+                },
+            )
+        };
+        assert_eq!(
+            pick(Some(5), Some(LabelType::Transparent)),
+            Ok(Settings {
+                density: 5,
+                label_type: LabelType::Transparent
+            })
+        );
+        assert_eq!(
+            pick(Some(1), None),
+            Ok(Settings {
+                density: 1,
+                label_type: LabelType::Gap
+            })
+        );
+        let six = pick(Some(6), None).unwrap_err();
+        assert_eq!(
+            six.to_string(),
+            "density 6 is outside the D110_M's range, 1 to 5"
+        );
+        let tape = pick(None, Some(LabelType::Continuous)).unwrap_err();
+        assert_eq!(
+            tape,
+            BadSetting::LabelType {
+                model: "D110_M",
+                label_type: LabelType::Continuous
+            }
+        );
+        assert_eq!(
+            tape.to_string(),
+            "label type 3 (Continuous) is not one the D110_M lists"
+        );
+        // The D110 is 1 to 3, so 5 is refused on it, where for_identity sends it.
+        let d110 = models::lookup(2304);
+        assert_eq!(
+            Settings::choose(
+                d110,
+                Chosen {
+                    density: Some(5),
+                    label_type: None
+                }
+            )
+            .unwrap_err()
+            .to_string(),
+            "density 5 is outside the D110's range, 1 to 3"
+        );
+        // The ET10 has one density, 3, and says so rather than "3 to 3".
+        let et10 = models::lookup(5376);
+        assert_eq!(et10.map(|m| (m.name, m.density)), Some(("ET10", (3, 3, 3))));
+        assert_eq!(
+            Settings::choose(
+                et10,
+                Chosen {
+                    density: Some(4),
+                    label_type: None
+                }
+            )
+            .unwrap_err()
+            .to_string(),
+            "density 4 is not the ET10's one density, 3"
+        );
+        assert_eq!(
+            BadSetting::NoModel.to_string(),
+            "relabel does not know this printer's model, so it has no density range or label \
+             types to check a choice against"
+        );
+    }
+
+    /// Every label type a model lists can be chosen on it, and nothing else.
+    #[test]
+    fn a_label_type_is_taken_only_from_the_models_own_list() {
+        let all = [
+            LabelType::Gap,
+            LabelType::Black,
+            LabelType::Continuous,
+            LabelType::Hole,
+            LabelType::Transparent,
+            LabelType::PvcTag,
+            LabelType::BlackMarkGap,
+            LabelType::HeatShrinkTube,
+        ];
+        for m in models::MODELS.iter() {
+            for t in all {
+                let got = Settings::choose(
+                    Some(m),
+                    Chosen {
+                        density: None,
+                        label_type: Some(t),
+                    },
+                );
+                assert_eq!(got.is_ok(), m.label_types.contains(&t), "{} {t:?}", m.name);
+            }
+        }
+    }
+
+    /// A choice is checked against `Identity::model`, the first of the models
+    /// that share a wire id. On every shared id that model's range and label
+    /// types lie inside every other candidate's, so whatever it allows suits
+    /// whichever of them the printer is. That is why a B3S or a JCB3S reporting
+    /// 256 is refused transparent labels, which both list: the A8, also 256,
+    /// does not. The defaults are the first model's too, as they always were:
+    /// on 256 the A8's black marks, and on 2305 the D110's density 2, where a
+    /// Hi-D110's is 3.
+    #[test]
+    fn on_a_shared_id_the_first_model_allows_nothing_another_does_not() {
+        let mut ids: Vec<u16> = models::MODELS
+            .iter()
+            .flat_map(|m| m.wire_ids.iter().copied())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut shared = Vec::new();
+        for wire in ids {
+            let all: Vec<_> = models::by_wire_id(wire).collect();
+            let (first, rest) = all.split_first().expect("a registry id has a model");
+            assert_eq!(identity(Some(wire)).model.map(|m| m.name), Some(first.name));
+            for m in rest {
+                let ((lo, hi, _), (min, max, _)) = (first.density, m.density);
+                assert!(
+                    min <= lo && hi <= max,
+                    "{wire}: the {}'s {lo} to {hi} inside the {}'s {min} to {max}",
+                    first.name,
+                    m.name
+                );
+                for t in first.label_types {
+                    assert!(
+                        m.label_types.contains(t),
+                        "{wire}: the {}'s {t:?} on the {}",
+                        first.name,
+                        m.name
+                    );
+                }
+            }
+            if !rest.is_empty() {
+                shared.push(wire);
+            }
+        }
+        assert_eq!(shared, [256, 512, 2305], "the shared ids");
+        let a8 = identity(Some(256));
+        assert_eq!(a8.model.map(|m| m.name), Some("A8"));
+        let clear = Chosen {
+            density: None,
+            label_type: Some(LabelType::Transparent),
+        };
+        assert_eq!(
+            PrintOptions::chosen(&a8, clear).unwrap_err(),
+            BadSetting::LabelType {
+                model: "A8",
+                label_type: LabelType::Transparent
+            }
+        );
+        assert_eq!(Settings::defaults(a8.model).label_type, LabelType::Black);
+        assert_eq!(Settings::defaults(identity(Some(2305)).model).density, 2);
     }
 }

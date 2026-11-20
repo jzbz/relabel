@@ -32,6 +32,15 @@
 //! job ends it is let go, and the document is drawn again if the pane is open.
 //! A job's news repaints nothing but the Printer line and the job line.
 //!
+//! # Density and label type
+//!
+//! A step, a written density or a label type is a command like any other, and
+//! takes the full push: the facts line, Close's description and Print's carry
+//! the settings, and the image is put back as it was. The proof is not drawn
+//! again, and its generation does not move, since the page does not change: a
+//! Print straight after still sends the page the pane shows, and never meets
+//! the stale sentence for a change that is not to the label.
+//!
 //! # Closing the window during a job
 //!
 //! The close is held ([`Prints::hold_close`]), and no label starts after the one
@@ -70,6 +79,20 @@
 //! the single image's larger box. The grey travels inside the proof, so it is
 //! never older or newer than the dots beside it, and the pane changes nothing: a
 //! halftone or a threshold is the inspector's to change, per image.
+//!
+//! # When the window is short
+//!
+//! The pane is never taller than the room down to the status line. Past it the
+//! issue list scrolls, down to its least, and then the image gives way: the pane
+//! says how tall the image may be, from what everything else in it takes at its
+//! least (print.slint, `image-room`), as it opens and whenever that changes - a
+//! resize, a connect bringing the density and the label type, a failure
+//! wrapping the step line - and the dots are fitted again to the lower of that
+//! and the box above, by the same whole-dot rule, so they get fewer pixels to
+//! the dot rather than a fractional scale. The two halves share what
+//! is left less the 8 between them. Where the window has the room the box is
+//! the one above and nothing moves. The height the image may take does not
+//! depend on the image, so fitting it again moves nothing further.
 
 use crate::canvas::{Canvas, PanePush, said_again};
 use crate::doc::Doc;
@@ -104,6 +127,8 @@ const IMAGE_H: f32 = 200.0;
 /// one pixel to the dot at scale 1.
 const SPLIT_INSET: f32 = 96.0;
 const SPLIT_H: f32 = 96.0;
+/// The spacing between the two halves, in logical pixels (print.slint).
+const SPLIT_GAP: f32 = 8.0;
 
 /// Everything `drive` needs, shared by every callback.
 pub struct Prints<H: PrintHost> {
@@ -125,6 +150,11 @@ pub struct Prints<H: PrintHost> {
     close_replay: RefCell<Option<CloseReplay<H>>>,
     /// The issue list's one model, for `rows`' reason.
     issues: Rc<VecModel<H::Issue>>,
+    /// The height the pane last said its image may take, in logical pixels; none
+    /// before it has first opened.
+    image_room: Cell<Option<f32>>,
+    /// The box the image shown was fitted to, in physical pixels.
+    image_box: Cell<Option<(u32, u32)>>,
 }
 
 /// Wire the Printer line and the print pane to a window whose canvas is wired
@@ -152,6 +182,8 @@ pub fn wire<H: PrintHost>(
         printing_proof: RefCell::new(None),
         close_replay: RefCell::new(None),
         issues: Rc::new(VecModel::default()),
+        image_room: Cell::new(None),
+        image_box: Cell::new(None),
     });
     host.set_preview_issues(ModelRc::from(prints.issues.clone()));
 
@@ -229,6 +261,43 @@ pub fn wire<H: PrintHost>(
                 return;
             };
             prints.drive(&host, PrintCmd::Copies(text.to_string()));
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_preview_density_stepped(move |by| {
+            let Some(host) = prints.host.upgrade() else {
+                return;
+            };
+            let by = if by < 0 { -1 } else { 1 };
+            prints.drive(&host, PrintCmd::DensityStep(by));
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_preview_density_written(move |text| {
+            let Some(host) = prints.host.upgrade() else {
+                return;
+            };
+            prints.drive(&host, PrintCmd::Density(text.to_string()));
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_preview_label_type_chosen(move |i| {
+            let (Some(host), Ok(i)) = (prints.host.upgrade(), usize::try_from(i)) else {
+                return;
+            };
+            prints.drive(&host, PrintCmd::LabelType(i));
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_preview_image_room(move |room| {
+            let Some(host) = prints.host.upgrade() else {
+                return;
+            };
+            prints.image_room_is(&host, room);
         });
     }
 
@@ -441,6 +510,21 @@ impl<H: PrintHost> Prints<H> {
         *self.proof.borrow_mut() = Some(proof);
     }
 
+    /// The pane's word on the height its image may take, which only an open pane
+    /// gives: kept for every later push, and the image fitted again now when its
+    /// box changes with it. Nothing else in the pane changes.
+    fn image_room_is(&self, host: &H, room: f32) {
+        self.image_room.set(Some(room));
+        let proof = self.shown();
+        let Some(proof) = proof.as_ref() else {
+            return;
+        };
+        let fitted = image_box(host.window(), proof.grey.is_some(), Some(room));
+        if self.image_box.get() != Some(fitted) {
+            self.push_image(host, proof);
+        }
+    }
+
     /// Everything the pane shows, from the proof it shows and `view`.
     fn push_pane(&self, host: &H, view: &LinkView) {
         let proof = self.shown();
@@ -449,9 +533,32 @@ impl<H: PrintHost> Prints<H> {
         };
         host.set_preview_verdict(proof.verdict().as_str().into());
         host.set_preview_step(view.step.as_str().into());
+        self.push_image(host, proof);
 
+        let facts = proof.facts_line(view.settings);
+        host.set_preview_facts(facts.as_str().into());
+        host.set_preview_close_says(facts.as_str().into());
+        self.write_issues(&proof.issue_rows());
+
+        let choices: Vec<H::Choice> = view
+            .choices
+            .iter()
+            .map(|(face, says)| H::Choice::of(face, says))
+            .collect();
+        host.set_preview_choices(ModelRc::new(VecModel::from(choices)));
+        host.set_preview_primary(view.primary.map_or("", |p| p.face()).into());
+        host.set_preview_primary_says(view.primary_says.as_str().into());
+        host.set_preview_primary_shown(view.primary.is_some());
+        host.set_preview_primary_default(view.primary.is_some_and(|p| p.is_default()));
+        push_job(host, view);
+    }
+
+    /// The dots, and the grey half when the proof keeps one, fitted to the box
+    /// the pane's width and the height it last said the image may take allow.
+    fn push_image(&self, host: &H, proof: &Proof) {
         let grey = proof.grey.as_ref();
-        let (box_w, box_h) = image_box(host.window(), grey.is_some());
+        let (box_w, box_h) = image_box(host.window(), grey.is_some(), self.image_room.get());
+        self.image_box.set(Some((box_w, box_h)));
         match proof
             .plane
             .as_ref()
@@ -483,23 +590,6 @@ impl<H: PrintHost> Prints<H> {
                 clear_grey(host);
             }
         }
-
-        let facts = proof.facts_line();
-        host.set_preview_facts(facts.as_str().into());
-        host.set_preview_close_says(facts.as_str().into());
-        self.write_issues(&proof.issue_rows());
-
-        let choices: Vec<H::Choice> = view
-            .choices
-            .iter()
-            .map(|(face, says)| H::Choice::of(face, says))
-            .collect();
-        host.set_preview_choices(ModelRc::new(VecModel::from(choices)));
-        host.set_preview_primary(view.primary.map_or("", |p| p.face()).into());
-        host.set_preview_primary_says(view.primary_says.as_str().into());
-        host.set_preview_primary_shown(view.primary.is_some());
-        host.set_preview_primary_default(view.primary.is_some_and(|p| p.is_default()));
-        push_job(host, view);
     }
 
     /// Bring the issue list to `rows`, row by row: rows past the new end go from
@@ -521,7 +611,8 @@ impl<H: PrintHost> Prints<H> {
     }
 }
 
-/// The job slot, the Copies field and the job line, from `view`.
+/// The job slot, the Copies field, the density and label type and the job line,
+/// from `view`.
 fn push_job<H: PrintHost>(host: &H, view: &LinkView) {
     host.set_preview_print_face(view.job_slot.map_or("", JobSlot::face).into());
     host.set_preview_print_says(view.job_slot_says.as_str().into());
@@ -542,6 +633,21 @@ fn push_job<H: PrintHost>(host: &H, view: &LinkView) {
         }
     }
     host.set_preview_image_label(view.image_label.into());
+    match &view.controls {
+        Some(c) => {
+            host.set_preview_density(i32::from(c.density));
+            host.set_preview_density_min(i32::from(c.min));
+            host.set_preview_density_max(i32::from(c.max));
+            host.set_preview_density_range(c.range.as_str().into());
+            host.set_preview_density_says(c.density_says.as_str().into());
+            let faces: Vec<slint::SharedString> =
+                c.label_types.iter().map(|f| f.as_str().into()).collect();
+            host.set_preview_label_types(ModelRc::new(VecModel::from(faces)));
+            host.set_preview_label_type(i32::try_from(c.label_type).unwrap_or(0));
+            host.set_preview_settings_shown(true);
+        }
+        None => host.set_preview_settings_shown(false),
+    }
 }
 
 /// No grey half: the pane shows the dots alone.
@@ -553,23 +659,29 @@ fn clear_grey<H: PrintHost>(host: &H) {
 }
 
 /// The box the dots are fitted into, in whole physical pixels: the single
-/// image's, or each half's when `split`.
-fn image_box(window: &slint::Window, split: bool) -> (u32, u32) {
+/// image's, or each half's when `split`, no taller than `room` allows.
+fn image_box(window: &slint::Window, split: bool, room: Option<f32>) -> (u32, u32) {
     let scale = window.scale_factor();
-    image_box_at(window.size().width as f32 / scale, scale, split)
+    image_box_at(window.size().width as f32 / scale, scale, split, room)
 }
 
 /// The pane's own arithmetic from shell.slint and print.slint, in logical
-/// pixels for a window `window_w` wide, times the display scale `scale`.
-fn image_box_at(window_w: f32, scale: f32, split: bool) -> (u32, u32) {
+/// pixels for a window `window_w` wide, times the display scale `scale`. With
+/// `room`, the height the pane says the image may take, the box is no taller
+/// than it: the single image's whole, or each half's share less the 8 between.
+fn image_box_at(window_w: f32, scale: f32, split: bool, room: Option<f32>) -> (u32, u32) {
     let pane_w = PANE_W.min(window_w - PANE_MARGIN);
     let (w, h) = if split {
-        (pane_w - SPLIT_INSET, SPLIT_H)
+        let h = room.map_or(SPLIT_H, |r| SPLIT_H.min((r - SPLIT_GAP) / 2.0));
+        (pane_w - SPLIT_INSET, h)
     } else {
-        (pane_w - IMAGE_INSET, IMAGE_H)
+        (
+            pane_w - IMAGE_INSET,
+            room.map_or(IMAGE_H, |r| IMAGE_H.min(r)),
+        )
     };
     let phys = |logical: f32| ((logical * scale).floor() as u32).max(1);
-    (phys(w.max(1.0)), phys(h))
+    (phys(w.max(1.0)), phys(h.max(1.0)))
 }
 
 #[cfg(test)]
@@ -585,10 +697,36 @@ mod tests {
         let single = [(860, 200), (1075, 250), (1290, 300), (1720, 400)];
         let split = [(824, 96), (1030, 120), (1236, 144), (1648, 192)];
         for (i, s) in [1.0, 1.25, 1.5, 2.0].into_iter().enumerate() {
-            assert_eq!(image_box_at(1200.0, s, false), single[i], "scale {s}");
-            assert_eq!(image_box_at(1200.0, s, true), split[i], "scale {s}");
+            assert_eq!(image_box_at(1200.0, s, false, None), single[i], "scale {s}");
+            assert_eq!(image_box_at(1200.0, s, true, None), split[i], "scale {s}");
+            // Room to spare changes nothing.
+            assert_eq!(
+                image_box_at(1200.0, s, false, Some(500.0)),
+                single[i],
+                "scale {s}"
+            );
+            assert_eq!(
+                image_box_at(1200.0, s, true, Some(500.0)),
+                split[i],
+                "scale {s}"
+            );
         }
-        assert_eq!(image_box_at(700.0, 1.0, true), (564, 96));
-        assert_eq!(image_box_at(700.0, 1.0, false), (600, 200));
+        assert_eq!(image_box_at(700.0, 1.0, true, None), (564, 96));
+        assert_eq!(image_box_at(700.0, 1.0, false, None), (600, 200));
+    }
+
+    /// A short window's room lowers the box and never widens it: the single
+    /// image takes the room, the two halves share it less the 8 between them,
+    /// floored to whole device pixels, and no room at all still leaves one.
+    #[test]
+    fn the_image_box_gives_way_to_the_room() {
+        assert_eq!(image_box_at(1200.0, 1.0, false, Some(150.0)), (860, 150));
+        assert_eq!(image_box_at(1200.0, 1.0, true, Some(150.0)), (824, 71));
+        assert_eq!(image_box_at(1200.0, 1.25, false, Some(150.3)), (1075, 187));
+        assert_eq!(image_box_at(1200.0, 2.0, true, Some(100.0)), (1648, 92));
+        assert_eq!(image_box_at(1200.0, 1.0, false, Some(200.0)), (860, 200));
+        assert_eq!(image_box_at(1200.0, 1.0, true, Some(200.0)), (824, 96));
+        assert_eq!(image_box_at(1200.0, 1.0, false, Some(-40.0)), (860, 1));
+        assert_eq!(image_box_at(1200.0, 1.0, true, Some(0.0)), (824, 1));
     }
 }

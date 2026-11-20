@@ -62,6 +62,7 @@ Items marked *(settled)* have since been answered — see `PROTOCOL-NOTES.md`. T
 
 **14. Firmware upgrade: fully documented, scope never decided.** Two dimensions detail the CRC32 framing, chunk size and handshake in loving detail. Nobody asks whether relabel should implement it — next to a claim that D110_M has "a documented pattern of spontaneous bricking".
 → Decide: **no**, and write it down. Implementing a flasher against a reverse-engineered protocol is the one feature that turns a bug report into a dead printer.
+→ **Since checked, in November 2026:** no source for that claim has been found, and the NIIMBOT community wiki's flashing guide names one way to brick a printer: flashing firmware for another model or of another major version. relabel therefore shows no warning on the D110_M; DESIGN §8.4 has the search and its sources. The decision is written down: relabel implements no flasher (DESIGN §1.2 and §7, and the README's second limit).
 
 **15. Compression (0x87/0xa7) is open in three dimensions and nobody searched for the codec.** All three say "undocumented, no implementation". Nobody looked at the official Android SDK/jar, Chinese blogs, or `GetCompress 0x89/0x88` semantics.
 → One targeted search pass (Chinese sources, `JCAPI`/`JCPrinter` SDK docs). If it stays unknown: never emit, treat inbound as unparseable, and note the speed ceiling.

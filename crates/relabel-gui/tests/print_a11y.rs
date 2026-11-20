@@ -13,9 +13,10 @@ mod support;
 use i_slint_backend_testing::{AccessibleLiveness, AccessibleRole, ElementHandle, ElementQuery};
 use relabel_core::link::mock::{self, D110_M_NAME};
 use relabel_core::link::{DeviceKey, Heard, Order, Seen};
-use relabel_core::{HandshakeStep, RunNews};
+use relabel_core::{Chosen, HandshakeStep, RunNews};
 use relabel_gui::view::Opening;
 use relabel_gui::{start, wire_window};
+use relabel_proto::LabelType;
 use relabel_proto::payload::IDENTITY_READS;
 use slint::ComponentHandle;
 use slint::platform::{Key, WindowEvent};
@@ -594,5 +595,268 @@ fn copies_print_and_stop_say_what_they_do() {
             2 => assert!(new.is_empty() && open, "two is Copies: {new:?}"),
             _ => assert_eq!(new, [Order::Close], "three is Disconnect"),
         }
+    }
+}
+
+fn in_pane_maybe(ui: &InsProbe, role: AccessibleRole, label: &str) -> Option<ElementHandle> {
+    let wanted = label.to_string();
+    group_of(ui, "Print")
+        .expect("the print pane is shown")
+        .query_descendants()
+        .match_accessible_role(role)
+        .match_predicate(move |h| h.accessible_label().is_some_and(|l| l == wanted.as_str()))
+        .find_first()
+}
+
+fn density(ui: &InsProbe) -> ElementHandle {
+    in_pane(ui, AccessibleRole::Spinbox, "Density")
+}
+
+fn radio(ui: &InsProbe, face: &str) -> ElementHandle {
+    in_pane(ui, AccessibleRole::RadioButton, face)
+}
+
+fn value(h: &ElementHandle) -> String {
+    h.accessible_value().unwrap_or_default().to_string()
+}
+
+fn text_of(ui: &InsProbe, label: &str) -> String {
+    value(&in_pane(ui, AccessibleRole::Text, label))
+}
+
+/// Before a printer is connected there is no density and no label type to
+/// choose, and the facts line says when there is: no spin button and no radio
+/// button.
+#[test]
+fn before_connect_the_facts_line_says_when_the_settings_are_chosen() {
+    let (_dir, a) = saved("settings_before", &reference_label().to_json().unwrap());
+    let plug = Rc::new(HeldPlug::default());
+    let (ui, _wired) = probe(&a, plug.clone());
+    open_preview(&ui);
+    assert!(in_pane_maybe(&ui, AccessibleRole::Spinbox, "Density").is_none());
+    assert!(in_pane_maybe(&ui, AccessibleRole::RadioGroup, "Label type").is_none());
+    let facts = text_of(&ui, "Size and sending");
+    assert!(
+        facts.ends_with(" \u{b7} density, label type once connected"),
+        "{facts}"
+    );
+}
+
+/// The density is a spin button: named, described by its range and the model's
+/// default, valued, with its range and a step of one; increment and decrement
+/// step it, stopping at the ends; a value written outside the range is refused
+/// on the status line. The label type is a group of radio buttons, the model's
+/// own, one checked. Each choice reaches the facts line, Close's description and
+/// Print's, and Print sends it.
+#[test]
+fn density_and_label_type_are_a_spin_button_and_radio_buttons() {
+    let (_dir, a) = saved("settings_named", &reference_label().to_json().unwrap());
+    let plug = Rc::new(HeldPlug::default());
+    let (ui, _wired) = probe(&a, plug.clone());
+    connected(&ui, &plug);
+    let d = density(&ui);
+    assert_eq!(value(&d), "3");
+    assert_eq!(
+        (
+            d.accessible_value_minimum(),
+            d.accessible_value_maximum(),
+            d.accessible_value_step()
+        ),
+        (Some(1.0), Some(5.0), Some(1.0))
+    );
+    assert_eq!(
+        d.accessible_description().as_deref(),
+        Some("From 1 to 5; the D110_M's default is 3")
+    );
+    assert!(!is_live(&d));
+    d.invoke_accessible_increment_action();
+    settle();
+    assert_eq!(value(&density(&ui)), "4");
+    density(&ui).invoke_accessible_decrement_action();
+    settle();
+    assert_eq!(value(&density(&ui)), "3");
+    density(&ui).set_accessible_value("5");
+    settle();
+    assert_eq!(value(&density(&ui)), "5");
+    density(&ui).invoke_accessible_increment_action();
+    settle();
+    assert_eq!(value(&density(&ui)), "5", "5 is the D110_M's most");
+    let before = status_of(&ui).accessible_value();
+    density(&ui).set_accessible_value("9");
+    settle();
+    assert_eq!(value(&density(&ui)), "5");
+    assert_ne!(status_of(&ui).accessible_value(), before);
+    assert_eq!(
+        status_of(&ui).accessible_value().as_deref(),
+        Some("Density 9 is outside the D110_M's range, 1 to 5, so it stays 5.")
+    );
+
+    let group = in_pane(&ui, AccessibleRole::RadioGroup, "Label type");
+    assert_eq!(group.accessible_item_count(), Some(2));
+    let (gap, clear) = (radio(&ui, "Gap"), radio(&ui, "Transparent"));
+    assert_eq!(
+        (gap.accessible_checked(), clear.accessible_checked()),
+        (Some(true), Some(false))
+    );
+    assert_eq!(gap.accessible_checkable(), Some(true));
+    assert_eq!(
+        (gap.accessible_item_index(), clear.accessible_item_index()),
+        (Some(0), Some(1))
+    );
+    clear.invoke_accessible_default_action();
+    settle();
+    assert_eq!(
+        (
+            radio(&ui, "Gap").accessible_checked(),
+            radio(&ui, "Transparent").accessible_checked()
+        ),
+        (Some(false), Some(true))
+    );
+
+    let facts = text_of(&ui, "Size and sending");
+    assert!(
+        facts.ends_with(" \u{b7} density 5, transparent labels"),
+        "{facts}"
+    );
+    assert_eq!(
+        button_of(&ui, "Close").accessible_description().as_deref(),
+        Some(facts.as_str())
+    );
+    assert_eq!(
+        button_of(&ui, "Print").accessible_description().as_deref(),
+        Some(
+            "Print 1 label, 40 \u{d7} 12 mm, on D110_M-GB28010920 at density 5 on transparent labels"
+        )
+    );
+
+    button_of(&ui, "Print").invoke_accessible_default_action();
+    settle();
+    let want = Chosen {
+        density: Some(5),
+        label_type: Some(LabelType::Transparent),
+    };
+    assert!(
+        matches!(plug.orders().last(), Some((1, Order::Print { chosen, .. })) if *chosen == want),
+        "{:?}",
+        plug.orders().last()
+    );
+    // During the job the controls are gone and the facts line keeps the job's
+    // settings.
+    assert!(in_pane_maybe(&ui, AccessibleRole::Spinbox, "Density").is_none());
+    assert!(text_of(&ui, "Size and sending").ends_with(" \u{b7} density 5, transparent labels"));
+}
+
+/// From Close, Shift+Tab reaches Print, Copies and Disconnect as before, then
+/// the label types last to first, then the density. Return sends nothing and
+/// closes nothing: on a label type it chooses it, on the density it does
+/// nothing. Space chooses a label type and the keyboard stays on it after a
+/// choice; Left and Up choose the label type before, Right and Down the one
+/// after, the keyboard going with the choice and staying at either end; Up and
+/// Down step the density.
+#[test]
+fn the_settings_are_reached_by_shift_tab_past_disconnect() {
+    let (_dir, a) = saved("settings_tab", &reference_label().to_json().unwrap());
+    for back in 4..=6 {
+        let plug = Rc::new(HeldPlug::default());
+        let (ui, _wired) = probe(&a, plug.clone());
+        connected(&ui, &plug);
+        let sent = plug.orders().len();
+        for _ in 0..back {
+            press(ui.window(), Key::Tab, true, false);
+            settle();
+        }
+        key(&ui, Key::Return);
+        assert_eq!(plug.orders().len(), sent, "{back}: Return sends nothing");
+        assert!(
+            group_of(&ui, "Print").is_some(),
+            "{back}: and closes nothing"
+        );
+        let checked = |ui: &InsProbe| {
+            (
+                radio(ui, "Gap").accessible_checked(),
+                radio(ui, "Transparent").accessible_checked(),
+            )
+        };
+        match back {
+            4 => {
+                assert_eq!(checked(&ui), (Some(false), Some(true)), "Return chose it");
+                // The keyboard is still on Transparent after the push the choice
+                // took: one Shift+Tab goes to Gap, and Space chooses it.
+                press(ui.window(), Key::Tab, true, false);
+                settle();
+                key(&ui, Key::Space);
+                assert_eq!(checked(&ui), (Some(true), Some(false)), "Space chose Gap");
+                // The arrows choose the label type before or after the one the
+                // keyboard is on, stopping at either end.
+                key(&ui, Key::LeftArrow);
+                assert_eq!(checked(&ui), (Some(true), Some(false)), "Left stopped");
+                key(&ui, Key::RightArrow);
+                assert_eq!(checked(&ui), (Some(false), Some(true)), "Right chose");
+                key(&ui, Key::RightArrow);
+                assert_eq!(checked(&ui), (Some(false), Some(true)), "Right stopped");
+                // The keyboard went with the choice: one Shift+Tab from
+                // Transparent goes to Gap, and Space chooses it.
+                press(ui.window(), Key::Tab, true, false);
+                settle();
+                key(&ui, Key::Space);
+                assert_eq!(checked(&ui), (Some(true), Some(false)), "on Transparent");
+                key(&ui, Key::DownArrow);
+                assert_eq!(checked(&ui), (Some(false), Some(true)), "Down chose");
+                key(&ui, Key::UpArrow);
+                assert_eq!(checked(&ui), (Some(true), Some(false)), "Up chose");
+                // And back to Gap: one Shift+Tab goes to the density, which Up
+                // steps.
+                press(ui.window(), Key::Tab, true, false);
+                settle();
+                key(&ui, Key::UpArrow);
+                assert_eq!(value(&density(&ui)), "4", "the keyboard was on Gap");
+            }
+            5 => {
+                assert_eq!(checked(&ui), (Some(true), Some(false)), "Gap, as it was");
+                // Transparent chosen another way, then Space on Gap, which the
+                // keyboard is on, chooses it back.
+                radio(&ui, "Transparent").invoke_accessible_default_action();
+                settle();
+                assert_eq!(checked(&ui), (Some(false), Some(true)));
+                key(&ui, Key::Space);
+                assert_eq!(checked(&ui), (Some(true), Some(false)), "Space chose Gap");
+            }
+            _ => {
+                assert_eq!(value(&density(&ui)), "3", "Return left it");
+                key(&ui, Key::UpArrow);
+                assert_eq!(value(&density(&ui)), "4");
+                key(&ui, Key::DownArrow);
+                key(&ui, Key::DownArrow);
+                assert_eq!(value(&density(&ui)), "2");
+            }
+        }
+        assert_eq!(plug.orders().len(), sent, "{back}: nothing was sent");
+    }
+}
+
+/// Escape closes the pane from inside the row, from the density and from a
+/// label type, as it does from anywhere else in the pane.
+#[test]
+fn escape_from_the_settings_closes_the_pane() {
+    let (_dir, a) = saved("settings_escape", &reference_label().to_json().unwrap());
+    for back in [4, 6] {
+        let plug = Rc::new(HeldPlug::default());
+        let (ui, _wired) = probe(&a, plug.clone());
+        connected(&ui, &plug);
+        for _ in 0..back {
+            press(ui.window(), Key::Tab, true, false);
+            settle();
+        }
+        // Where the keyboard is: Up steps the density, and on a label type
+        // chooses the one before, which leaves the density alone.
+        key(&ui, Key::UpArrow);
+        let want = if back == 6 { "4" } else { "3" };
+        assert_eq!(
+            value(&density(&ui)),
+            want,
+            "{back}: the keyboard is in the row"
+        );
+        key(&ui, Key::Escape);
+        assert!(group_of(&ui, "Print").is_none(), "{back}: Escape closed it");
     }
 }

@@ -9,11 +9,11 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use relabel_core::Session;
-use relabel_core::job::{PrintOptions, print};
+use relabel_core::job::{Setting, print_saying};
 use relabel_core::printer::Identity;
 use relabel_core::table::read_csv;
 use relabel_proto::image::EncodedPage;
-use relabel_proto::{HeadSpec, LabelType, PrintDirection, encode_page};
+use relabel_proto::{HeadSpec, PrintDirection, encode_page};
 use relabel_render::bind::{Bindings, Table, bind, uses_clock};
 use relabel_render::datetime::CivilTime;
 use relabel_render::document::{DataBinding, KnownBinding, Label};
@@ -283,6 +283,9 @@ impl Prepared {
                 "this printer's head width is unknown, so the label cannot be checked against it"
             );
         }
+        // Checked before anything is drawn again or sent, and after the head, so
+        // a printer relabel does not know is refused as it always was.
+        let opts = crate::checked_options(id, self.density)?;
         let direction = model.map(|m| m.direction).unwrap_or(PrintDirection::Top);
         let dpi = model.map(|m| m.dpi).unwrap_or(203);
         let target = Target::for_label(head, self.target.feed_axis(), dpi, direction)?;
@@ -292,15 +295,6 @@ impl Prepared {
             self.checked = self.check()?;
         }
         let spec = HeadSpec::new(head, direction);
-        let opts = PrintOptions {
-            density: self.density.or(model.map(|m| m.density.2)).unwrap_or(2),
-            label_type: model
-                .and_then(|m| m.label_types.first().copied())
-                .unwrap_or(LabelType::Gap),
-            copies: 1,
-            ..PrintOptions::default()
-        }
-        .for_model(id.model_id);
         println!(
             "Printing {} at density {} on {}, flow {:?}.",
             self.counted(),
@@ -311,6 +305,7 @@ impl Prepared {
         let total = self.labels();
         let mut done = 0u64;
         let mut preview = self.preview;
+        let mut skipped = false;
         for (r, n) in self.printing() {
             let page = self.page(r, &spec, std::mem::take(&mut preview))?;
             for _ in 0..n {
@@ -319,18 +314,22 @@ impl Prepared {
                     Some(rows) => println!("  label {done} of {total}: row {}", rows.at(r)),
                     None => println!("  label {done} of {total}"),
                 }
-                print(
+                print_saying(
                     session,
                     id.flow(),
                     std::slice::from_ref(&page),
                     &opts,
                     |_| {},
+                    |s| skipped |= s == Setting::Density,
                 )
                 .await
                 .with_context(|| format!("label {done} of {total}"))?;
             }
         }
         println!("Done.");
+        if let Some(says) = crate::not_taken_says(id, self.density, skipped) {
+            println!("{says}");
+        }
         Ok(())
     }
 }

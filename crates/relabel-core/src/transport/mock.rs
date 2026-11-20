@@ -327,6 +327,7 @@ pub struct FakePrinter {
     refusing_forever: bool,
     fault_in_wait: Option<(u16, u8)>,
     fault_on_setting: Option<u8>,
+    not_supporting: Vec<u8>,
     heartbeat: Heartbeat,
     stuck: bool,
     caps_one_page: bool,
@@ -380,6 +381,7 @@ impl FakePrinter {
             refusing_forever: false,
             fault_in_wait: None,
             fault_on_setting: None,
+            not_supporting: Vec::new(),
             heartbeat: Heartbeat::Answers,
             stuck: false,
             caps_one_page: false,
@@ -415,6 +417,15 @@ impl FakePrinter {
     /// Answer `SetLabelType` and `SetDensity` with the fault `code`.
     pub fn fault_on_setting(mut self, code: u8) -> FakePrinter {
         self.fault_on_setting = Some(code);
+        self
+    }
+
+    /// Answer the setting command `command`, `0x21` (`SetDensity`) or `0x23`
+    /// (`SetLabelType`), with "not supported": the frame of command `0x00` a
+    /// D110 answers the heartbeat with. No printer has been seen to answer a
+    /// setting this way; this is the reply the job skips.
+    pub fn not_supporting(mut self, command: u8) -> FakePrinter {
+        self.not_supporting.push(command);
         self
     }
 
@@ -474,6 +485,9 @@ impl FakePrinter {
                 && let Some(code) = cfg.fault_on_setting
             {
                 return vec![Frame::new(0xDB, [code])];
+            }
+            if matches!(req.id, 0x23 | 0x21) && cfg.not_supporting.contains(&req.id) {
+                return vec![Frame::new(0x00, [0x01])];
             }
             match req.id {
                 0x23 | 0x21 | 0x01 if refusing => answer(req, 0x00),

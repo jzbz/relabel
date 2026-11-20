@@ -6,7 +6,9 @@
 //! run the real threaded link, on real time, the way the editor does.
 
 use async_trait::async_trait;
-use relabel_core::job::{PrintOptions, Reached, RunEnd, RunNews, RunReport, print_labels};
+use relabel_core::job::{
+    BadSetting, Chosen, PrintOptions, Reached, RunEnd, RunNews, RunReport, print_labels,
+};
 use relabel_core::link::mock::{self, Behaviour, D110_M_NAME, MockDevice, MockLink, MockOpener};
 use relabel_core::link::{
     self, CLOSE_WITHIN, DeviceKey, Events, Failure, Finished, Heard, Link, LinkAfter, NotPrintable,
@@ -602,6 +604,7 @@ async fn print_runs_one_job_per_label_and_answers_once() {
         Order::Print {
             page: page(96),
             labels: 3,
+            chosen: Chosen::default(),
         },
     )
     .unwrap();
@@ -644,6 +647,7 @@ async fn print_frames_are_the_loops() {
         Order::Print {
             page: page(96),
             labels: 3,
+            chosen: Chosen::default(),
         },
     )
     .unwrap();
@@ -675,6 +679,75 @@ async fn print_frames_are_the_loops() {
     assert_eq!(t.received()[before..], handle.received()[..]);
 }
 
+/// A Print at a chosen density and label type sends what `print_labels` sends
+/// with the same choice checked by `PrintOptions::chosen`, and nothing else.
+#[tokio::test(start_paused = true)]
+async fn print_frames_at_a_chosen_setting_are_the_loops() {
+    let chosen = Chosen {
+        density: Some(5),
+        label_type: Some(LabelType::Transparent),
+    };
+    let (link, mut events, _actor, mock) = connected(vec![MockDevice::d110_m()]).await;
+    let t = mock.transport().unwrap();
+    let before = t.received().len();
+    link.send(
+        1,
+        Order::Print {
+            page: page(96),
+            labels: 2,
+            chosen,
+        },
+    )
+    .unwrap();
+    let (_, report, _) = until_ended(&mut events).await;
+    assert_eq!(report, done(2));
+
+    let candidates: Vec<_> = models::by_wire_id(2320).collect();
+    let id = Identity {
+        protocol: 4,
+        model_id: Some(2320),
+        model: candidates.first().copied(),
+        candidates,
+        ..Identity::default()
+    };
+    let (fresh, handle) = MockTransport::new(d110_m_quick());
+    let s = Session::start(Box::new(fresh));
+    let alone = print_labels(
+        &s,
+        id.flow(),
+        &page(96),
+        &PrintOptions::chosen(&id, chosen).unwrap(),
+        2,
+        HeartbeatKind::Advanced2,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .await;
+    assert_eq!(alone, done(2));
+    let sent = &t.received()[before..];
+    assert_eq!(sent, &handle.received()[..]);
+    let densities: Vec<_> = sent
+        .iter()
+        .filter(|f| f.id == 0x21)
+        .map(|f| f.data.clone())
+        .collect();
+    let types: Vec<_> = sent
+        .iter()
+        .filter(|f| f.id == 0x23)
+        .map(|f| f.data.clone())
+        .collect();
+    // Two labels, and the D110_M's flow sends the label type again after each
+    // `PrintEnd`'s refusal: every one carries the choice.
+    assert!(
+        densities.len() >= 2 && densities.iter().all(|d| d == &[5]),
+        "{densities:?}"
+    );
+    assert!(
+        types.len() >= 2 && types.iter().all(|t| t == &[5]),
+        "{types:?}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn facts_carry_what_the_job_sends() {
     let (opener, _mock) = MockOpener::new(vec![MockDevice::d110_m()]);
@@ -698,6 +771,7 @@ async fn stop_after_label_is_read_between_labels() {
         Order::Print {
             page: page(96),
             labels: 3,
+            chosen: Chosen::default(),
         },
     )
     .unwrap();
@@ -735,6 +809,7 @@ async fn print_then_stop_at_once_prints_nothing() {
         Order::Print {
             page: page(96),
             labels: 3,
+            chosen: Chosen::default(),
         },
     )
     .unwrap();
@@ -759,6 +834,7 @@ async fn close_mid_job_finishes_the_label_then_closes() {
         Order::Print {
             page: page(96),
             labels: 3,
+            chosen: Chosen::default(),
         },
     )
     .unwrap();
@@ -799,6 +875,7 @@ async fn find_mid_job_waits_for_the_label() {
         Order::Print {
             page: page(96),
             labels: 3,
+            chosen: Chosen::default(),
         },
     )
     .unwrap();
@@ -832,6 +909,7 @@ async fn shutdown_mid_job_finishes_the_label() {
         Order::Print {
             page: page(96),
             labels: 3,
+            chosen: Chosen::default(),
         },
     )
     .unwrap();
@@ -865,6 +943,7 @@ async fn dropping_every_sender_mid_job_finishes_the_label_and_ends() {
         Order::Print {
             page: page(96),
             labels: 3,
+            chosen: Chosen::default(),
         },
     )
     .unwrap();
@@ -893,6 +972,7 @@ async fn a_drop_mid_job_ends_it_at_once() {
         Order::Print {
             page: page(96),
             labels: 3,
+            chosen: Chosen::default(),
         },
     )
     .unwrap();
@@ -937,6 +1017,7 @@ async fn a_drop_mid_job_ends_it_at_once() {
         Order::Print {
             page: page(96),
             labels: 1,
+            chosen: Chosen::default(),
         },
     )
     .unwrap();
@@ -959,6 +1040,7 @@ async fn a_hung_write_does_not_hold_the_actor() {
         Order::Print {
             page: page(96),
             labels: 3,
+            chosen: Chosen::default(),
         },
     )
     .unwrap();
@@ -1003,6 +1085,7 @@ async fn a_failed_write_mid_job_closes_the_link() {
         Order::Print {
             page: page(96),
             labels: 2,
+            chosen: Chosen::default(),
         },
     )
     .unwrap();
@@ -1030,6 +1113,7 @@ async fn print_refusals_send_nothing() {
     let print = |labels, head| Order::Print {
         page: page(head),
         labels,
+        chosen: Chosen::default(),
     };
 
     let (opener, _mock) = MockOpener::new(vec![]);
@@ -1043,10 +1127,43 @@ async fn print_refusals_send_nothing() {
     let (link, mut events, _actor, mock) = connected(vec![MockDevice::d110_m()]).await;
     let t = mock.transport().unwrap();
     let before = t.received().len();
+    let at = |density, label_type| Order::Print {
+        page: page(96),
+        labels: 1,
+        chosen: Chosen {
+            density,
+            label_type,
+        },
+    };
     for (order, why) in [
         (print(0, 96), PrintRefusal::BadCount),
         (print(100, 96), PrintRefusal::BadCount),
         (print(1, 104), PrintRefusal::WrongHead),
+        (
+            at(Some(6), None),
+            PrintRefusal::BadSetting(BadSetting::Density {
+                model: "D110_M",
+                density: 6,
+                min: 1,
+                max: 5,
+            }),
+        ),
+        (
+            at(Some(0), None),
+            PrintRefusal::BadSetting(BadSetting::Density {
+                model: "D110_M",
+                density: 0,
+                min: 1,
+                max: 5,
+            }),
+        ),
+        (
+            at(None, Some(LabelType::Continuous)),
+            PrintRefusal::BadSetting(BadSetting::LabelType {
+                model: "D110_M",
+                label_type: LabelType::Continuous,
+            }),
+        ),
     ] {
         link.send(1, order).unwrap();
         assert_eq!(next(&mut events, "a refusal").await, refused(why));
@@ -1075,6 +1192,7 @@ async fn a_second_print_mid_job_is_busy() {
     let print = Order::Print {
         page: page(96),
         labels: 2,
+        chosen: Chosen::default(),
     };
     link.send(1, print.clone()).unwrap();
     link.send(2, print).unwrap();
@@ -1109,6 +1227,7 @@ async fn a_silent_printer_fails_the_check_and_keeps_the_link() {
         Order::Print {
             page: page(96),
             labels: 2,
+            chosen: Chosen::default(),
         },
     )
     .unwrap();
@@ -1144,6 +1263,7 @@ async fn job_news_carries_the_open_ticket_and_idle_stop_is_ignored() {
         Order::Print {
             page: page(96),
             labels: 2,
+            chosen: Chosen::default(),
         },
     )
     .unwrap();
@@ -1287,6 +1407,7 @@ fn the_threaded_link_prints() {
         Order::Print {
             page: page(96),
             labels: 2,
+            chosen: Chosen::default(),
         },
     )
     .unwrap();

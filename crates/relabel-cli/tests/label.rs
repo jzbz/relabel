@@ -29,6 +29,12 @@ fn run(args: &[&str]) -> (Option<i32>, String, String) {
         stderr,
     } = std::process::Command::new(env!("CARGO_BIN_EXE_relabel-cli"))
         .args(args)
+        // A system bus that is not there: a run that got as far as Bluetooth
+        // fails at once rather than reaching a printer.
+        .env(
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            "unix:path=/nonexistent/relabel-cli-tests/system_bus_socket",
+        )
         .output()
         .unwrap();
     (
@@ -176,6 +182,18 @@ fn a_run_of_no_labels_does_not_connect() {
     ]);
     assert_eq!(code, Some(1), "{out}{err}");
     assert!(err.contains("--copies 0"), "{err}");
+}
+
+/// `print --copies 0` is refused as `label --copies 0` is, before anything
+/// connects: the job it would start sends its rows for no copies.
+#[test]
+fn print_of_no_copies_does_not_connect() {
+    let (code, out, err) = run(&["print", "anything.png", "--copies", "0"]);
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(err.contains("--copies 0 would print nothing"), "{err}");
+    assert!(!err.to_lowercase().contains("bluetooth"), "{err}");
+    assert!(!err.to_lowercase().contains("d-bus"), "{err}");
+    assert_eq!(out, "", "nothing was scanned or connected to");
 }
 
 /// A label's data file travels with the label, so one naming a file outside

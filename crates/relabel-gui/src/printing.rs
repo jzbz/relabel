@@ -45,6 +45,22 @@
 //! the keyboard goes to Close, for `stop_waiting`'s reason: a second Return, or
 //! Return held down, must not stop the job it started, nor print again.
 //!
+//! # Density and label type
+//!
+//! Shown with Print, on a row above Copies', and chosen there: a density from the
+//! connected model's own range, and a label type from its own list, both from
+//! the registry. A step past either end of the range stays at the end; a density
+//! written outside it is refused, and says so, as `relabel-cli --density` is,
+//! through relabel-core's same check. A choice is kept per model for the life of
+//! the window, so a printer that drops and connects again prints as it did; it
+//! is written nowhere. Touched or not, Print sends what the pane shows, and with
+//! nothing touched that is the model's defaults, the bytes a print sent before
+//! there was a choice. Choosing draws nothing again and moves no keyboard: the
+//! facts line, Print's description and the controls change, and the image does
+//! not. A printer that answers a chosen setting with "not supported" is said to
+//! have printed at its own; one that answers the default that way is not, since
+//! its own may well be the default.
+//!
 //! # Generations
 //!
 //! [`Printing::generation`] moves whenever what [`Printing::facts`] returns does,
@@ -52,13 +68,15 @@
 //! printer, or for none. A job keeps the facts, so it moves only when the job
 //! ends with the link gone.
 
-use relabel_core::Timeouts;
 use relabel_core::link::{
     CONNECT_WITHIN, Facts, Failure, Heard, LinkAfter, MAX_LABELS, NotPrintable, Order,
     PrintRefusal, Seen,
 };
-use relabel_core::{HandshakeStep, JobError, Reached, RunEnd, RunNews, RunReport, SessionError};
-use relabel_proto::{EncodedPage, LabelType, PrinterErrorCode};
+use relabel_core::{
+    Chosen, HandshakeStep, JobError, Reached, RunEnd, RunNews, RunReport, SessionError, Setting,
+    Settings, Timeouts,
+};
+use relabel_proto::{EncodedPage, LabelType, ModelSpec, PrinterErrorCode};
 
 /// How long a scan listens, in seconds.
 pub const FIND_SECS: u64 = 4;
@@ -76,6 +94,10 @@ const NOT_CONNECTED: &str = "Not connected. Connect looks for your printer over 
 pub const COPIES_SAYS: &str = "How many labels to print, from 1 to 99";
 
 const COPIES_REFUSED: &str = "Copies must be a whole number from 1 to 99, so nothing was printed.";
+
+/// How many label types the pane offers, the most any model in the registry
+/// lists. The pane has this many slots.
+pub const MAX_LABEL_TYPES: usize = 5;
 
 /// Said when Print finds the label changed since the pane drew it.
 const STALE: &str =
@@ -95,6 +117,14 @@ pub enum PrintCmd {
     StopAfterLabel,
     /// The Copies field's text, as typed. Kept, and read only by Print.
     Copies(String),
+    /// The density stepped up or down by one, which stays inside the model's
+    /// range.
+    DensityStep(i8),
+    /// A density written whole, as an assistive technology writes one: taken
+    /// when it is one the model takes, and refused, with the range, otherwise.
+    Density(String),
+    /// One of the connected model's label types, by its place in its list.
+    LabelType(usize),
     /// The window's close button, pressed.
     WindowClosing,
     Heard(Heard),
@@ -276,6 +306,77 @@ pub struct LinkView {
     pub job: Option<JobLine>,
     /// The image's accessible label.
     pub image_label: &'static str,
+    /// The density and label type a print sends now, or the job is sending:
+    /// what the facts line and Print's description name. `None` with no printer
+    /// relabel can print on.
+    pub settings: Option<Settings>,
+    /// The density and label type controls, shown with Print and only then.
+    pub controls: Option<Controls>,
+}
+
+/// The density and label type controls, for the connected model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Controls {
+    pub density: u8,
+    /// The model's own range.
+    pub min: u8,
+    pub max: u8,
+    /// The range, as the pane shows it beside the density: "1 to 5".
+    pub range: String,
+    /// The density's accessible description: its range and the model's default.
+    pub density_says: String,
+    /// The model's label types, in its own order, as the pane's faces.
+    pub label_types: Vec<String>,
+    /// Which of them a print sends.
+    pub label_type: usize,
+}
+
+/// What a job sends besides the page, for its ending to name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sent {
+    /// The density and label type every label is sent with.
+    pub settings: Settings,
+    /// The model's own, which a print goes with when nothing is chosen.
+    pub defaults: Settings,
+    /// The printer answered the density with "not supported", and printed at its
+    /// own.
+    pub density_skipped: bool,
+    /// The same for the label type.
+    pub label_type_skipped: bool,
+}
+
+impl Sent {
+    /// A job sending `settings` where the model's own are `defaults`.
+    pub fn new(settings: Settings, defaults: Settings) -> Sent {
+        Sent {
+            settings,
+            defaults,
+            density_skipped: false,
+            label_type_skipped: false,
+        }
+    }
+
+    /// A job sending the model's own settings, as every job did before a
+    /// choice could be made.
+    pub fn at(defaults: Settings) -> Sent {
+        Sent::new(defaults, defaults)
+    }
+
+    /// What was chosen and the printer did not take, in words, to follow "did
+    /// not take": "density 5", "transparent labels", or both joined by "or";
+    /// and how many that is. `None` when every chosen setting was taken, or
+    /// when only a default was skipped, since the printer's own may well be the
+    /// default.
+    fn not_taken(&self) -> Option<(String, usize)> {
+        let density = (self.density_skipped && self.settings.density != self.defaults.density)
+            .then(|| format!("density {}", self.settings.density));
+        let label_type = (self.label_type_skipped
+            && self.settings.label_type != self.defaults.label_type)
+            .then(|| label_type_says(self.settings.label_type));
+        let what: Vec<String> = density.into_iter().chain(label_type).collect();
+        let n = what.len();
+        (n > 0).then(|| (joined(what, "or"), n))
+    }
 }
 
 /// Where a job's label has got, for the job line.
@@ -289,6 +390,8 @@ enum At {
 /// A job, as its news has left it.
 #[derive(Debug, Clone)]
 struct Job {
+    /// What it sends besides the page, and what the printer did not take.
+    sent: Sent,
     of: u16,
     /// The last label started, 0 before the first.
     started: u16,
@@ -303,8 +406,9 @@ struct Job {
 }
 
 impl Job {
-    fn new(of: u16) -> Job {
+    fn new(of: u16, sent: Sent) -> Job {
         Job {
+            sent,
             of,
             started: 0,
             printed: 0,
@@ -345,6 +449,11 @@ impl Job {
                 self.printed = n;
                 self.reached = Reached::Settings;
             }
+            // Kept for the ending to say, when it was chosen.
+            RunNews::Skipped { setting, .. } => match setting {
+                Setting::Density => self.sent.density_skipped = true,
+                Setting::LabelType => self.sent.label_type_skipped = true,
+            },
         }
     }
 
@@ -411,6 +520,10 @@ pub struct Printing {
     state: State,
     /// The Copies field's text, kept for the life of the window.
     copies: String,
+    /// The density and label type chosen for each model, by the registry's
+    /// name, kept for the life of the window and written nowhere. A model with
+    /// none prints at its own.
+    chosen: Vec<(&'static str, Settings)>,
 }
 
 impl Default for Printing {
@@ -426,6 +539,7 @@ impl Printing {
             generation: 0,
             state: State::Off { last: None },
             copies: "1".into(),
+            chosen: Vec::new(),
         }
     }
 
@@ -462,6 +576,9 @@ impl Printing {
                 self.copies = text;
                 PrintOutcome::quiet()
             }
+            PrintCmd::DensityStep(by) => self.density_step(by),
+            PrintCmd::Density(text) => self.density(&text),
+            PrintCmd::LabelType(i) => self.label_type(i),
             PrintCmd::WindowClosing => self.window_closing(),
             PrintCmd::Heard(h) => self.heard(h),
             PrintCmd::LinkEnded => {
@@ -499,6 +616,99 @@ impl Printing {
             .parse::<u16>()
             .ok()
             .filter(|n| (1..=MAX_LABELS).contains(n))
+    }
+
+    /// The density and label type a print on `facts` sends: what was chosen
+    /// for its model this run, else the model's own. `None` for a printer
+    /// relabel cannot print on.
+    fn settings_for(&self, facts: &Facts) -> Option<Settings> {
+        let model = facts.model.filter(|_| facts.printable.is_ok())?;
+        Some(
+            self.chosen
+                .iter()
+                .find(|(name, _)| *name == model.name)
+                .map_or_else(|| Settings::defaults(Some(model)), |(_, s)| *s),
+        )
+    }
+
+    /// The model and what a print on it sends now, while the controls show:
+    /// connected, nothing running, and a printer relabel prints on.
+    fn choosing(&self) -> Option<(&'static ModelSpec, Settings)> {
+        let State::Ready { facts, .. } = &self.state else {
+            return None;
+        };
+        let s = self.settings_for(facts)?;
+        facts.model.map(|m| (m, s))
+    }
+
+    /// Keep `s` for `model`, checked by relabel-core as a Print's settings are:
+    /// the link checks them again, and refuses what does not pass.
+    fn keep(
+        &mut self,
+        model: &'static ModelSpec,
+        s: Settings,
+    ) -> Result<(), relabel_core::BadSetting> {
+        let chosen = Chosen {
+            density: Some(s.density),
+            label_type: Some(s.label_type),
+        };
+        let s = Settings::choose(Some(model), chosen)?;
+        match self.chosen.iter_mut().find(|(name, _)| *name == model.name) {
+            Some((_, kept)) => *kept = s,
+            None => self.chosen.push((model.name, s)),
+        }
+        Ok(())
+    }
+
+    /// A step of the density, up or down, which stays at either end of the
+    /// model's range. Says nothing: the spin button's value is what changed.
+    fn density_step(&mut self, by: i8) -> PrintOutcome {
+        let Some((model, s)) = self.choosing() else {
+            return PrintOutcome::quiet();
+        };
+        let (min, max, _) = model.density;
+        let density = s.density.saturating_add_signed(by).clamp(min, max);
+        if density != s.density {
+            let _ = self.keep(model, Settings { density, ..s });
+        }
+        PrintOutcome::quiet()
+    }
+
+    /// A density written whole: kept when the model takes it, and otherwise
+    /// refused with the model's range, the density staying as it was.
+    fn density(&mut self, text: &str) -> PrintOutcome {
+        let Some((model, s)) = self.choosing() else {
+            return PrintOutcome::quiet();
+        };
+        let (min, max, _) = model.density;
+        let Ok(density) = text.trim().parse::<u8>() else {
+            let must = if min == max {
+                format!("Density must be {min}, the {}'s one density", model.name)
+            } else {
+                format!("Density must be a whole number from {min} to {max}")
+            };
+            return PrintOutcome::said(format!("{must}, so it stays {}.", s.density));
+        };
+        match self.keep(model, Settings { density, ..s }) {
+            Ok(()) => PrintOutcome::quiet(),
+            Err(bad) => PrintOutcome::said(format!(
+                "{}, so it stays {}.",
+                upper_first(&bad.to_string()),
+                s.density
+            )),
+        }
+    }
+
+    /// One of the model's label types, by its place in its list. Says nothing:
+    /// the radio button's state is what changed.
+    fn label_type(&mut self, i: usize) -> PrintOutcome {
+        let Some((model, s)) = self.choosing() else {
+            return PrintOutcome::quiet();
+        };
+        if let Some(&label_type) = model.label_types.get(i).filter(|_| i < MAX_LABEL_TYPES) {
+            let _ = self.keep(model, Settings { label_type, ..s });
+        }
+        PrintOutcome::quiet()
     }
 
     fn connect(&mut self) -> PrintOutcome {
@@ -632,16 +842,30 @@ impl Printing {
         let Some(labels) = self.labels() else {
             return PrintOutcome::said(COPIES_REFUSED);
         };
+        let Some(settings) = self.settings_for(facts) else {
+            return PrintOutcome::quiet();
+        };
         let note = match labels {
             1 => format!("Printing on {}.", facts.name),
             n => format!("Printing {n} labels on {}.", facts.name),
         };
+        let sent = Sent::new(settings, Settings::defaults(facts.model));
+        // What the pane shows, every time: with nothing touched, the model's
+        // own, which the link sends as it sent them before there was a choice.
+        let chosen = Chosen {
+            density: Some(settings.density),
+            label_type: Some(settings.label_type),
+        };
         self.state = State::Printing {
             facts: facts.clone(),
-            job: Job::new(labels),
+            job: Job::new(labels, sent),
         };
         PrintOutcome {
-            order: self.order(Order::Print { page, labels }),
+            order: self.order(Order::Print {
+                page,
+                labels,
+                chosen,
+            }),
             ..PrintOutcome::said(note)
         }
         .moving(Focus::Close)
@@ -794,12 +1018,7 @@ impl Printing {
                 (State::Printing { facts, job }, PrintOutcome::quiet())
             }
             (State::Printing { facts, job }, Heard::JobEnded { report, link, .. }) => {
-                let said = job_says(
-                    &facts.name,
-                    &report,
-                    link,
-                    (facts.print_density, facts.print_label_type),
-                );
+                let said = job_says(&facts.name, &report, link, &job.sent);
                 let state = match link {
                     LinkAfter::Up => State::Ready {
                         facts,
@@ -988,6 +1207,15 @@ impl Printing {
             }),
             _ => None,
         };
+        let settings = match &self.state {
+            State::Printing { job, .. } => Some(job.sent.settings),
+            State::Ready { facts, .. } | State::Closing { facts } => self.settings_for(facts),
+            _ => None,
+        };
+        let controls = match (job_slot, self.choosing()) {
+            (Some(JobSlot::Print), Some((model, s))) => Some(controls(model, s)),
+            _ => None,
+        };
         LinkView {
             printer_line,
             step,
@@ -1007,6 +1235,8 @@ impl Printing {
                 "What will print"
             },
             job,
+            settings,
+            controls,
         }
     }
 
@@ -1016,14 +1246,44 @@ impl Printing {
         let Some(labels) = self.labels() else {
             return "Nothing prints until Copies is a whole number from 1 to 99".into();
         };
+        let Some(settings) = self.settings_for(facts) else {
+            return String::new();
+        };
         let size = size.map(|s| format!(", {s},")).unwrap_or_default();
         format!(
             "Print {}{size} on {} at density {} on {}",
             counted(u64::from(labels), "label", "labels"),
             facts.name,
-            facts.print_density,
-            label_type_says(facts.print_label_type)
+            settings.density,
+            label_type_says(settings.label_type)
         )
+    }
+}
+
+/// The controls for `model`, showing `s`.
+fn controls(model: &'static ModelSpec, s: Settings) -> Controls {
+    let (min, max, default) = model.density;
+    let types = &model.label_types[..model.label_types.len().min(MAX_LABEL_TYPES)];
+    Controls {
+        density: s.density,
+        min,
+        max,
+        // A model with one density, the ET10, says so rather than "3 to 3".
+        range: if min == max {
+            format!("{min} only")
+        } else {
+            format!("{min} to {max}")
+        },
+        density_says: if min == max {
+            format!("Only {min}, the {}'s one density", model.name)
+        } else {
+            format!(
+                "From {min} to {max}; the {}'s default is {default}",
+                model.name
+            )
+        },
+        label_types: types.iter().map(|t| t.label().to_string()).collect(),
+        label_type: types.iter().position(|t| *t == s.label_type).unwrap_or(0),
     }
 }
 
@@ -1288,11 +1548,11 @@ fn fault_says(
     code: PrinterErrorCode,
     label: &str,
     during: &str,
-    settings: (u8, LabelType),
+    sent: &Sent,
 ) -> (String, String) {
     use PrinterErrorCode::*;
-    let (density, label_type) = settings;
-    let label_type = label_type_says(label_type);
+    let density = sent.settings.density;
+    let label_type = label_type_says(sent.settings.label_type);
     let again = "Check the printer, then print again.".to_string();
     match code {
         CoverOpen => (
@@ -1357,7 +1617,18 @@ fn fault_says(
                 "{name} did not accept the settings relabel prints with (density {density}, \
                  {label_type})."
             ),
-            "Switch it off and on, then print again.".into(),
+            // A chosen setting may be one this printer does not take, whatever
+            // the registry says, and its own default is the first thing to try.
+            if sent.settings == sent.defaults {
+                "Switch it off and on, then print again.".into()
+            } else {
+                format!(
+                    "Choose density {} and {}, the defaults for this printer, then print again; \
+                     if it still does not accept them, switch it off and on.",
+                    sent.defaults.density,
+                    label_type_says(sent.defaults.label_type)
+                )
+            },
         ),
         ReceiveDataTimeout => (
             format!("{name} stopped receiving {label} partway."),
@@ -1377,13 +1648,22 @@ fn fault_says(
 
 /// How a job ended, in one sentence for the status line. A failure is its
 /// cause, then how many labels printed, then what to do. Every failure names
-/// the printer; none names a command, a byte or an error type.
-pub fn job_says(
-    name: &str,
-    report: &RunReport,
-    link: LinkAfter,
-    settings: (u8, LabelType),
-) -> String {
+/// the printer; none names a command, a byte or an error type. A chosen setting
+/// the printer answered "not supported" is said last, whatever the ending.
+pub fn job_says(name: &str, report: &RunReport, link: LinkAfter, sent: &Sent) -> String {
+    let mut said = job_ended(name, report, link, sent);
+    if let Some((what, n)) = sent.not_taken() {
+        let after = match (report.printed, n) {
+            (0, _) => "",
+            (_, 1) => " and printed at its own setting",
+            _ => " and printed at its own settings",
+        };
+        said.push_str(&format!(" {name} did not take {what}{after}."));
+    }
+    said
+}
+
+fn job_ended(name: &str, report: &RunReport, link: LinkAfter, sent: &Sent) -> String {
     let RunReport { printed, of, end } = report;
     let (printed, of) = (*printed, *of);
     let (label, reached, error) = match end {
@@ -1448,7 +1728,7 @@ pub fn job_says(
              nearby, then print again."
         ),
         JobError::Session(SessionError::Printer(code)) => {
-            let (cause, remedy) = fault_says(name, *code, &which, &during, settings);
+            let (cause, remedy) = fault_says(name, *code, &which, &during, sent);
             format!("{cause} {clause} {remedy}")
         }
         JobError::Session(SessionError::NotSupported(_)) => format!(
@@ -1523,6 +1803,9 @@ fn refusal_says(name: &str, why: PrintRefusal) -> String {
         ),
         // The machine never orders a second Print while one runs.
         PrintRefusal::Busy => format!("Nothing printed: {name} is already printing."),
+        // Not expected: the pane offers only what the model takes, checked by
+        // the same function the link uses.
+        PrintRefusal::BadSetting(bad) => format!("Nothing printed: {bad}."),
     }
 }
 #[cfg(test)]
@@ -2056,7 +2339,23 @@ mod tests {
         assert_eq!(joined(["a", "b", "c"].map(String::from), "or"), "a, b or c");
     }
 
-    const SETTINGS: (u8, LabelType) = (3, LabelType::Gap);
+    /// What a print on the D110_M sends with nothing chosen.
+    const D3_GAP: Settings = Settings {
+        density: 3,
+        label_type: LabelType::Gap,
+    };
+    const SETTINGS: &Sent = &Sent {
+        settings: D3_GAP,
+        defaults: D3_GAP,
+        density_skipped: false,
+        label_type_skipped: false,
+    };
+
+    /// The D110_M's own settings, chosen: what an untouched pane sends.
+    const D110_M_OWN: Chosen = Chosen {
+        density: Some(3),
+        label_type: Some(LabelType::Gap),
+    };
 
     /// Banned from every sentence the operator hears about a job, with every
     /// name in relabel-proto's command and reply tables (`banned`).
@@ -2210,7 +2509,8 @@ mod tests {
                     1,
                     Order::Print {
                         page: page(),
-                        labels: 3
+                        labels: 3,
+                        chosen: D110_M_OWN,
                     }
                 )),
                 note: Some("Printing 3 labels on D110_M-GB28010920.".into()),
@@ -3150,5 +3450,399 @@ mod tests {
         ] {
             assert_eq!(label_type_says(t), says);
         }
+    }
+
+    // --- Density and label type (12j) ---
+
+    fn step_density(p: &mut Printing, by: i8) {
+        assert_eq!(
+            p.apply(PrintCmd::DensityStep(by)),
+            PrintOutcome::quiet(),
+            "a step is quiet and moves no keyboard"
+        );
+    }
+
+    fn controls_of(p: &Printing) -> Controls {
+        p.view().controls.expect("the controls show")
+    }
+
+    /// The controls come with Print and go with it: none before a printer is
+    /// connected, while found printers are offered or while closing, during a
+    /// job or on a printer relabel cannot print on. Connected to the D110_M they are its own range
+    /// and list, at its defaults.
+    #[test]
+    fn the_controls_show_with_print_and_only_then() {
+        let mut p = Printing::new();
+        assert_eq!((p.view().controls, p.view().settings), (None, None));
+        p.apply(PrintCmd::Connect);
+        assert_eq!(p.view().controls, None);
+        found(&mut p, vec![seen(1, "A", true), seen(2, "B", true)]);
+        assert_eq!(p.view().controls, None, "choosing");
+        // Pressed before there is anything to choose: nothing, and quiet.
+        for cmd in [
+            PrintCmd::DensityStep(1),
+            PrintCmd::Density("4".into()),
+            PrintCmd::LabelType(1),
+        ] {
+            assert_eq!(p.apply(cmd), PrintOutcome::quiet());
+        }
+
+        let p = connected();
+        let v = p.view();
+        assert_eq!(v.settings, Some(D3_GAP));
+        assert_eq!(
+            v.controls,
+            Some(Controls {
+                density: 3,
+                min: 1,
+                max: 5,
+                range: "1 to 5".into(),
+                density_says: "From 1 to 5; the D110_M's default is 3".into(),
+                label_types: vec!["Gap".into(), "Transparent".into()],
+                label_type: 0,
+            })
+        );
+
+        let mut p = printing(2);
+        assert_eq!(p.view().controls, None, "during a job");
+        assert_eq!(p.view().settings, Some(D3_GAP), "the job's own");
+        assert_eq!(p.apply(PrintCmd::DensityStep(1)), PrintOutcome::quiet());
+        assert_eq!(p.view().settings, Some(D3_GAP));
+
+        let mut p = connected();
+        p.apply(PrintCmd::Disconnect);
+        assert_eq!(p.view().controls, None, "closing");
+        assert_eq!(p.view().settings, Some(D3_GAP));
+
+        let mut p = Printing::new();
+        p.apply(PrintCmd::Connect);
+        found(&mut p, vec![seen(7, "X", true)]);
+        ready(&mut p, mock::facts(9999, "X"));
+        assert_eq!((p.view().controls, p.view().settings), (None, None));
+    }
+
+    /// A step stays inside the model's range, and says nothing; Print's
+    /// description and the settings follow it.
+    #[test]
+    fn a_density_step_stays_inside_the_range() {
+        let mut p = connected();
+        for want in [4, 5, 5, 5] {
+            step_density(&mut p, 1);
+            assert_eq!(controls_of(&p).density, want);
+        }
+        assert_eq!(p.view().settings.map(|s| s.density), Some(5));
+        assert_eq!(
+            p.view_for(Some("40 \u{d7} 12 mm")).job_slot_says,
+            "Print 1 label, 40 \u{d7} 12 mm, on D110_M-GB28010920 at density 5 on labels with gaps"
+        );
+        for want in [4, 3, 2, 1, 1] {
+            step_density(&mut p, -1);
+            assert_eq!(controls_of(&p).density, want);
+        }
+        assert_eq!(p.view().focus, Focus::Close);
+    }
+
+    /// A density written whole is taken when the model takes it, and otherwise
+    /// refused with its range in relabel-core's words, staying as it was.
+    #[test]
+    fn a_written_density_is_taken_or_refused_with_the_range() {
+        let mut p = connected();
+        assert_eq!(
+            p.apply(PrintCmd::Density(" 4 ".into())),
+            PrintOutcome::quiet()
+        );
+        assert_eq!(controls_of(&p).density, 4);
+        for (text, said) in [
+            (
+                "6",
+                "Density 6 is outside the D110_M's range, 1 to 5, so it stays 4.",
+            ),
+            (
+                "0",
+                "Density 0 is outside the D110_M's range, 1 to 5, so it stays 4.",
+            ),
+            (
+                "2.5",
+                "Density must be a whole number from 1 to 5, so it stays 4.",
+            ),
+            (
+                "",
+                "Density must be a whole number from 1 to 5, so it stays 4.",
+            ),
+            (
+                "300",
+                "Density must be a whole number from 1 to 5, so it stays 4.",
+            ),
+        ] {
+            let out = p.apply(PrintCmd::Density(text.into()));
+            assert_eq!(out.note.as_deref(), Some(said), "{text:?}");
+            assert_eq!((out.order, out.focus), (None, None), "{text:?}");
+            assert_eq!(controls_of(&p).density, 4, "{text:?}");
+        }
+    }
+
+    /// A label type comes from the model's own list, by its place there; a
+    /// place past its end changes nothing.
+    #[test]
+    fn a_label_type_comes_from_the_models_list() {
+        let mut p = connected();
+        assert_eq!(p.apply(PrintCmd::LabelType(1)), PrintOutcome::quiet());
+        assert_eq!(controls_of(&p).label_type, 1);
+        assert_eq!(
+            p.view().settings,
+            Some(Settings {
+                density: 3,
+                label_type: LabelType::Transparent
+            })
+        );
+        assert_eq!(p.apply(PrintCmd::LabelType(2)), PrintOutcome::quiet());
+        assert_eq!(controls_of(&p).label_type, 1, "the D110_M lists two");
+        p.apply(PrintCmd::LabelType(0));
+        assert_eq!(p.view().settings, Some(D3_GAP));
+        // Every model's list fits the pane's slots.
+        for m in relabel_proto::models::MODELS.iter() {
+            assert!(m.label_types.len() <= MAX_LABEL_TYPES, "{}", m.name);
+        }
+    }
+
+    /// Kept per model for the life of the window: a drop and a connect again
+    /// print as before, and another model starts from its own.
+    #[test]
+    fn a_choice_is_kept_per_model_across_a_reconnect() {
+        let mut p = connected();
+        step_density(&mut p, 1);
+        step_density(&mut p, 1);
+        p.apply(PrintCmd::LabelType(1));
+        let ticket = p.ticket;
+        p.apply(PrintCmd::Heard(Heard::Dropped { ticket }));
+        assert_eq!(p.view().controls, None);
+        p.apply(PrintCmd::Connect);
+        found(&mut p, vec![seen(7, NAME, true)]);
+        ready(&mut p, mock::facts(2320, NAME));
+        let c = controls_of(&p);
+        assert_eq!((c.density, c.label_type), (5, 1));
+
+        p.apply(PrintCmd::Disconnect);
+        let ticket = p.ticket;
+        p.apply(PrintCmd::Heard(Heard::Closed { ticket }));
+        p.apply(PrintCmd::Connect);
+        found(&mut p, vec![seen(8, "D110-X", true)]);
+        ready(&mut p, mock::facts(2304, "D110-X"));
+        let c = controls_of(&p);
+        assert_eq!((c.density, c.min, c.max, c.label_type), (2, 1, 3, 0));
+        assert_eq!(c.density_says, "From 1 to 3; the D110's default is 2");
+        step_density(&mut p, 1);
+        step_density(&mut p, 1);
+        assert_eq!(controls_of(&p).density, 3, "the D110 stops at 3");
+
+        // Back to the D110_M, whose choice the D110 left alone, then the D110
+        // again, at its own 3.
+        for (key, name, wire, want) in [(7, NAME, 2320, (5, 1)), (8, "D110-X", 2304, (3, 0))] {
+            p.apply(PrintCmd::Disconnect);
+            let ticket = p.ticket;
+            p.apply(PrintCmd::Heard(Heard::Closed { ticket }));
+            p.apply(PrintCmd::Connect);
+            found(&mut p, vec![seen(key, name, true)]);
+            ready(&mut p, mock::facts(wire, name));
+            let c = controls_of(&p);
+            assert_eq!((c.density, c.label_type), want, "{name}");
+        }
+    }
+
+    /// A model with one density, the ET10 (wire id 5376), says it as one rather
+    /// than as a range from 3 to 3.
+    #[test]
+    fn a_model_with_one_density_says_it_as_one() {
+        let mut p = Printing::new();
+        p.apply(PrintCmd::Connect);
+        found(&mut p, vec![seen(7, "ET10-X", true)]);
+        ready(&mut p, mock::facts(5376, "ET10-X"));
+        let c = controls_of(&p);
+        assert_eq!((c.density, c.min, c.max), (3, 3, 3));
+        assert_eq!(c.range, "3 only");
+        assert_eq!(c.density_says, "Only 3, the ET10's one density");
+        let out = p.apply(PrintCmd::Density("4".into()));
+        assert_eq!(
+            out.note.as_deref(),
+            Some("Density 4 is not the ET10's one density, 3, so it stays 3.")
+        );
+        let out = p.apply(PrintCmd::Density("x".into()));
+        assert_eq!(
+            out.note.as_deref(),
+            Some("Density must be 3, the ET10's one density, so it stays 3.")
+        );
+    }
+
+    /// Print sends what the pane shows: the model's own when nothing was
+    /// touched, the choice when something was.
+    #[test]
+    fn print_sends_the_settings_the_pane_shows() {
+        let mut p = connected();
+        let out = print(&mut p);
+        assert!(
+            matches!(out.order, Some((1, Order::Print { chosen, .. })) if chosen == D110_M_OWN),
+            "{out:?}"
+        );
+
+        let mut p = connected();
+        step_density(&mut p, -1);
+        p.apply(PrintCmd::LabelType(1));
+        let out = print(&mut p);
+        let want = Chosen {
+            density: Some(2),
+            label_type: Some(LabelType::Transparent),
+        };
+        assert!(
+            matches!(out.order, Some((1, Order::Print { chosen, .. })) if chosen == want),
+            "{out:?}"
+        );
+    }
+
+    /// A chosen setting the printer answered "not supported" is said after the
+    /// ending, whatever it was; a default it answered so is not, since its own
+    /// may well be the default.
+    #[test]
+    fn a_chosen_setting_not_taken_is_said_after_the_ending() {
+        let mut p = connected();
+        step_density(&mut p, 1);
+        step_density(&mut p, 1);
+        copies(&mut p, "2");
+        print(&mut p);
+        news(&mut p, RunNews::Checking);
+        news(&mut p, RunNews::Starting { n: 1, of: 2 });
+        // The label type is the default: its skip is not said.
+        for setting in [Setting::LabelType, Setting::Density] {
+            news(
+                &mut p,
+                RunNews::Skipped {
+                    n: 1,
+                    of: 2,
+                    setting,
+                },
+            );
+        }
+        let out = ended(&mut p, report(2, 2, RunEnd::Done), LinkAfter::Up);
+        assert_eq!(
+            out.note.as_deref(),
+            Some(
+                "Printed 2 labels on D110_M-GB28010920. D110_M-GB28010920 did not take density 5 \
+                 and printed at its own setting."
+            )
+        );
+        assert_eq!(p.view().step, out.note.unwrap());
+
+        // The same skip at the defaults: said by nobody.
+        let mut p = printing(1);
+        news(
+            &mut p,
+            RunNews::Skipped {
+                n: 1,
+                of: 1,
+                setting: Setting::Density,
+            },
+        );
+        let out = ended(&mut p, report(1, 1, RunEnd::Done), LinkAfter::Up);
+        assert_eq!(out.note.as_deref(), Some("Printed on D110_M-GB28010920."));
+
+        // Both chosen and neither taken, and a failure before anything printed.
+        let both = Sent {
+            settings: Settings {
+                density: 1,
+                label_type: LabelType::Transparent,
+            },
+            defaults: D3_GAP,
+            density_skipped: true,
+            label_type_skipped: true,
+        };
+        let done = job_says(NAME, &report(1, 1, RunEnd::Done), LinkAfter::Up, &both);
+        assert_eq!(
+            done,
+            "Printed on D110_M-GB28010920. D110_M-GB28010920 did not take density 1 or \
+             transparent labels and printed at its own settings."
+        );
+        let timeout = JobError::Session(SessionError::Timeout {
+            ms: 1000,
+            what: "PrintStart",
+        });
+        let none = job_says(
+            NAME,
+            &report(0, 1, failed(1, Reached::Settings, timeout)),
+            LinkAfter::Up,
+            &both,
+        );
+        assert!(
+            none.ends_with(" D110_M-GB28010920 did not take density 1 or transparent labels."),
+            "{none}"
+        );
+        for word in banned() {
+            assert!(!done.contains(word) && !none.contains(word), "{word}");
+        }
+    }
+
+    /// A printer's fault on the settings names the settings the print goes with,
+    /// whichever of them the printer refused and whether or not the second was
+    /// sent, and when they were a choice, the model's defaults are the remedy
+    /// before switching it off.
+    #[test]
+    fn a_settings_fault_names_the_settings() {
+        let fault = |sent: &Sent| {
+            job_says(
+                NAME,
+                &report(
+                    0,
+                    1,
+                    failed(
+                        1,
+                        Reached::Settings,
+                        JobError::Session(SessionError::Printer(
+                            PrinterErrorCode::SetPrintDensityNoSupport,
+                        )),
+                    ),
+                ),
+                LinkAfter::Up,
+                sent,
+            )
+        };
+        assert_eq!(
+            fault(SETTINGS),
+            "D110_M-GB28010920 did not accept the settings relabel prints with (density 3, \
+             labels with gaps). Nothing was printed. Switch it off and on, then print again."
+        );
+        let chosen = Sent::new(
+            Settings {
+                density: 5,
+                label_type: LabelType::Gap,
+            },
+            D3_GAP,
+        );
+        assert_eq!(
+            fault(&chosen),
+            "D110_M-GB28010920 did not accept the settings relabel prints with (density 5, \
+             labels with gaps). Nothing was printed. Choose density 3 and labels with gaps, the \
+             defaults for this printer, then print again; if it still does not accept them, \
+             switch it off and on."
+        );
+    }
+
+    /// The link refuses a setting the model does not take, with nothing sent,
+    /// in relabel-core's words.
+    #[test]
+    fn a_refused_setting_is_said_in_the_cores_words() {
+        let mut p = printing(1);
+        let out = p.apply(PrintCmd::Heard(Heard::PrintRefused {
+            ticket: 1,
+            why: PrintRefusal::BadSetting(relabel_core::BadSetting::Density {
+                model: "D110_M",
+                density: 6,
+                min: 1,
+                max: 5,
+            }),
+        }));
+        assert_eq!(
+            out.note.as_deref(),
+            Some("Nothing printed: density 6 is outside the D110_M's range, 1 to 5.")
+        );
+        assert!(!p.busy());
+        assert_eq!(p.view().job_slot, Some(JobSlot::Print));
     }
 }

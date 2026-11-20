@@ -23,8 +23,8 @@
 //! moved onto the printer's head: a label silently re-fitted is a label that does
 //! not print as it was drawn. So when nothing is stopped, the connected printer's
 //! target is the document's own, and the page kept here is the page that printer
-//! is sent, never encoded again, with the density and label type the proof
-//! records from the printer's facts.
+//! is sent, never encoded again, with the density and label type the print pane
+//! shows, which the facts line is handed rather than the proof keeping them.
 //!
 //! # When a proof is stale
 //!
@@ -55,10 +55,11 @@
 use crate::doc::Doc;
 use crate::fresh;
 use crate::printing::{counted, label_type_says};
+use relabel_core::Settings;
 use relabel_core::link::{Facts, NotPrintable};
 use relabel_core::session::wire_len;
 use relabel_proto::image::EncodedPage;
-use relabel_proto::{BitPlane, HeadSpec, LabelType, PrintDirection, encode_page};
+use relabel_proto::{BitPlane, HeadSpec, PrintDirection, encode_page};
 use relabel_render::bind::{Bindings, bind, uses_clock};
 use relabel_render::datetime::CivilTime;
 use relabel_render::document::{DataBinding, KnownBinding};
@@ -73,6 +74,12 @@ pub const MAX_ROWS: usize = 8;
 /// to send: throughput is the write count times the pace, not the bytes
 /// (relabel-cli main.rs, `dry_run`).
 const MS_PER_FRAME: f64 = 12.0;
+
+/// The facts line's last clause with no printer connected, where it names the
+/// density and label type once one is: why the pane has no control for them.
+/// Worded as the connected clause is ("density 3, labels with gaps"), and short
+/// so that the reference label's line stays one line in a pane 660 wide.
+const SETTINGS_ONCE_CONNECTED: &str = " \u{b7} density, label type once connected";
 
 /// The clock a proof binds to. Never shown: a label that reads the clock is
 /// stopped before it is drawn.
@@ -253,9 +260,6 @@ pub struct Proof {
     pub printer: Option<(String, &'static str)>,
     /// The model the label says it was made for.
     pub made_for: Option<String>,
-    /// The connected printer's density and label type: what a print of this
-    /// proof sends besides the page.
-    pub settings: Option<(u8, LabelType)>,
 }
 
 /// Prove `doc`, against the connected printer's facts when there is one.
@@ -280,7 +284,6 @@ pub fn prove(doc: &Doc, printer: Option<&Facts>, generation: u64) -> Proof {
             .authored_for
             .as_ref()
             .and_then(|a| a.model.clone()),
-        settings: printer.map(|f| (f.print_density, f.print_label_type)),
     };
 
     // 1. What the editor does not print.
@@ -496,8 +499,11 @@ impl Proof {
     }
 
     /// The line under the image: the size, what the page costs to send, and,
-    /// when it would print, the settings it is sent with.
-    pub fn facts_line(&self) -> String {
+    /// when it would print, `settings`, the density and label type it is sent
+    /// with, which are the print pane's to choose and so are not the proof's: a
+    /// change of them draws nothing again. With no printer connected it says
+    /// when they are chosen instead.
+    pub fn facts_line(&self, settings: Option<Settings>) -> String {
         let (_, (feed, head)) = self.sizes();
         let mut line = format!("{} \u{b7} {feed} \u{d7} {head} dots", self.size_says());
         if let Some(page) = &self.page {
@@ -509,13 +515,16 @@ impl Proof {
                 counted(page.wire_bytes() as u64, "byte", "bytes")
             ));
         }
-        if self.printable()
-            && let Some((density, label_type)) = self.settings
-        {
-            line.push_str(&format!(
-                " \u{b7} density {density}, {}",
-                label_type_says(label_type)
-            ));
+        if self.printable() {
+            match (&self.printer, settings) {
+                (Some(_), Some(s)) => line.push_str(&format!(
+                    " \u{b7} density {}, {}",
+                    s.density,
+                    label_type_says(s.label_type)
+                )),
+                (None, _) => line.push_str(SETTINGS_ONCE_CONNECTED),
+                (Some(_), None) => {}
+            }
         }
         if self.printable()
             && let (Some((_, model)), Some(made)) = (&self.printer, &self.made_for)
@@ -732,6 +741,12 @@ mod tests {
     fn d110_m() -> Facts {
         mock::facts(2320, mock::D110_M_NAME)
     }
+
+    /// The D110_M's own density and label type.
+    const D3_GAP: Settings = Settings {
+        density: 3,
+        label_type: relabel_proto::LabelType::Gap,
+    };
 
     fn corpus(json: &str) -> Label {
         Label::from_json(json).expect("a corpus label")
@@ -1090,10 +1105,10 @@ mod tests {
         let page = encode_page(&plane, &HeadSpec::new(96, PrintDirection::Left)).expect("encodes");
         let secs = page.frames.len() as f64 * 0.012;
         assert_eq!(
-            proof.facts_line(),
+            proof.facts_line(None),
             format!(
                 "40 \u{d7} 12 mm \u{b7} 320 \u{d7} 96 dots \u{b7} {} frames, {} bytes, about \
-                 {secs:.1} s to send",
+                 {secs:.1} s to send \u{b7} density, label type once connected",
                 page.frames.len(),
                 page.wire_bytes()
             )
@@ -1109,10 +1124,10 @@ mod tests {
         let page = proof.page.as_ref().expect("a page");
         assert_eq!(page.frames.len(), 1, "a blank 30 mm label is one frame");
         assert_eq!(
-            proof.facts_line(),
+            proof.facts_line(None),
             format!(
                 "30 \u{d7} 12 mm \u{b7} 240 \u{d7} 96 dots \u{b7} 1 frame, {} bytes, about 0.0 s \
-                 to send",
+                 to send \u{b7} density, label type once connected",
                 page.wire_bytes()
             )
         );
@@ -1136,7 +1151,7 @@ mod tests {
         );
         assert_eq!(proof.plane_says(None), "");
         assert_eq!(
-            proof.facts_line(),
+            proof.facts_line(None),
             "40 \u{d7} 12 mm \u{b7} 320 \u{d7} 96 dots"
         );
     }
@@ -1249,38 +1264,47 @@ mod tests {
         assert_eq!(connected.generation, 1);
         assert_eq!(connected.stamp, alone.stamp);
         assert_eq!(connected.page, alone.page);
+        let line = connected.facts_line(Some(D3_GAP));
         assert!(
-            connected
-                .facts_line()
-                .ends_with(" \u{b7} Made for a D110; prints the same on this D110_M."),
-            "{}",
-            connected.facts_line()
+            line.ends_with(" \u{b7} Made for a D110; prints the same on this D110_M."),
+            "{line}"
         );
         assert_eq!(
             connected.verdict(),
             "Nothing is refused. This is what would print on D110_M-GB28010920."
         );
         // Unconnected, there is no printer to compare with.
-        assert!(!alone.facts_line().contains("Made for"));
+        assert!(!alone.facts_line(None).contains("Made for"));
     }
 
     /// Connected and printable, the facts line says what the job will send
-    /// besides the page: the density and the label type, after the send time
-    /// and before the clause about the model the label was made for.
+    /// besides the page: the density and the label type it is handed, after the
+    /// send time and before the clause about the model the label was made for.
+    /// Unconnected it says they are chosen once connected, whatever it is handed.
     #[test]
     fn the_facts_line_names_the_settings_a_print_sends() {
         let doc = open(reference_label());
         let alone = prove(&doc, None, 0);
-        assert_eq!(alone.settings, None);
-        assert!(!alone.facts_line().contains("density"));
+        let once = " \u{b7} density, label type once connected";
+        let bare = alone.facts_line(None);
+        assert!(bare.ends_with(once), "{bare}");
+        assert_eq!(alone.facts_line(Some(D3_GAP)), bare);
+        let bare = bare.trim_end_matches(once).to_string();
 
         let connected = prove(&doc, Some(&d110_m()), 1);
-        assert_eq!(connected.settings, Some((3, LabelType::Gap)));
-        let line = connected.facts_line();
         assert_eq!(
-            line,
-            format!("{} \u{b7} density 3, labels with gaps", alone.facts_line())
+            connected.facts_line(Some(D3_GAP)),
+            format!("{bare} \u{b7} density 3, labels with gaps")
         );
+        let chosen = Settings {
+            density: 5,
+            label_type: relabel_proto::LabelType::Transparent,
+        };
+        assert_eq!(
+            connected.facts_line(Some(chosen)),
+            format!("{bare} \u{b7} density 5, transparent labels")
+        );
+        assert_eq!(connected.facts_line(None), bare);
         assert_eq!(connected.size_says(), "40 \u{d7} 12 mm");
 
         // Made for another model it matches: the settings, then the model.
@@ -1290,7 +1314,7 @@ mod tests {
             head_px: 96,
             dpi: 203,
         });
-        let line = prove(&open(label), Some(&d110_m()), 1).facts_line();
+        let line = prove(&open(label), Some(&d110_m()), 1).facts_line(Some(D3_GAP));
         assert!(
             line.ends_with(
                 " \u{b7} density 3, labels with gaps \u{b7} Made for a D110; prints the same on \
@@ -1301,10 +1325,12 @@ mod tests {
 
         // Not printable, it says no settings: nothing would be sent.
         let proof = prove(&open(with(Kind::Text, 4, "{dt}")), Some(&d110_m()), 1);
-        assert!(!proof.facts_line().contains("density"));
+        assert!(!proof.facts_line(Some(D3_GAP)).contains("density"));
         let proof = prove(&open(with(Kind::Barcode, 4, "{sku}")), Some(&d110_m()), 1);
         assert!(!proof.printable());
-        assert!(!proof.facts_line().contains("density"));
+        assert!(!proof.facts_line(Some(D3_GAP)).contains("density"));
+        let proof = prove(&open(with(Kind::Barcode, 4, "{sku}")), None, 0);
+        assert!(!proof.facts_line(None).contains("density"));
     }
 
     #[test]
