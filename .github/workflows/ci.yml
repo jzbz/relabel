@@ -245,8 +245,11 @@ jobs:
       # cargo decides a path crate is stale by exactly that. Saving them only
       # takes room: in a local build of the test job they were 6.9 GB of its
       # 9.3 GB, the 35 GUI test binaries at about 184 MB each, against 0.28 GB
-      # compressed for the dependencies alone. Measured locally, not yet on a
-      # runner. `-p` names each crate, so nothing else in target/ is touched.
+      # compressed for the dependencies alone. On the first run's runners the
+      # prune removed 6.9 GiB in the Linux test job and 5.7 GiB in the Windows
+      # one, and the entries saved were 576 MB and 667 MB compressed, the
+      # registry index and crate cache included. `-p` names each crate, so
+      # nothing else in target/ is touched.
       - name: Keep only the dependencies
         if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
         run: cargo clean -p relabel-proto -p relabel-render -p relabel-core -p relabel-cli -p relabel-gui
@@ -408,7 +411,7 @@ jobs:
       # handful of tests, and the release binary's windows_subsystem), but
       # what clippy sees here is the code each platform really compiles.
       # Cross-compiled clippy for both passed with -D warnings before this job
-      # existed; a native run had not been made.
+      # existed, and the native run passed on both from the first run.
       - name: Clippy (macOS and Windows)
         if: runner.os != 'Linux'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -442,10 +445,17 @@ jobs:
       # variable. Two tests stay ignored by design:
       # one prints relabel-render's media goldens for a person to look at, and
       # one is an example in bind.rs's documentation.
+      #
+      # --no-fail-fast for the reason the matrix has fail-fast off: without it
+      # cargo stops at the first test binary with a failure, and the first
+      # macOS run stopped at one failed test in relabel-gui's edit_a11y and
+      # never ran the 39 test binaries after it, the doctests or about 766
+      # tests, so what else failed there stayed unknown. The step still fails
+      # if any test does.
       - name: Test
         env:
           DBUS_SYSTEM_BUS_ADDRESS: unix:path=/nonexistent/relabel-ci
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       # The lint job's.
       - name: Keep only the dependencies
@@ -584,8 +594,10 @@ jobs:
 
           echo "fontique/system is off in relabel-render built alone"
 
+      # --no-fail-fast for the test job's reason: relabel-render's library and
+      # each of its integration tests are separate binaries.
       - name: Test relabel-render alone
-        run: cargo test -p relabel-render --locked
+        run: cargo test -p relabel-render --locked --no-fail-fast
 
       # The lint job's.
       - name: Keep only the dependencies

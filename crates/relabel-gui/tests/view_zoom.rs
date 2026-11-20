@@ -260,12 +260,17 @@ fn the_zoom_buttons_are_named_buttons_an_assistive_technology_can_press() {
     button_of(&ui, "Zoom to fit").invoke_accessible_default_action();
     assert_eq!(zoom_of(&canvas), 2);
     // No button is a Tab stop: from the surface, three elements and then the pane.
+    // Which field the keyboard reached is what this shows; what the typing did to
+    // the text already there is the platform's (`support::typed_after_tab`).
     ui.invoke_focus_canvas();
     for _ in 0..4 {
         press(ui.window(), Key::Tab, false, false);
     }
     type_text(ui.window(), "X");
-    assert_eq!(staged(&canvas), Some((3, Field::Name, "X".to_string())));
+    assert_eq!(
+        staged(&canvas),
+        Some((3, Field::Name, support::typed_after_tab("box 3", "X")))
+    );
 }
 
 #[test]

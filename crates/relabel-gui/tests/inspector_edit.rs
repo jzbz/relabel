@@ -137,9 +137,11 @@ fn pushing_the_text_a_field_already_holds_does_not_move_the_caret() {
     let (ui, canvas) = probe(reference_label());
     ui.invoke_select(1);
     click_into(&ui, "name");
-    press(ui.window(), Key::End, false, false);
+    // The platform's own keys for the two ends of the line: Home and End, or
+    // Command+Left and Command+Right on Apple, where Home and End move no caret.
+    support::line_end(ui.window());
     type_text(ui.window(), "XY");
-    press(ui.window(), Key::Home, false, false);
+    support::line_start(ui.window());
     type_text(ui.window(), "AB");
     assert_eq!(
         staged(&canvas),
@@ -357,7 +359,7 @@ fn a_name_typed_into_the_pane_reaches_the_sentence_the_canvas_reads() {
     let (ui, _canvas) = probe(near_label());
     ui.invoke_select(1);
     click_into(&ui, "name");
-    press(ui.window(), Key::End, false, false);
+    support::line_end(ui.window());
     type_text(ui.window(), "!");
     press(ui.window(), Key::Return, false, false);
     assert_eq!(

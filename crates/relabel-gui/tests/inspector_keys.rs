@@ -100,7 +100,10 @@ fn tabbing_from_the_last_element_on_the_canvas_reaches_the_first_field() {
     );
     key(&ui, Key::Tab);
     type_text(ui.window(), "Q");
-    assert_eq!(staged(&canvas), Some((2, Field::Name, "Q".to_string())));
+    assert_eq!(
+        staged(&canvas),
+        Some((2, Field::Name, support::typed_after_tab("box 2", "Q")))
+    );
 }
 
 #[test]
@@ -170,26 +173,29 @@ fn neither_the_pane_cycling_scope_nor_the_stepping_scope_costs_a_tab_stop() {
     key(&ui, Key::Tab);
     key(&ui, Key::Tab);
     // Now in the name field of element 2, and every Tab from here is one field.
+    // A number field selects itself however the keyboard arrived, so what is
+    // typed replaces it on every platform; a word field, given with the text it
+    // holds, ends as the platform leaves it (`support::typed_after_tab`).
     let walk = [
-        (Field::Name, "b"),
-        (Field::Feed, "40"),
-        (Field::Head, "8"),
-        (Field::FeedLen, "40"),
-        (Field::HeadLen, "24"),
-        (Field::Rot, "0"),
-        (Field::Ink, "black"),
-        (Field::StrokeDots, "0"),
+        (Field::Name, Some("box 2"), "b"),
+        (Field::Feed, None, "40"),
+        (Field::Head, None, "8"),
+        (Field::FeedLen, None, "40"),
+        (Field::HeadLen, None, "24"),
+        (Field::Rot, None, "0"),
+        (Field::Ink, Some("black"), "black"),
+        (Field::StrokeDots, None, "0"),
     ];
-    for (i, (field, typed)) in walk.into_iter().enumerate() {
+    for (i, (field, word, typed)) in walk.into_iter().enumerate() {
         if i > 0 {
             key(&ui, Key::Tab);
         }
         type_text(ui.window(), typed);
-        assert_eq!(
-            staged(&canvas),
-            Some((2, field, typed.to_string())),
-            "stop {i}"
-        );
+        let expected = match word {
+            Some(held) => support::typed_after_tab(held, typed),
+            None => typed.to_string(),
+        };
+        assert_eq!(staged(&canvas), Some((2, field, expected)), "stop {i}");
     }
 }
 
@@ -238,9 +244,12 @@ fn a_key_the_field_wants_still_reaches_it_through_the_stepping_scope() {
     key(&ui, Key::F6);
     key(&ui, Key::Tab);
     type_text(ui.window(), "12");
-    key(&ui, Key::Home);
+    // To the start and the end of the line by the platform's own keys: Home and
+    // End, or Command+Left and Command+Right on Apple, where Home and End move no
+    // caret (`support::APPLE`).
+    support::line_start(ui.window());
     type_text(ui.window(), "-");
-    key(&ui, Key::End);
+    support::line_end(ui.window());
     key(&ui, Key::Backspace);
     assert_eq!(staged(&canvas), Some((1, Field::Feed, "-1".to_string())));
     key(&ui, Key::Return);
@@ -258,7 +267,10 @@ fn the_arrow_keys_still_nudge_after_the_keyboard_has_been_through_the_inspector(
     key(&ui, Key::Tab);
     type_text(ui.window(), "renamed");
     back_tab(&ui);
-    assert_eq!(value(&ui, "name"), "renamed");
+    assert_eq!(
+        value(&ui, "name"),
+        support::typed_after_tab("box 2", "renamed")
+    );
     key(&ui, Key::RightArrow);
     assert_eq!(frame_of(canvas.borrow().doc().label(), 2).feed, 41);
     key(&ui, Key::RightArrow);
@@ -361,7 +373,8 @@ fn f6_from_a_field_reached_by_tab_returns_the_keyboard_to_the_canvas_and_commits
     key(&ui, Key::Tab);
     key(&ui, Key::Tab);
     type_text(ui.window(), "Q");
-    assert_eq!(staged(&canvas), Some((2, Field::Name, "Q".to_string())));
+    let typed = support::typed_after_tab("box 2", "Q");
+    assert_eq!(staged(&canvas), Some((2, Field::Name, typed.clone())));
     key(&ui, Key::F6);
     assert_eq!(staged(&canvas), None, "leaving the pane committed the name");
     type_text(ui.window(), "W");
@@ -370,7 +383,7 @@ fn f6_from_a_field_reached_by_tab_returns_the_keyboard_to_the_canvas_and_commits
         None,
         "and the keyboard is on the canvas, not in a field"
     );
-    assert_eq!(value(&ui, "name"), "Q");
+    assert_eq!(value(&ui, "name"), typed);
 }
 
 /// F6 back hands the keyboard to the canvas surface rather than to the selected

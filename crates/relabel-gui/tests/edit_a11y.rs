@@ -101,6 +101,8 @@ fn the_toolbar_buttons_are_named_and_described_and_none_is_a_tab_stop() {
         Some("Delete")
     );
     // From the surface, three elements and then the pane, as with no toolbar.
+    // Which field the keyboard reached is what this shows; what the typing did to
+    // the text already there is the platform's (`support::typed_after_tab`).
     ui.invoke_focus_canvas();
     for _ in 0..4 {
         press(ui.window(), Key::Tab, false, false);
@@ -112,7 +114,7 @@ fn the_toolbar_buttons_are_named_and_described_and_none_is_a_tab_stop() {
             .doc()
             .staged()
             .map(|(id, f, t)| (id, f, t.to_string())),
-        Some((3, Field::Name, "X".to_string()))
+        Some((3, Field::Name, support::typed_after_tab("box 3", "X")))
     );
 }
 

@@ -84,8 +84,8 @@ component Slot inherits Rectangle {
         root.commit();
         // A number is selected on arrival by every route, not only by Tab:
         // `TextInput` selects itself on focus-in only for
-        // FocusReason::TabNavigation, and not at all on macOS
-        // (items/text.rs:1180-1182), so a click or a programmatic focus would leave
+        // FocusReason::TabNavigation, and not at all on macOS (i-slint-core 1.19
+        // items/text.rs:1603), so a click or a programmatic focus would leave
         // the caret in front of the number and the first digit typed would prefix
         // it. Measured: the same keystrokes committed 37, 378 or 837 depending on
         // how the field was entered. A word is not: a name or a template is usually

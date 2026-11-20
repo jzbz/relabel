@@ -19,9 +19,9 @@ a licence is an edit to that file, reviewed like any other.
 `.github/workflows/ci.yml` runs it on every push to master and every pull
 request, with the release binary of cargo-deny 0.20.2 pinned by its SHA-256,
 together with the notice script below for the GUI and for the workspace, so a
-dependency that breaks either fails the push that brings it. That workflow
-has not yet run on GitHub; both commands were run locally exactly as it runs
-them.
+dependency that breaks either fails the push that brings it. Both passed on
+the workflow's first run on GitHub, as they had when run locally exactly as it
+runs them.
 
 **`packaging/third-party-notices.sh OUTPUT` writes the notice file.** It runs
 cargo-about 0.9.2 with `about.toml` and the plain-text template `about.hbs`:

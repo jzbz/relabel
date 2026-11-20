@@ -745,3 +745,62 @@ impl Plug for LivePlug {
         }
     }
 }
+
+/// Whether this build's Slint follows Apple's text-editing conventions. Slint
+/// settles them when it is compiled, not when it runs, so the tests do too: on an
+/// Apple target a field the keyboard reaches by Tab keeps its caret where it was
+/// rather than selecting its text (i-slint-core 1.19 items/text.rs:1603), and Home
+/// and End move no caret at all (items/text.rs:1745-1748).
+///
+/// The testing backend hands `Key::Control` through as the control modifier, and
+/// on Apple Slint reads that modifier as Command (input.rs:1259-1278), because
+/// the winit backend delivers Command as control there. So a test's Control+A is
+/// Command+A on a Mac, and its Control+Left is Command+Left.
+pub const APPLE: bool = cfg!(target_vendor = "apple");
+
+/// What a word field holds once Tab has brought the keyboard into it and `typed`
+/// has been typed. Off Apple, Tab selected the field's text, so what was typed
+/// replaced it. On Apple Tab selects nothing, and the caret of a field nobody
+/// has clicked is at its start, so what was typed went in front of the text the
+/// field `held`. Both are the platform's own behaviour, and the inspector leaves
+/// a word field to it on purpose (`arrive` in ui/inspector.slint), where a number
+/// field selects itself however the keyboard arrived.
+pub fn typed_after_tab(held: &str, typed: &str) -> String {
+    if APPLE {
+        format!("{typed}{held}")
+    } else {
+        typed.to_string()
+    }
+}
+
+/// On Apple, select everything in the field that has the keyboard, with Command+A,
+/// as an operator there does before typing over it; elsewhere nothing, so the
+/// test still relies on the selection Tab makes itself. Only print_flow's Copies
+/// tests use it, because the print pane does not select Copies on arrival; it goes
+/// once the pane does, with the Apple ignore on
+/// `print_flow::a_count_typed_after_tab_replaces_copies`.
+pub fn select_all_on_apple(w: &slint::Window) {
+    if APPLE {
+        press(w, "a", false, true);
+    }
+}
+
+/// The caret to the start of a single-line field, by the platform's own key:
+/// Home, or Command+Left on Apple, where Home moves no caret.
+pub fn line_start(w: &slint::Window) {
+    if APPLE {
+        press(w, Key::LeftArrow, false, true);
+    } else {
+        press(w, Key::Home, false, false);
+    }
+}
+
+/// The caret to the end of a single-line field, by the platform's own key: End,
+/// or Command+Right on Apple, where End moves no caret.
+pub fn line_end(w: &slint::Window) {
+    if APPLE {
+        press(w, Key::RightArrow, false, true);
+    } else {
+        press(w, Key::End, false, false);
+    }
+}

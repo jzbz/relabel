@@ -636,6 +636,32 @@ fn the_feed_field_describes_the_printer_and_the_head() {
     );
 }
 
+/// Tab away from the length along the feed and back, and a length typed replaces
+/// the one shown: the dialog selects the field once, when it opens, and leaves a
+/// return to the selection Tab makes. On a Mac Tab selects nothing (i-slint-core
+/// 1.19 items/text.rs:1603), so there the digit is added to the length shown.
+/// Ignored there until files.slint selects the field on every arrival.
+#[test]
+#[cfg_attr(
+    target_vendor = "apple",
+    ignore = "macOS defect: the feed field is not selected when Tab returns to it, so a \
+              typed length is added to the old one (docs/RENDER-PLAN.md, As built, CI)"
+)]
+fn a_length_typed_after_tabbing_back_replaces_the_feed() {
+    let (_dir, a) = with_a("new_tab_back");
+    let (ui, _wired) = on_file(&a, Rc::new(Scripted::default()));
+    ctrl(&ui, "n");
+    key(&ui, Key::Tab);
+    press(ui.window(), Key::Tab, true, false);
+    type_text(ui.window(), "5");
+    assert_eq!(
+        field_of(&ui, "Along the feed, in millimetres")
+            .accessible_value()
+            .as_deref(),
+        Some("5")
+    );
+}
+
 #[test]
 fn new_takes_a_length_written_by_an_assistive_technology() {
     let (_dir, a) = with_a("new_assistive");

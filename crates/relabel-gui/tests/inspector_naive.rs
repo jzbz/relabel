@@ -12,11 +12,11 @@ mod support;
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
 use relabel_gui::ins::{Field, Shape, Slot};
-use slint::platform::{Key, PointerEventButton};
+use slint::platform::PointerEventButton;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::rc::Rc;
-use support::{editor_of, field_of, press, type_text};
+use support::{editor_of, field_of, type_text};
 
 include!(concat!(env!("OUT_DIR"), "/naive-field.rs"));
 
@@ -84,7 +84,8 @@ fn a_field_bound_to_the_pushed_value_stops_following_the_document_after_one_keys
         "the binding works until the widget writes"
     );
     editor_of(&naive(&ui)).mock_single_click(PointerEventButton::Left);
-    press(ui.window(), Key::End, false, false);
+    // End, or Command+Right on Apple, where End moves no caret.
+    support::line_end(ui.window());
     type_text(ui.window(), "3");
     assert_eq!(reads(&naive(&ui)), "123");
     ui.set_pushed("99".into());
@@ -126,7 +127,7 @@ fn the_field_this_slice_ships_takes_the_same_push_and_keeps_following() {
     assert_eq!(reads(&field_of(&ui, "feed")), "12");
 
     editor_of(&field_of(&ui, "feed")).mock_single_click(PointerEventButton::Left);
-    press(ui.window(), Key::End, false, false);
+    support::line_end(ui.window());
     type_text(ui.window(), "3");
     assert_eq!(
         reads(&field_of(&ui, "feed")),
