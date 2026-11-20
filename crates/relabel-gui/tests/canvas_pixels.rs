@@ -33,6 +33,7 @@ const SCALE: f32 = 1.25;
 
 #[test]
 fn a_dot_is_four_device_pixels_with_hard_edges_at_one_and_a_quarter_scale() {
+    support::bundled_fonts();
     slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
         i_slint_backend_testing::TestingBackendOptions {
             mock_time: true,

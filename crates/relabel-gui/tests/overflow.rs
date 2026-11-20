@@ -15,6 +15,9 @@ use slint::ComponentHandle;
 
 use i_slint_backend_testing::ElementHandle;
 
+#[path = "support/fonts.rs"]
+mod fonts;
+
 include!(concat!(env!("OUT_DIR"), "/ins-probe.rs"));
 
 relabel_gui::impl_canvas_host!(InsProbe, ElRow);
@@ -52,6 +55,7 @@ fn ensure_software_platform() {
     }
     DONE.with(|done| {
         if !done.replace(true) {
+            fonts::bundled_fonts();
             slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
                 i_slint_backend_testing::TestingBackendOptions {
                     mock_time: true,

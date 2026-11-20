@@ -39,6 +39,7 @@ fn noted(job: &Job) -> Result<Ready, String> {
 
 #[test]
 fn the_thread_importer_delivers_through_spawn_local() {
+    support::bundled_fonts();
     i_slint_backend_testing::init_integration_test_with_mock_time();
     let dir = tmp_dir("import_native");
     let logo = dir.join("logo.png");

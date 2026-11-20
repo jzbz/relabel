@@ -23,6 +23,9 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod fonts;
+pub use fonts::bundled_fonts;
+
 /// The 40 by 12 mm label at 203 dpi this project measures everything against:
 /// 320 dots along the feed, 96 across the head.
 pub fn reference_label() -> Label {
@@ -138,6 +141,7 @@ pub fn ensure_platform() {
     }
     DONE.with(|done| {
         if !done.replace(true) {
+            bundled_fonts();
             i_slint_backend_testing::init_no_event_loop();
         }
     });

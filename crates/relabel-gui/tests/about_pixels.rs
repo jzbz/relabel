@@ -42,6 +42,7 @@ fn near(p: (u8, u8, u8), c: (u8, u8, u8)) -> bool {
 
 #[test]
 fn the_about_pane_draws_slints_logo() {
+    support::bundled_fonts();
     slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
         i_slint_backend_testing::TestingBackendOptions {
             mock_time: true,

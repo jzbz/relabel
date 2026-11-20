@@ -134,7 +134,9 @@ Four deliberate limits:
 Needs Rust 1.100 or newer, the workspace's `rust-version`. On Linux, BLE goes
 through BlueZ, so `bluetoothd` must be running and the D-Bus system bus
 reachable, and building either `relabel-cli` or the GUI needs the libdbus-1
-development files, which `libdbus-sys` finds through `pkg-config`.
+development files, which `libdbus-sys` finds through `pkg-config`. The GUI
+also needs fontconfig's (`libfontconfig-dev` on Debian and Ubuntu), which
+Slint's text stack finds the same way.
 
 Inside a container (distrobox, toolbox, or plain podman) the host's system bus
 is usually mounted but not where the D-Bus client looks for it. Point it at the

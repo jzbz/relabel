@@ -15,8 +15,13 @@ three licences today's graph cannot do without - BSD-2-Clause, BSD-3-Clause
 and Unicode-3.0 - plus Apache-2.0 for `flagset` and Zlib for `foldhash`, each
 admitted by name, on the six desktop targets, leaving out test-only crates. Anything else fails the check,
 and the failure names the crate and the path that brought it in, so admitting
-a licence is an edit to that file, reviewed like any other. It is not run in
-CI yet.
+a licence is an edit to that file, reviewed like any other.
+`.github/workflows/ci.yml` runs it on every push to master and every pull
+request, with the release binary of cargo-deny 0.20.2 pinned by its SHA-256,
+together with the notice script below for the GUI and for the workspace, so a
+dependency that breaks either fails the push that brings it. That workflow
+has not yet run on GitHub; both commands were run locally exactly as it runs
+them.
 
 **`packaging/third-party-notices.sh OUTPUT` writes the notice file.** It runs
 cargo-about 0.9.2 with `about.toml` and the plain-text template `about.hbs`:
@@ -298,6 +303,41 @@ not relabel's MIT licence.
   Hebrew or Thai, and the proportional faces have no arrows. A character none
   of the three has is refused by name rather than drawn as an empty box.
 
+`relabel-gui`'s tests carry one more face, which ships in no binary: a subset
+of Adwaita Sans, at `crates/relabel-gui/tests/fonts/`, which
+`tests/support/fonts.rs` hands Slint in place of the system's fonts so that
+text measures the same on every machine and in CI. It is under the SIL Open
+Font License 1.1.
+
+| File | Version | Bytes | SHA-256 |
+| --- | --- | --- | --- |
+| `AdwaitaSans-Regular-subset.ttf` | 51.0, subset | 296,668 | `659d3bff56e93c520d6e65b88bf2a2b54430bbeffa63147a919dacb17adfd7ed` |
+
+- **Source.** `sans/AdwaitaSans-Regular.ttf` in GNOME's `adwaita-fonts`, tag
+  `51.0`, commit `0c79765f2bef25b38902fd8497616ac28185254c`, 879,796 bytes,
+  SHA-256 `8381c33b9a44f066f2b99dba3d416a2342891e28c956a35dfd8d16ee2987e6d4`;
+  the same bytes ship in Arch Linux's `adwaita-fonts` 51.0-2. It is the face
+  Slint took for system-ui where the GUI tests' pixel figures were measured.
+- **The subset.** Made with fontTools 4.68.0, which gives the bytes above on
+  every run:
+  `python3 -m fontTools.subset AdwaitaSans-Regular.ttf --unicodes=U+0020-007E,U+00A0-017F,U+2000-206F,U+2190-21FF,U+2200-22FF,U+25A0-25FF,U+2713-2717 --layout-features='*' --output-file=AdwaitaSans-Regular-subset.ttf`.
+  ASCII, Latin-1, Latin Extended-A, general punctuation, arrows,
+  mathematical operators, geometric shapes and the check marks, with every
+  layout feature and both of its variation axes, weight and optical size,
+  kept, so the panes' weight-600 headings are drawn as on a desktop that has
+  the font. With system fonts off nothing falls back, so a test must lay out
+  only text inside that set. Every character in `relabel-gui`'s `.slint`
+  files, its source and its tests is, outside comments, but for three that
+  are never drawn: Slint's private-use code for F1, U+F704, and two
+  Arabic-Indic digits that a unit test in `src/fresh.rs` hands a parser.
+- **Licence.** `crates/relabel-gui/tests/fonts/OFL.txt` is the `LICENSE` file
+  at the same tag. It names the copyright holders - the Inter Project Authors,
+  Renzhi Li, Jamie Gravendeel and Florian Müllner - and declares no Reserved
+  Font Name, so the subset, a Modified Version in the licence's terms, may keep
+  the name. It may be redistributed with that licence beside it (sections 2
+  and 3), which is what the repository does; no binary carries it, so the
+  notice file does not list it.
+
 ## Watch list: weak copyleft
 
 Neither is in the graph. Both are named in the design documents, so both are
@@ -332,10 +372,22 @@ time - the library the GUI already links for btleplug - and runs the `zenity`
 program when the desktop has no file-chooser portal. Neither is built into
 relabel or shipped with it.
 
+On Linux the GUI also links the system's `libfontconfig.so.1`, through which
+Slint's text stack (fontique, by way of `yeslogic-fontconfig-sys`) finds the
+platform's fonts. That crate's build script looks fontconfig up through
+`pkg-config` unless `RUST_FONTCONFIG_DLOPEN` is set when it builds, which
+relabel's builds leave unset, so building the GUI needs fontconfig's
+development files as well. It is not built into relabel and nothing ships it.
+
 ## Code copied into this repository
 
-None. If that changes, the policy is `docs/DESIGN.md` section 9's: every copied
-file keeps its copyright line and gets an entry here.
+One file, under the policy of `docs/DESIGN.md` section 9: every copied file
+keeps its copyright line and gets an entry here.
+
+- **`packaging/windows-imports.ps1`** is Azzurro's script of the same name,
+  unchanged below a header rewritten for relabel. Azzurro is MIT, "Copyright
+  (c) 2026 Jonathan Zeppettini", the same holder as relabel's, and the file
+  carried no copyright line of its own.
 
 ## Data in this repository
 

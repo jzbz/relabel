@@ -1,0 +1,29 @@
+# Link the Visual C++ runtime into the Windows binary rather than beside it.
+#
+# Rust's MSVC targets import the Visual C++ runtime, vcruntime140.dll,
+# dynamically (and msvcp140.dll too when a dependency compiles C++). GitHub's
+# Windows runners have the Visual C++ redistributable installed, so a build
+# there runs there, and the same exe can exit at once on a machine without it,
+# with 0xC0000135 (STATUS_DLL_NOT_FOUND) and no window or message. Azzurro's
+# published exe did exactly that on a clean Windows 11, after its CI had passed
+# on a runner. A label printer's .exe should not first send its user looking
+# for a Microsoft redistributable, so the runtime goes inside it. The cost is a
+# larger binary, and no fixes to the runtime arriving by way of a shared
+# library the user updates.
+#
+# Here rather than in the workflow: CI's tests and the exe it uploads must be
+# linked the same way, or what is tested is not what is run. Note that
+# RUSTFLAGS in the environment replaces these per-target flags rather than
+# adding to them, so setting it anywhere drops the static runtime without a
+# word; packaging/windows-imports.ps1 is what notices, and .github/workflows/
+# ci.yml runs it on both the exe it tests and the exe it uploads.
+#
+# Nothing else belongs in this file. A setting that names a path on one
+# machine - build.target-dir above all - breaks every other contributor, and
+# belongs in that machine's own $CARGO_HOME/config.toml.
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

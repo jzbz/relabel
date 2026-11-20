@@ -35,6 +35,7 @@ relabel_gui::impl_print_host!(InsProbe, IssueRow, ChoiceRow);
 
 #[test]
 fn the_native_plug_delivers_through_spawn_local() {
+    support::bundled_fonts();
     i_slint_backend_testing::init_integration_test_with_mock_time();
     let (opener, mock) = MockOpener::new(vec![MockDevice::d110_m()]);
     let plug = Rc::new(NativePlug::with_opener(Box::new(
