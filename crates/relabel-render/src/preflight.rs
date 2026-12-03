@@ -196,7 +196,7 @@ impl fmt::Display for IssueKind {
             IssueKind::Unimplemented(kind) => write!(f, "this build cannot draw {kind} elements"),
             IssueKind::Unrecognised(kind) => write!(
                 f,
-                "a {kind} element was written by a later version, and cannot be drawn"
+                "a {kind:?} element was written by a later version, and cannot be drawn"
             ),
             IssueKind::MediaGeometry(e) => write!(f, "{e}"),
             IssueKind::Keepout(Keepout::Repeated) => f.write_str(

@@ -298,12 +298,12 @@ async fn main() -> Result<()> {
             }
             let rssi = d.rssi.map(|r| format!("{r} dBm")).unwrap_or_default();
             let mark = if d.likely_printer { "*" } else { " " };
-            println!(
-                "{mark} {:<28} {:<10} {:?}",
-                d.name.as_deref().unwrap_or("(no name)"),
-                rssi,
-                d.id
-            );
+            let name = d
+                .name
+                .as_deref()
+                .map(safe_terminal)
+                .unwrap_or_else(|| "(no name)".into());
+            println!("{mark} {name:<28} {rssi:<10} {:?}", d.id);
         }
         if !all && !found.iter().any(|d| d.likely_printer) {
             println!("(no device looked like a printer; try --all)");
@@ -330,7 +330,11 @@ async fn main() -> Result<()> {
 
     println!(
         "Connecting to {}...",
-        chosen.name.as_deref().unwrap_or("(no name)")
+        chosen
+            .name
+            .as_deref()
+            .map(safe_terminal)
+            .unwrap_or_else(|| "(no name)".into())
     );
     let peripheral = ble::find(&adapter, &chosen.id).await?;
     let mut transport = BleTransport::connect(peripheral).await?;
@@ -407,8 +411,8 @@ async fn run(cli: &Cli, session: &Session, id: &Identity, t: &Timeouts) -> Resul
                     TagRead::NoTag => println!("No tag in the printer."),
                     TagRead::Tag(tag) => {
                         println!("  uuid       {}", tag.uuid_hex());
-                        println!("  barcode    {}", tag.barcode);
-                        println!("  serial     {}", tag.serial);
+                        println!("  barcode    {}", safe_terminal(&tag.barcode));
+                        println!("  serial     {}", safe_terminal(&tag.serial));
                         println!("  used       {} of {}", tag.used, tag.total);
                         println!("  type       {}", tag.consumable_type);
                         if let Some(c) = tag.capacity {
@@ -658,7 +662,7 @@ fn dry_run(file: &std::path::Path, o: &ImageOpts) -> Result<()> {
 }
 
 fn report_identity(id: &Identity, mtu: usize) {
-    println!("  model      {}", id.name());
+    println!("  model      {}", safe_terminal(id.name()));
     if id.candidates.len() > 1 {
         let others: Vec<&str> = id.candidates.iter().skip(1).map(|m| m.name).collect();
         println!("             (this id also names {})", others.join(", "));
@@ -684,13 +688,13 @@ fn report_identity(id: &Identity, mtu: usize) {
         );
     }
     if let Some(s) = &id.serial {
-        println!("  serial     {s}");
+        println!("  serial     {}", safe_terminal(s));
     }
     if let Some(s) = &id.software {
-        println!("  firmware   {s}");
+        println!("  firmware   {}", safe_terminal(s));
     }
     if let Some(s) = &id.hardware {
-        println!("  hardware   {s}");
+        println!("  hardware   {}", safe_terminal(s));
     }
     if let Some(b) = id.battery_percent {
         println!("  battery    about {b}%");
@@ -729,6 +733,30 @@ fn parse_hex(parts: &[String]) -> Result<Vec<u8>> {
                 .with_context(|| format!("bad hex at offset {i}"))
         })
         .collect()
+}
+
+/// Escape ASCII/Unicode control characters and BiDi overrides so untrusted peer
+/// names, serials, RFID fields, and file strings cannot inject terminal escape
+/// sequences when printed to stdout.
+pub(crate) fn safe_terminal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control()
+            || matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -856,5 +884,16 @@ mod tests {
         assert!(build_ruler(96, 8192, 203, PrintDirection::Left).is_err());
         assert!(build_ruler(96, 8193, 203, PrintDirection::Left).is_err());
         assert!(build_ruler(96, 5549, 300, PrintDirection::Left).is_err());
+    }
+
+    #[test]
+    fn safe_terminal_escapes_ansi_control_and_bidi_sequences() {
+        use super::safe_terminal;
+        assert_eq!(safe_terminal("D110_M-1234"), "D110_M-1234");
+        let hostile = "D110\x1b]0;pwned\x07\r\n\u{202e}fake";
+        let cleaned = safe_terminal(hostile);
+        assert!(!cleaned.chars().any(|c| c.is_control()));
+        assert!(!cleaned.contains('\u{202e}'));
+        assert!(cleaned.contains("\\u{1b}"));
     }
 }

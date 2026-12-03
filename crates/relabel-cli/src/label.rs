@@ -199,7 +199,10 @@ impl Prepared {
             self.now,
         )?;
         for i in &p.issues {
-            println!("{}", describe(i, self.rows.as_ref().map(|r| &r.lines[..])));
+            println!(
+                "{}",
+                crate::safe_terminal(&describe(i, self.rows.as_ref().map(|r| &r.lines[..])))
+            );
         }
         if p.refused() {
             bail!("nothing was printed: fix what is refused above first");
