@@ -24,6 +24,7 @@ pub struct Painted {
 #[derive(Default)]
 pub struct Pane {
     stamp: Option<u64>,
+    plane: Option<(u64, BitPlane)>,
 }
 
 /// Why there are no dots to show. The frames are still drawn, so the operator
@@ -56,17 +57,29 @@ impl Pane {
     /// new and forces a texture upload.
     pub fn draw(&mut self, doc: &Doc, zoom: u32) -> Result<Option<Painted>, NoDots> {
         let scale = Scale::up(zoom);
-        let plane = relabel_render::rasterise_plane(doc.label(), doc.target())
-            .map_err(|e| NoDots::Refused(e.to_string()))?;
-        let (dots_x, dots_y) = doc.canvas_dots();
-        if i32::from(plane.width()) != dots_x || i32::from(plane.height()) != dots_y {
-            return Err(NoDots::Disagrees {
-                plane: (plane.width(), plane.height()),
-                canvas: (dots_x, dots_y),
-            });
+        let rev = doc.revision();
+        let cached = self.plane.as_ref().is_some_and(|(r, _)| *r == rev);
+        if !cached {
+            let plane = match relabel_render::rasterise_plane(doc.label(), doc.target()) {
+                Ok(plane) => plane,
+                Err(e) => {
+                    self.plane = None;
+                    return Err(NoDots::Refused(e.to_string()));
+                }
+            };
+            let (dots_x, dots_y) = doc.canvas_dots();
+            if i32::from(plane.width()) != dots_x || i32::from(plane.height()) != dots_y {
+                self.plane = None;
+                return Err(NoDots::Disagrees {
+                    plane: (plane.width(), plane.height()),
+                    canvas: (dots_x, dots_y),
+                });
+            }
+            self.plane = Some((rev, plane));
         }
-        let extent = Extent::for_plane(&plane, scale).ok_or(NoDots::TooLarge)?;
-        let stamp = plane_stamp(&plane, scale);
+        let plane = &self.plane.as_ref().expect("cached above").1;
+        let extent = Extent::for_plane(plane, scale).ok_or(NoDots::TooLarge)?;
+        let stamp = plane_stamp(plane, scale);
         if self.stamp == Some(stamp) {
             return Ok(None);
         }
@@ -74,7 +87,7 @@ impl Pane {
         // height separately from the length is how a square-ish label becomes a
         // sheared picture that no byte count can detect.
         let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(extent.px_w, extent.px_h);
-        plane_to_rgb8(&plane, scale, buf.make_mut_bytes());
+        plane_to_rgb8(plane, scale, buf.make_mut_bytes());
         self.stamp = Some(stamp);
         Ok(Some(Painted {
             image: Image::from_rgb8(buf),
@@ -83,11 +96,11 @@ impl Pane {
         }))
     }
 
-    /// Forget what is on screen, so the next [`draw`](Self::draw) paints
-    /// whatever the stamp says - for a zoom change, where the pixels are
-    /// different even though the dots are not.
+    /// Forget what is on screen and any cached plane, so the next
+    /// [`draw`](Self::draw) re-rasterises and paints from scratch.
     pub fn invalidate(&mut self) {
         self.stamp = None;
+        self.plane = None;
     }
 }
 
@@ -265,5 +278,70 @@ mod tests {
             let greys = paint_grey_at(&grey, chosen).expect("a grey fits");
             assert_eq!((greys.px_w, greys.px_h), size, "{box_w} by {box_h}");
         }
+    }
+
+    #[test]
+    fn pane_cache_matches_fresh_rasterise_across_zoom_edit_and_undo() {
+        use crate::doc::Cmd;
+        use relabel_proto::PrintDirection;
+        use relabel_render::document::{Common, Element, ElementOrRaw, Label, RectDots, RectEl};
+        use relabel_render::target::Dpmm;
+
+        let mut label = Label::new(320, 96, Dpmm::DPI_203);
+        label.elements = vec![ElementOrRaw::Known(Element::Rect(RectEl {
+            common: Common::new(
+                1,
+                RectDots {
+                    feed: 16,
+                    head: 16,
+                    feed_len: 40,
+                    head_len: 24,
+                },
+            ),
+            stroke_dots: 0,
+            radius_dots: 0,
+        }))];
+        let mut doc = Doc::open(label, PrintDirection::Left).unwrap();
+        let mut pane = Pane::default();
+
+        // Zoom across 1..=4 reuses cached plane and matches fresh Pane::default() bit-for-bit.
+        for zoom in [1u32, 2, 4, 2] {
+            let got = pane.draw(&doc, zoom).unwrap().expect("new zoom paints");
+            let mut fresh = Pane::default();
+            let want = fresh.draw(&doc, zoom).unwrap().expect("fresh paints");
+            assert_eq!(
+                got.image.to_rgb8().unwrap().as_bytes(),
+                want.image.to_rgb8().unwrap().as_bytes()
+            );
+            assert!(pane.draw(&doc, zoom).unwrap().is_none());
+        }
+
+        // Editing updates revision and invalidates cached dots; undo restores them.
+        doc.apply(Cmd::Nudge {
+            id: 1,
+            dx: 10,
+            dy: 0,
+            coarse: false,
+        });
+        let moved = pane.draw(&doc, 2).unwrap().expect("edit repaints");
+        let mut fresh = Pane::default();
+        let want_moved = fresh.draw(&doc, 2).unwrap().unwrap();
+        assert_eq!(
+            moved.image.to_rgb8().unwrap().as_bytes(),
+            want_moved.image.to_rgb8().unwrap().as_bytes()
+        );
+
+        doc.apply(Cmd::Undo);
+        let undone = pane.draw(&doc, 2).unwrap().expect("undo repaints");
+        let mut fresh = Pane::default();
+        let want_undone = fresh.draw(&doc, 2).unwrap().unwrap();
+        assert_eq!(
+            undone.image.to_rgb8().unwrap().as_bytes(),
+            want_undone.image.to_rgb8().unwrap().as_bytes()
+        );
+
+        pane.invalidate();
+        assert!(pane.plane.is_none());
+        assert!(pane.draw(&doc, 2).unwrap().is_some());
     }
 }
