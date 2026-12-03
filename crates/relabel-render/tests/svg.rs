@@ -179,9 +179,9 @@ fn dashes_finer_than_a_dot_are_counted_before_drawing() {
         "{:?}",
         began.elapsed()
     );
-    assert_eq!(
-        r.to_string(),
-        "the SVG's dashed lines come to 3000000 dashes; relabel draws at most 1000000"
+    assert!(
+        matches!(r, SvgRefusal::TooManyDashes(n) if n > 1_000_000),
+        "{r:?}"
     );
 }
 
@@ -324,4 +324,30 @@ fn shallow_entity_expansion_and_dtd_are_refused() {
         r#"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg {NS} width="9" height="9"><rect width="9" height="9"/></svg>"#
     );
     assert!(matches!(refusal(&doctype), SvgRefusal::Xml(_)));
+}
+
+#[test]
+fn shared_mask_dag_exits_early_without_hanging() {
+    let mut defs =
+        String::from(r#"<mask id="m0"><rect width="9" height="9" fill="white"/></mask>"#);
+    for i in 1..=30 {
+        let prev = i - 1;
+        defs += &format!(
+            r#"<mask id="m{i}"><g mask="url(#m{prev})"><rect width="9" height="9" fill="white"/></g><g mask="url(#m{prev})"><rect width="9" height="9" fill="white"/></g></mask>"#
+        );
+    }
+    let svg = format!(
+        r#"<svg {NS} width="9" height="9"><defs>{defs}</defs><g mask="url(#m30)"><rect width="9" height="9"/></g></svg>"#
+    );
+    let began = std::time::Instant::now();
+    let r = refusal(&svg);
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(1),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(
+        matches!(r, SvgRefusal::TooManyGroups(65) | SvgRefusal::TooDeep(_)),
+        "{r:?}"
+    );
 }

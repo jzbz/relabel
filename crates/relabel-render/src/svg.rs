@@ -125,6 +125,9 @@ pub(crate) fn rasterise(
     if clips > MAX_CLIPS {
         return Err(refuse(SvgRefusal::TooManyClips(clips)));
     }
+    if clips > 0 {
+        check_clip_mask_dag(&doc)?;
+    }
 
     let tree = usvg::Tree::from_xmltree(&doc, &options(dpmm))
         .map_err(|e| refuse(SvgRefusal::Parse(e.to_string())))?;
@@ -245,9 +248,115 @@ fn options(dpmm: Dpmm) -> usvg::Options<'static> {
     }
 }
 
+/// Bound expanded `<mask>` / `<clipPath>` reference traversal before handing
+/// `doc` to `usvg::Tree::from_xmltree`, whose post-processing walks `subroots`
+/// without memoising shared DAG targets.
+fn check_clip_mask_dag(doc: &usvg::roxmltree::Document<'_>) -> Result<(), ArtworkError> {
+    use std::collections::HashMap;
+    // Allow headroom above MAX_ISOLATED for empty groups usvg will prune while
+    // cutting off exponential shared-mask/clip DAGs before usvg traverses them.
+    const MAX_DAG_VISITS: usize = MAX_ISOLATED * 4;
+
+    let mut targets: HashMap<&str, usvg::roxmltree::Node<'_, '_>> = HashMap::new();
+    let mut is_clip_or_mask: HashMap<&str, bool> = HashMap::new();
+    for n in doc.descendants().filter(|n| n.is_element()) {
+        if let Some(id) = n.attribute("id")
+            && !id.is_empty()
+        {
+            targets.entry(id).or_insert(n);
+            is_clip_or_mask
+                .entry(id)
+                .or_insert(matches!(n.tag_name().name(), "clipPath" | "mask"));
+        }
+    }
+
+    fn extract_url_ids<'a>(mut s: &'a str, out: &mut Vec<&'a str>) {
+        while let Some(pos) = s
+            .as_bytes()
+            .windows(4)
+            .position(|w| w.eq_ignore_ascii_case(b"url("))
+        {
+            s = &s[pos + 4..];
+            let Some(end) = s.find(')') else {
+                break;
+            };
+            let inner = s[..end].trim().trim_matches(|c| c == '\'' || c == '"');
+            if let Some(id) = inner.strip_prefix('#')
+                && !id.is_empty()
+            {
+                out.push(id);
+            }
+            s = &s[end + 1..];
+        }
+    }
+
+    fn walk<'a, 'd>(
+        node: usvg::roxmltree::Node<'a, 'd>,
+        targets: &HashMap<&'a str, usvg::roxmltree::Node<'a, 'd>>,
+        is_clip_or_mask: &HashMap<&'a str, bool>,
+        stack: &mut Vec<usvg::roxmltree::NodeId>,
+        visits: &mut usize,
+    ) -> Result<(), ArtworkError> {
+        let mut refs = Vec::new();
+        for attr in ["mask", "clip-path", "style"] {
+            if let Some(v) = node.attribute(attr) {
+                extract_url_ids(v, &mut refs);
+            }
+        }
+        if node.tag_name().name() == "use" {
+            for attr in node.attributes() {
+                if attr.name() == "href"
+                    && let Some(id) = attr.value().trim().strip_prefix('#')
+                    && !id.is_empty()
+                {
+                    refs.push(id);
+                }
+            }
+        }
+        for id in refs {
+            let Some(&target) = targets.get(id) else {
+                continue;
+            };
+            if stack.contains(&target.id()) {
+                continue;
+            }
+            if is_clip_or_mask.get(id).copied().unwrap_or(false) {
+                *visits += 1;
+                if *visits > MAX_DAG_VISITS {
+                    return Err(refuse(SvgRefusal::TooManyGroups(MAX_ISOLATED + 1)));
+                }
+            }
+            stack.push(target.id());
+            walk(target, targets, is_clip_or_mask, stack, visits)?;
+            stack.pop();
+        }
+        for child in node.children().filter(|c| c.is_element()) {
+            if matches!(child.tag_name().name(), "defs" | "clipPath" | "mask") {
+                continue;
+            }
+            walk(child, targets, is_clip_or_mask, stack, visits)?;
+        }
+        Ok(())
+    }
+
+    let mut stack = Vec::new();
+    let mut visits = 0usize;
+    walk(
+        doc.root_element(),
+        &targets,
+        &is_clip_or_mask,
+        &mut stack,
+        &mut visits,
+    )
+}
+
 /// Count the groups resvg must draw into a layer of their own, and how deeply
-/// they nest, including those inside clip paths and masks.
+/// they nest, including those inside clip paths and masks. Stops as soon as
+/// either cap is exceeded so shared mask/clip DAGs cannot blow up traversal.
 fn isolation(g: &usvg::Group, depth: usize, count: &mut usize, deepest: &mut usize) {
+    if *count > MAX_ISOLATED || *deepest > MAX_ISOLATION_DEPTH {
+        return;
+    }
     let depth = if g.should_isolate() {
         *count += 1;
         depth + 1
@@ -255,9 +364,18 @@ fn isolation(g: &usvg::Group, depth: usize, count: &mut usize, deepest: &mut usi
         depth
     };
     *deepest = (*deepest).max(depth);
+    if *count > MAX_ISOLATED || *deepest > MAX_ISOLATION_DEPTH {
+        return;
+    }
     for child in g.children() {
+        if *count > MAX_ISOLATED || *deepest > MAX_ISOLATION_DEPTH {
+            return;
+        }
         if let usvg::Node::Group(cg) = child {
             isolation(cg, depth, count, deepest);
+        }
+        if *count > MAX_ISOLATED || *deepest > MAX_ISOLATION_DEPTH {
+            return;
         }
         child.subroots(|sg| isolation(sg, depth, count, deepest));
     }
@@ -269,7 +387,13 @@ fn isolation(g: &usvg::Group, depth: usize, count: &mut usize, deepest: &mut usi
 /// length is each segment's control polygon, which is never shorter than the
 /// curve, so a count that passes here passes there.
 fn count_dashes(g: &usvg::Group, total: &mut f64) {
+    if total.is_nan() || *total > MAX_DASHES {
+        return;
+    }
     for child in g.children() {
+        if total.is_nan() || *total > MAX_DASHES {
+            return;
+        }
         match child {
             usvg::Node::Group(cg) => count_dashes(cg, total),
             usvg::Node::Path(p) => {
@@ -280,6 +404,9 @@ fn count_dashes(g: &usvg::Group, total: &mut f64) {
                 }
             }
             _ => {}
+        }
+        if total.is_nan() || *total > MAX_DASHES {
+            return;
         }
         child.subroots(|sg| count_dashes(sg, total));
     }
