@@ -32,6 +32,8 @@ const BOM: &[u8] = b"\xef\xbb\xbf";
 pub enum ReadError {
     #[error("it does not exist")]
     Missing,
+    #[error("it is not a regular file")]
+    NotAFile,
     /// The length in bytes; said in megabytes, to the nearest.
     #[error("it is {} MB, far larger than any label", (.0 + 500_000) / 1_000_000)]
     TooLarge(u64),
@@ -73,13 +75,16 @@ pub enum SaveError {
 /// Read a label: at most [`MAX_LABEL_BYTES`], one leading byte order mark
 /// dropped, UTF-8 required.
 pub fn read_label(path: &Path) -> Result<Label, ReadError> {
-    let file = File::open(path)?;
-    let len = file.metadata()?.len();
+    let file = open_nonblocking(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(ReadError::NotAFile);
+    }
+    let len = meta.len();
     if len > MAX_LABEL_BYTES {
         return Err(ReadError::TooLarge(len));
     }
-    // Capped as it is read as well: a pipe or a device reports no length, and a
-    // file can grow between the two calls.
+    // Capped as it is read as well: a file can grow between the two calls.
     let mut bytes = Vec::new();
     file.take(MAX_LABEL_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_LABEL_BYTES {
@@ -91,6 +96,35 @@ pub fn read_label(path: &Path) -> Result<Label, ReadError> {
     }
     let text = std::str::from_utf8(body).map_err(|_| ReadError::NotUtf8)?;
     Ok(Label::from_json(text)?)
+}
+
+/// Open `path` without blocking on a FIFO so the GUI thread cannot wedge when
+/// given a named pipe; regular files ignore `O_NONBLOCK`.
+fn open_nonblocking(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+        )
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK (0o4000) on Linux.
+        opts.custom_flags(0o4000);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK (0x0004) on macOS.
+        opts.custom_flags(0x0004);
+    }
+    opts.open(path)
 }
 
 /// Write a label to `path`, or nothing at all: a label that would not load back
@@ -340,6 +374,25 @@ mod tests {
             "final permissions must still match the overwritten file"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn read_label_rejects_fifo_and_device_without_blocking() {
+        assert!(matches!(
+            read_label(Path::new("/dev/zero")),
+            Err(ReadError::NotAFile)
+        ));
+        let dir = scratch_dir("fifo-read");
+        let fifo = dir.join("pipe.relabel");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo available on unix");
+        assert!(status.success());
+        assert!(matches!(read_label(&fifo), Err(ReadError::NotAFile)));
+        assert!(matches!(read_label(&dir), Err(ReadError::NotAFile)));
         let _ = fs::remove_dir_all(&dir);
     }
 }
