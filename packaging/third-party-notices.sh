@@ -132,7 +132,7 @@ done
     for c in slint slint-macros i-slint-common i-slint-compiler i-slint-core \
         i-slint-core-macros i-slint-backend-selector i-slint-backend-winit \
         i-slint-renderer-software; do
-        echo "  - $c 1.19.0 <https://github.com/slint-ui/slint>"
+        echo "  - $c 1.19.1 <https://github.com/slint-ui/slint>"
     done
     echo "    Authors: SixtyFPS GmbH <info@slint.dev>"
     echo

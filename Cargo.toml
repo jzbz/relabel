@@ -99,7 +99,7 @@ datamatrix = "0.3.3"
 # out with. The backends are then compiled in but never asked: text.rs builds
 # its collection with system fonts off. relabel-render built alone, as the CLI
 # is, has none of them. Every corpus label renders the same either way; only
-# text in those scripts can break differently. Not 0.13, the newest: that
+# text in those scripts can break differently. Not 0.14, the newest: that
 # would put a second parley stack beside Slint's.
 parley = { version = "0.12.0", default-features = false, features = ["std"] }
 # Glyph outlines and hinting: the autohinter here is the only hinting measured
