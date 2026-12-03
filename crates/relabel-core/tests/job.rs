@@ -1229,3 +1229,55 @@ async fn a_setting_answered_not_supported_is_skipped_and_said() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn print_saying_saturates_wire_page_index_overflow() {
+    let batch = Arc::new(Mutex::new(0u16));
+    let (t, handle) = MockTransport::new(Box::new(move |req: &Frame| {
+        use relabel_proto::{Expect, RequestId};
+        if req.id == 0x01 {
+            *batch.lock().unwrap() += 1;
+        }
+        match RequestId(req.id).expect() {
+            Expect::Nothing => vec![],
+            Expect::InfoSubtype => {
+                let sub = req.data.first().copied().unwrap_or(0);
+                vec![Frame::new(0x40u8.wrapping_add(sub), [0x01])]
+            }
+            Expect::Any(set) => vec![Frame::new(set[0].0, [0x01])],
+            Expect::One(r) if r.0 == 0xB3 => {
+                let p: u16 = if *batch.lock().unwrap() >= 2 {
+                    u16::MAX
+                } else {
+                    1
+                };
+                let b = p.to_be_bytes();
+                vec![Frame::new(0xB3, [b[0], b[1], 100, 100])]
+            }
+            Expect::One(r) => vec![Frame::new(r.0, [0x01])],
+        }
+    }));
+    let session = Session::start(Box::new(t));
+    let opts = PrintOptions {
+        copies: 2,
+        copies_per_job: Some(1),
+        ..PrintOptions::default()
+    };
+    let mut seen = Vec::new();
+    print_saying(
+        &session,
+        PrintFlow::V5,
+        &[label()],
+        &opts,
+        |p| seen.push(p.page),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(seen.last().copied(), Some(u16::MAX));
+    assert_eq!(
+        count(&handle.received(), 0xF3),
+        2,
+        "PrintEnd must still be sent for both batches"
+    );
+}

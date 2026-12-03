@@ -537,14 +537,15 @@ pub async fn print_saying(
     let per_job = opts.copies_per_job.unwrap_or(u16::MAX).max(1);
     if opts.copies > per_job {
         let mut done = 0u16;
-        let grand_total = pages.len() as u16 * opts.copies;
+        let per_copy = u16::try_from(pages.len()).unwrap_or(u16::MAX);
+        let grand_total = per_copy.saturating_mul(opts.copies);
         while done < opts.copies {
             let batch = per_job.min(opts.copies - done);
             let batch_opts = PrintOptions {
                 copies: batch,
                 ..*opts
             };
-            let base = done * pages.len() as u16;
+            let base = done.saturating_mul(per_copy);
             // Its own clock: one deadline across every job of a split run
             // would fail the later ones for the time the earlier ones took.
             one_job(
@@ -555,7 +556,7 @@ pub async fn print_saying(
                 Instant::now(),
                 &mut |stage: Stage| match stage {
                     Stage::Waiting(p) => on_progress(Progress {
-                        page: base + p.page,
+                        page: base.saturating_add(p.page),
                         total: grand_total,
                         ..p
                     }),
