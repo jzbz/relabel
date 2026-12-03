@@ -148,11 +148,12 @@ impl CivilTime {
         (days_from_civil(self.year, self.month, self.day) + 4).rem_euclid(7) as u8
     }
 
-    fn zone(&self, colon: bool) -> String {
+    fn write_zone(&self, out: &mut String, colon: bool) {
+        use std::fmt::Write;
         let sign = if self.offset_min >= 0 { '+' } else { '-' };
         let m = self.offset_min.unsigned_abs();
         let sep = if colon { ":" } else { "" };
-        format!("{sign}{:02}{sep}{:02}", m / 60, m % 60)
+        let _ = write!(out, "{sign}{:02}{sep}{:02}", m / 60, m % 60);
     }
 }
 
@@ -162,90 +163,156 @@ impl CivilTime {
 /// Linear in the filter's length: each token is at most four characters, and
 /// the end of a `[...]` escape is found by a cursor that only moves forward.
 pub fn format_dt(now: &CivilTime, filter: Option<&str>) -> String {
+    format_dt_capped(now, filter, usize::MAX).expect("unbounded format_dt cannot exceed usize::MAX")
+}
+
+/// Format a time like [`format_dt`], returning `None` as soon as the output
+/// would exceed `limit` bytes without scanning or allocating the rest of the
+/// filter.
+pub(crate) fn format_dt_capped(
+    now: &CivilTime,
+    filter: Option<&str>,
+    limit: usize,
+) -> Option<String> {
     let f = match filter {
         Some(f) if !f.is_empty() => f,
         _ => DEFAULT_DT_FORMAT,
     };
-    let chars: Vec<char> = f.chars().collect();
-    let mut out = String::with_capacity(f.len() + 8);
-    // The next `]` at or after the scan position, or `chars.len()` for none.
+    let bytes = f.as_bytes();
+    let mut out = String::with_capacity(f.len().min(limit).saturating_add(8));
+    // Byte index of the next `]` at or after `i`, or `bytes.len()` for none.
+    // `[` and `]` are single-byte ASCII and never occur inside UTF-8 multibyte
+    // sequences, so byte indices are always char boundaries.
     let mut close = 0usize;
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '[' {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'[' {
             // `\[([^\]]+)]`: at least one character, up to the first `]`.
             if close <= i {
-                close = (i + 1..chars.len())
-                    .find(|&j| chars[j] == ']')
-                    .unwrap_or(chars.len());
+                close = f[i + 1..]
+                    .find(']')
+                    .map(|k| i + 1 + k)
+                    .unwrap_or(bytes.len());
             }
-            if close < chars.len() && close > i + 1 {
-                out.extend(&chars[i + 1..close]);
+            if close < bytes.len() && close > i + 1 {
+                let lit = &f[i + 1..close];
+                if out.len().saturating_add(lit.len()) > limit {
+                    return None;
+                }
+                out.push_str(lit);
                 i = close + 1;
                 continue;
             }
         }
-        let run = chars[i..].iter().take(4).take_while(|&&x| x == c).count();
-        let take = match c {
-            'Y' if run >= 4 => 4,
-            'Y' if run >= 2 => 2,
-            'M' | 'd' => run,
-            'D' | 'H' | 'h' | 'm' | 's' | 'Z' => run.min(2),
-            'a' | 'A' => 1,
-            'S' if run >= 3 => 3,
-            _ => 0,
-        };
-        if take == 0 {
+        if b < 0x80 {
+            let run = bytes[i..].iter().take(4).take_while(|&&x| x == b).count();
+            let c = b as char;
+            let take = match c {
+                'Y' if run >= 4 => 4,
+                'Y' if run >= 2 => 2,
+                'M' | 'd' => run,
+                'D' | 'H' | 'h' | 'm' | 's' | 'Z' => run.min(2),
+                'a' | 'A' => 1,
+                'S' if run >= 3 => 3,
+                _ => 0,
+            };
+            if take > 0 {
+                push_token(&mut out, now, c, take);
+                if out.len() > limit {
+                    return None;
+                }
+                i += take;
+                continue;
+            }
+            if out.len().saturating_add(1) > limit {
+                return None;
+            }
             out.push(c);
             i += 1;
-            continue;
+        } else {
+            let ch = f[i..].chars().next().expect("valid UTF-8");
+            if out.len().saturating_add(ch.len_utf8()) > limit {
+                return None;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
         }
-        push_token(&mut out, now, c, take);
-        i += take;
     }
-    out
+    Some(out)
 }
 
 fn push_token(out: &mut String, t: &CivilTime, c: char, n: usize) {
+    use std::fmt::Write;
     let hour12 = match t.hour % 12 {
         0 => 12,
         h => h,
     };
     let weekday = WEEKDAYS[usize::from(t.weekday())];
     let month = MONTHS[usize::from(t.month - 1)];
-    let s = match (c, n) {
-        ('Y', 2) => {
-            let y = t.year.to_string();
-            y[y.len().saturating_sub(2)..].to_string()
+    match (c, n) {
+        ('Y', 2) if t.year < 10 => {
+            let _ = write!(out, "{}", t.year);
         }
-        ('Y', _) => format!("{:04}", t.year),
-        ('M', 1) => t.month.to_string(),
-        ('M', 2) => format!("{:02}", t.month),
-        ('M', 3) => month[..3].to_string(),
-        ('M', _) => month.to_string(),
-        ('D', 1) => t.day.to_string(),
-        ('D', _) => format!("{:02}", t.day),
-        ('d', 1) => t.weekday().to_string(),
-        ('d', 2) => weekday[..2].to_string(),
-        ('d', 3) => weekday[..3].to_string(),
-        ('d', _) => weekday.to_string(),
-        ('H', 1) => t.hour.to_string(),
-        ('H', _) => format!("{:02}", t.hour),
-        ('h', 1) => hour12.to_string(),
-        ('h', _) => format!("{hour12:02}"),
-        ('a', _) => (if t.hour < 12 { "am" } else { "pm" }).to_string(),
-        ('A', _) => (if t.hour < 12 { "AM" } else { "PM" }).to_string(),
-        ('m', 1) => t.minute.to_string(),
-        ('m', _) => format!("{:02}", t.minute),
-        ('s', 1) => t.second.to_string(),
-        ('s', _) => format!("{:02}", t.second),
-        ('S', _) => format!("{:03}", t.milli),
-        ('Z', 1) => t.zone(true),
-        ('Z', _) => t.zone(false),
-        _ => c.to_string(),
-    };
-    out.push_str(&s);
+        ('Y', 2) => {
+            let _ = write!(out, "{:02}", t.year % 100);
+        }
+        ('Y', _) => {
+            let _ = write!(out, "{:04}", t.year);
+        }
+        ('M', 1) => {
+            let _ = write!(out, "{}", t.month);
+        }
+        ('M', 2) => {
+            let _ = write!(out, "{:02}", t.month);
+        }
+        ('M', 3) => out.push_str(&month[..3]),
+        ('M', _) => out.push_str(month),
+        ('D', 1) => {
+            let _ = write!(out, "{}", t.day);
+        }
+        ('D', _) => {
+            let _ = write!(out, "{:02}", t.day);
+        }
+        ('d', 1) => {
+            let _ = write!(out, "{}", t.weekday());
+        }
+        ('d', 2) => out.push_str(&weekday[..2]),
+        ('d', 3) => out.push_str(&weekday[..3]),
+        ('d', _) => out.push_str(weekday),
+        ('H', 1) => {
+            let _ = write!(out, "{}", t.hour);
+        }
+        ('H', _) => {
+            let _ = write!(out, "{:02}", t.hour);
+        }
+        ('h', 1) => {
+            let _ = write!(out, "{hour12}");
+        }
+        ('h', _) => {
+            let _ = write!(out, "{hour12:02}");
+        }
+        ('a', _) => out.push_str(if t.hour < 12 { "am" } else { "pm" }),
+        ('A', _) => out.push_str(if t.hour < 12 { "AM" } else { "PM" }),
+        ('m', 1) => {
+            let _ = write!(out, "{}", t.minute);
+        }
+        ('m', _) => {
+            let _ = write!(out, "{:02}", t.minute);
+        }
+        ('s', 1) => {
+            let _ = write!(out, "{}", t.second);
+        }
+        ('s', _) => {
+            let _ = write!(out, "{:02}", t.second);
+        }
+        ('S', _) => {
+            let _ = write!(out, "{:03}", t.milli);
+        }
+        ('Z', 1) => t.write_zone(out, true),
+        ('Z', _) => t.write_zone(out, false),
+        _ => out.push(c),
+    }
 }
 
 #[cfg(test)]
@@ -416,5 +483,23 @@ mod tests {
             assert!(out.len() >= s.len());
             assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
         }
+    }
+
+    #[test]
+    fn format_dt_capped_stops_early_and_matches_format_dt_within_limit() {
+        let t = n1();
+        let sample = "[Café] YYYY-YY-MMMM-MMM-MM-M DD-D dddd-ddd-dd-d HH:H hh:h mm:m ss:s SSS Z ZZ a A — [unclosed";
+        let full = format_dt(&t, Some(sample));
+        assert_eq!(
+            format_dt_capped(&t, Some(sample), full.len()),
+            Some(full.clone())
+        );
+        assert_eq!(format_dt_capped(&t, Some(sample), full.len() - 1), None);
+
+        let huge = "Za".repeat(1 << 20);
+        assert_eq!(
+            format_dt_capped(&t, Some(&huge), crate::bind::MAX_FIELD_BYTES),
+            None
+        );
     }
 }

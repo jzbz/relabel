@@ -16,7 +16,7 @@
 //! The grammar is niimblue's ([`crate::template`]), and so is the order a
 //! placeholder resolves in: a column of that name first - its cell as it is,
 //! any `|filter` ignored, an empty cell blanking the placeholder - then `dt`,
-//! formatted by [`format_dt`], and otherwise left exactly as written. A column
+//! formatted by [`crate::datetime::format_dt`], and otherwise left exactly as written. A column
 //! called `dt` therefore wins over the clock, even when its cell is empty.
 //!
 //! Three things niimblue does are not copied, because each prints the wrong
@@ -37,7 +37,7 @@
 //! is added, so a template that references a large cell many times cannot
 //! allocate without bound.
 
-use crate::datetime::{CivilTime, format_dt};
+use crate::datetime::{CivilTime, format_dt_capped};
 use crate::document::{Element, ElementId, ElementOrRaw, Label};
 use crate::template::{self, ExpandError, Placeholder, is_js_space};
 use std::borrow::Cow;
@@ -186,14 +186,6 @@ pub fn bind(label: &Label, b: &Bindings<'_>) -> Result<Label, BindError> {
         });
     }
     let index = column_index(b.columns);
-    let resolve = |p: &Placeholder<'_>| -> Result<Option<Cow<'_, str>>, BindError> {
-        match index.get(p.key) {
-            Some(Some(i)) => Ok(Some(Cow::Borrowed(b.row[*i].as_str()))),
-            Some(None) => Err(BindError::AmbiguousColumn(p.key.to_string())),
-            None if p.key == "dt" => Ok(Some(Cow::Owned(format_dt(&b.now, p.filter)))),
-            None => Ok(None),
-        }
-    };
     let mut out = label.clone();
     for el in &mut out.elements {
         let ElementOrRaw::Known(el) = el else {
@@ -206,6 +198,19 @@ pub fn bind(label: &Label, b: &Bindings<'_>) -> Result<Label, BindError> {
             Element::Qr(e) => &mut e.data,
             Element::DataMatrix(e) => &mut e.data,
             Element::Image(_) | Element::Rect(_) | Element::Line(_) => continue,
+        };
+        let resolve = |p: &Placeholder<'_>| -> Result<Option<Cow<'_, str>>, BindError> {
+            match index.get(p.key) {
+                Some(Some(i)) => Ok(Some(Cow::Borrowed(b.row[*i].as_str()))),
+                Some(None) => Err(BindError::AmbiguousColumn(p.key.to_string())),
+                None if p.key == "dt" => format_dt_capped(&b.now, p.filter, MAX_FIELD_BYTES)
+                    .map(|s| Some(Cow::Owned(s)))
+                    .ok_or(BindError::FieldTooLong {
+                        element: id,
+                        limit: MAX_FIELD_BYTES,
+                    }),
+                None => Ok(None),
+            }
         };
         match template::expand(field, MAX_FIELD_BYTES, resolve) {
             Ok(Some(s)) => *field = s,
