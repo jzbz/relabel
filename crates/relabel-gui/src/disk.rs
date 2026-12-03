@@ -153,10 +153,7 @@ fn write_atomic_with_sync(
         return Err(SaveError::ReadOnly);
     }
     let path = staging_name(&target);
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
+    let file = open_staging(&path, existing.is_some())?;
     let staged = Unfinished { path, kept: false };
     // Declared after `staged`, so on every way out, a panic included, the file is
     // closed before its name is removed.
@@ -180,6 +177,19 @@ fn write_atomic_with_sync(
     fs::rename(&staged.path, &target)?;
     staged.keep();
     Ok(())
+}
+
+fn open_staging(path: &Path, private: bool) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    opts.open(path)
 }
 
 /// The file a save replaces: `target` itself, or what it links to.
@@ -289,6 +299,46 @@ mod tests {
             .expect("unsupported sync error must be ignored");
             assert_eq!(fs::read(&target).unwrap(), b"updated");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_stages_existing_file_privately_before_sync() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch_dir("stage-mode");
+        let target = dir.join("secret.relabel");
+        fs::write(&target, b"original").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut observed_mode = None;
+        write_atomic_with_sync(&target, b"updated", |f| {
+            observed_mode = Some(f.metadata()?.permissions().mode() & 0o777);
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            observed_mode,
+            Some(0o600),
+            "staging file must be 0600 during write/sync when overwriting an existing file"
+        );
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let shared = dir.join("shared.relabel");
+        fs::write(&shared, b"original").unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o640)).unwrap();
+        write_atomic(&shared, b"updated").unwrap();
+        assert_eq!(
+            fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
+            0o640,
+            "final permissions must still match the overwritten file"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
