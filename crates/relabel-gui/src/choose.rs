@@ -78,7 +78,14 @@ pub fn face(ask: &Ask) -> Face {
         Ask::Artwork { folder, again } => Face {
             title: match again {
                 None => "Add an image to the label".into(),
-                Some(heading) => format!("Import the artwork of {heading} again"),
+                Some(heading) => {
+                    let clean = clean_title(heading);
+                    if clean.is_empty() {
+                        "Import the artwork again".into()
+                    } else {
+                        format!("Import the artwork of {clean} again")
+                    }
+                }
             },
             filters: vec![("Images", IMAGES), ("All files", &["*"])],
             folder: folder.clone(),
@@ -86,6 +93,46 @@ pub fn face(ask: &Ask) -> Face {
             save: false,
         },
     }
+}
+
+/// Strip control and Unicode BiDi formatting characters, collapse whitespace,
+/// and cap length so an untrusted `.relabel` element name cannot spoof or
+/// garble a native file dialog title.
+fn clean_title(s: &str) -> String {
+    const MAX_CHARS: usize = 80;
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut prev_space = true;
+    for c in s.chars() {
+        if matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        ) {
+            continue;
+        }
+        if c.is_control() || c.is_whitespace() {
+            if !prev_space && count < MAX_CHARS {
+                out.push(' ');
+                count += 1;
+                prev_space = true;
+            }
+            continue;
+        }
+        if count >= MAX_CHARS {
+            break;
+        }
+        out.push(c);
+        count += 1;
+        prev_space = false;
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 /// What a file dialog answered.
@@ -264,5 +311,26 @@ mod tests {
                 save: true,
             }
         );
+    }
+
+    #[test]
+    fn face_sanitizes_and_truncates_untrusted_element_heading() {
+        let hostile = face(&Ask::Artwork {
+            folder: None,
+            again: Some("Logo\n\x1b[31m\u{202e}spoof\t\r".into()),
+        });
+        assert_eq!(hostile.title, "Import the artwork of Logo [31mspoof again");
+
+        let long = face(&Ask::Artwork {
+            folder: None,
+            again: Some("X".repeat(500)),
+        });
+        assert!(long.title.chars().count() <= 120, "{}", long.title);
+
+        let blank = face(&Ask::Artwork {
+            folder: None,
+            again: Some("\n\t\u{202e}".into()),
+        });
+        assert_eq!(blank.title, "Import the artwork again");
     }
 }
