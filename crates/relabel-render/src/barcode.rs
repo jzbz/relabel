@@ -180,6 +180,8 @@ pub enum BarcodeError {
     TooNarrow(u16),
     #[error("a module must be at least one dot wide")]
     ZeroModule,
+    #[error("a barcode needs at least one dot of bar height")]
+    ZeroHeight,
     #[error("{sym} is not printable to its specification here: {reason}")]
     NotCompliant { sym: &'static str, reason: String },
     #[error(

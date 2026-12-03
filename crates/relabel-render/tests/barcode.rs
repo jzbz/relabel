@@ -453,3 +453,47 @@ fn a_barcode_reads_the_way_text_does_on_both_printers() {
         );
     }
 }
+
+#[test]
+fn barcode_depth_overflow_and_zero_height_are_refused() {
+    use relabel_render::datetime::CivilTime;
+    use relabel_render::preflight::preflight;
+
+    let now = CivilTime::new(2026, 9, 11, 16, 5, 9, 42, 120).unwrap();
+    let t = Target::new(320, 96, 203).unwrap();
+
+    // Case 1: bar_dots extends past the bottom edge of the 96-dot canvas.
+    let mut clipped = el("code128", "1234", 2, 60);
+    clipped.common.frame = RectDots {
+        feed: 0,
+        head: 80,
+        feed_len: 320,
+        head_len: 16,
+    };
+    let mut l1 = Label::new(320, 96, Dpmm::DPI_203);
+    l1.elements = vec![ElementOrRaw::Known(Element::Barcode(clipped))];
+    let (_, r1) = rasterise(&l1, &t).unwrap();
+    assert_eq!(
+        r1.off_canvas,
+        vec![1],
+        "bar_dots overflow must be off_canvas"
+    );
+    assert!(preflight(&l1, None, &t, now).unwrap().refused());
+
+    // Case 2: bar_dots == 0 with zero cross-axis frame depth draws nothing and must fail.
+    let mut flat = el("code128", "1234", 2, 0);
+    flat.common.frame = RectDots {
+        feed: 0,
+        head: 10,
+        feed_len: 320,
+        head_len: 0,
+    };
+    let mut l2 = Label::new(320, 96, Dpmm::DPI_203);
+    l2.elements = vec![ElementOrRaw::Known(Element::Barcode(flat))];
+    let (_, r2) = rasterise(&l2, &t).unwrap();
+    assert!(
+        !r2.failed.is_empty(),
+        "zero-height barcode must report a failure instead of drawing blank"
+    );
+    assert!(preflight(&l2, None, &t, now).unwrap().refused());
+}

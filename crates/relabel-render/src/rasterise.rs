@@ -128,10 +128,11 @@ pub fn rasterise(label: &Label, target: &Target) -> Result<(GreyMap, RenderRepor
     let bounds = media::Bounds::of(label);
     for (zone, el) in zone_ids(label) {
         let c = el.common();
-        // The frame as drawn: a quarter turn swaps its sides, and checking the
-        // stored frame instead let a turned symbol run off the canvas with a
-        // clean report.
-        let f = rotated(&c.frame, c.rot);
+        // The frame as drawn: a quarter turn swaps its sides, and a linear
+        // barcode with explicit `bar_dots` can extend past its frame's
+        // cross-axis depth. Checking the stored frame alone let a turned or
+        // deep symbol run off the canvas or into a keep-out with a clean report.
+        let f = drawn_frame(el, target);
         if !fits(&f, &label.canvas) {
             report.off_canvas.push(c.id);
         } else if let Some(k) = bounds.keepout(&f) {
@@ -199,6 +200,28 @@ pub fn rasterise(label: &Label, target: &Target) -> Result<(GreyMap, RenderRepor
 ///
 /// Not an error when it does not fit: a bleed off the edge can be deliberate,
 /// and preflight is where that conversation belongs.
+fn barcode_along_head(turn: Rot, target: &Target) -> bool {
+    matches!(turn, Rot::D90 | Rot::D270) ^ matches!(target.direction, PrintDirection::Top)
+}
+
+fn drawn_frame(el: &Element, target: &Target) -> RectDots {
+    let c = el.common();
+    let mut f = rotated(&c.frame, c.rot);
+    if let Element::Barcode(e) = el
+        && e.bar_dots > 0
+    {
+        let depth = i32::from(e.bar_dots);
+        if barcode_along_head(c.rot.quantised(), target) {
+            if f.feed_len >= 0 {
+                f.feed_len = f.feed_len.max(depth);
+            }
+        } else if f.head_len >= 0 {
+            f.head_len = f.head_len.max(depth);
+        }
+    }
+    f
+}
+
 fn fits(f: &RectDots, canvas: &crate::document::Canvas) -> bool {
     let (feed, head) = (i64::from(f.feed), i64::from(f.head));
     let (fl, hl) = (i64::from(f.feed_len), i64::from(f.head_len));
@@ -386,8 +409,7 @@ fn draw_barcode(s: &mut Surface, t: &Target, e: &BarcodeEl, zone: u8) -> Result<
     // the feed. Without the swap an unrotated barcode ran down a `Top` canvas
     // while unrotated text ran across it, and a landscape frame was refused as
     // `TooWide` on 53 of the registry's 79 models.
-    let along_head =
-        matches!(turn, Rot::D90 | Rot::D270) ^ matches!(t.direction, PrintDirection::Top);
+    let along_head = barcode_along_head(turn, t);
     let reversed = matches!(turn, Rot::D180 | Rot::D270);
 
     let depth = if e.bar_dots > 0 {
@@ -401,6 +423,9 @@ fn draw_barcode(s: &mut Surface, t: &Target, e: &BarcodeEl, zone: u8) -> Result<
     // for the reason that holds at every size rather than whichever trips first.
     if !e.out_of_spec {
         barcode::check_retail(sym, e.module_dots, depth.max(0) as u32, t.dpmm())?;
+    }
+    if depth <= 0 {
+        return Err(BarcodeError::ZeroHeight);
     }
     let available = if along_head { b.head_len } else { b.feed_len };
     let length = modules.width_dots(e.module_dots);
