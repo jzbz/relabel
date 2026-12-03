@@ -109,6 +109,25 @@ pub fn save(path: &Path, label: &Label) -> Result<(), SaveError> {
 /// at is the one replaced. A `.part` file already there is stepped round, never
 /// removed: it may be another program's, or the only copy of an earlier save.
 pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), SaveError> {
+    write_atomic_with_sync(target, bytes, File::sync_all)
+}
+
+/// Errors from `File::sync_all` that mean the underlying filesystem does not
+/// support full sync (e.g. macOS `F_FULLFSYNC` on SMB/FAT/exFAT returning
+/// `ENOTSUP` or `EINVAL`), rather than a real writeback failure such as `EIO`,
+/// `ENOSPC`, or `EDQUOT`.
+fn sync_error_ignorable(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+    )
+}
+
+fn write_atomic_with_sync(
+    target: &Path,
+    bytes: &[u8],
+    sync: impl FnOnce(&File) -> io::Result<()>,
+) -> Result<(), SaveError> {
     let target = followed(target)?;
     let existing = match fs::metadata(&target) {
         Ok(m) => Some(m),
@@ -143,11 +162,15 @@ pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), SaveError> {
     // closed before its name is removed.
     let mut file = file;
     file.write_all(bytes)?;
-    // Best effort. On macOS this is F_FULLFSYNC, which fails outright on SMB,
-    // FAT and exFAT volumes, and a failure there says nothing about the bytes
-    // just written; a label is small, and the write above already caught a full
-    // disk.
-    let _ = file.sync_all();
+    // On macOS `sync_all` is F_FULLFSYNC, which returns ENOTSUP/EINVAL on SMB,
+    // FAT and exFAT volumes; ignore only unsupported-sync errors and propagate
+    // real writeback failures (EIO, ENOSPC, EDQUOT) before renaming over the
+    // existing label.
+    if let Err(err) = sync(&file)
+        && !sync_error_ignorable(&err)
+    {
+        return Err(err.into());
+    }
     if let Some(m) = &existing {
         // So a label kept at 0640 stays 0640: the new file was made with the
         // process's default mode.
@@ -220,5 +243,53 @@ impl Drop for Unfinished {
             // Best effort: the error on its way back is the one that matters.
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("relabel-disk-{tag}-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn write_atomic_propagates_sync_writeback_errors_without_overwriting() {
+        let dir = scratch_dir("sync-err");
+        let target = dir.join("label.relabel");
+        fs::write(&target, b"original").unwrap();
+
+        for kind in [io::ErrorKind::Other, io::ErrorKind::StorageFull] {
+            let err = write_atomic_with_sync(&target, b"replacement", |_| {
+                Err(io::Error::new(kind, "writeback failed"))
+            });
+            assert!(matches!(err, Err(SaveError::Io(_))), "{kind:?}: {err:?}");
+            assert_eq!(
+                fs::read(&target).unwrap(),
+                b"original",
+                "target must stay intact on {kind:?}"
+            );
+            assert!(
+                !dir.join("label.relabel.part").exists(),
+                "staging file must be cleaned up on {kind:?}"
+            );
+        }
+
+        for kind in [io::ErrorKind::Unsupported, io::ErrorKind::InvalidInput] {
+            write_atomic_with_sync(&target, b"updated", |_| {
+                Err(io::Error::new(kind, "sync unsupported"))
+            })
+            .expect("unsupported sync error must be ignored");
+            assert_eq!(fs::read(&target).unwrap(), b"updated");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
