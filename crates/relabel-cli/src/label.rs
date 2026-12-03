@@ -25,9 +25,10 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::bitmap;
 
-/// The largest CSV file read: far more rows than any run prints, and a bound
-/// on what a mistaken path can load.
+/// The largest CSV or `.relabel` file read: far more than any run prints, and a
+/// bound on what a mistaken path or character device can load.
 const MAX_CSV_BYTES: u64 = 64 << 20;
+const MAX_LABEL_BYTES: u64 = 64 << 20;
 
 /// What the command line asked for.
 pub struct Opts<'a> {
@@ -67,8 +68,9 @@ pub fn prepare(o: &Opts<'_>) -> Result<Option<Prepared>> {
     if o.copies == 0 {
         bail!("--copies 0 would print nothing");
     }
-    let json =
-        std::fs::read_to_string(o.file).with_context(|| format!("reading {}", o.file.display()))?;
+    let raw = read_capped(o.file, MAX_LABEL_BYTES)
+        .with_context(|| format!("reading {}", o.file.display()))?;
+    let json = String::from_utf8(raw).with_context(|| format!("reading {}", o.file.display()))?;
     let label = Label::from_json(&json).with_context(|| format!("loading {}", o.file.display()))?;
     let rows = read_rows(&label, o.file, o.csv)?;
     let columns = rows.as_ref().map_or(&[][..], |r| &r.table.columns[..]);
@@ -148,7 +150,8 @@ fn read_rows(label: &Label, file: &Path, csv: Option<&Path>) -> Result<Option<Ro
     let Some(path) = csv.map(Path::to_path_buf).or(named) else {
         return Ok(None);
     };
-    let bytes = read_capped(&path).with_context(|| format!("reading {}", path.display()))?;
+    let bytes =
+        read_capped(&path, MAX_CSV_BYTES).with_context(|| format!("reading {}", path.display()))?;
     let t = read_csv(&bytes, delimiter, has_header)
         .with_context(|| format!("reading {}", path.display()))?;
     Ok(Some(Rows {
@@ -175,16 +178,16 @@ fn beside(label: &Path, path: &str) -> Result<PathBuf> {
     Ok(label.parent().unwrap_or(Path::new("")).join(path))
 }
 
-/// A file, refused past [`MAX_CSV_BYTES`]. The length is counted as the bytes
+/// A file, refused past `limit` bytes. The length is counted as the bytes
 /// arrive rather than asked for first, because a pipe or a character device
 /// reports no length at all and would otherwise be read until memory ran out.
-fn read_capped(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read_capped(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?
-        .take(MAX_CSV_BYTES + 1)
+        .take(limit.saturating_add(1))
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_CSV_BYTES {
-        bail!("it is longer than {MAX_CSV_BYTES} bytes, so it is not a label run");
+    if bytes.len() as u64 > limit {
+        bail!("it is longer than {limit} bytes, so it is refused");
     }
     Ok(bytes)
 }

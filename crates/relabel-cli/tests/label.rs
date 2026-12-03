@@ -270,4 +270,12 @@ fn a_file_without_end_is_refused() {
     ]);
     assert_eq!(code, Some(1), "{out}{err}");
     assert!(err.contains("longer than"), "{err}");
+
+    let (code, out, err) = run(&["label", "/dev/zero", "--check"]);
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(err.contains("longer than"), "{err}");
+
+    let (code, out, err) = run(&["print", "/dev/zero", "--dry-run"]);
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(err.contains("longer than"), "{err}");
 }
