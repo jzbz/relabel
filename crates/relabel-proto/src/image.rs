@@ -46,7 +46,7 @@ impl BitPlane {
     }
 
     /// Wrap existing packed rows.
-    pub fn from_bits(w: u16, h: u16, bits: Vec<u8>) -> Result<BitPlane, ProtoError> {
+    pub fn from_bits(w: u16, h: u16, mut bits: Vec<u8>) -> Result<BitPlane, ProtoError> {
         let stride = (w as usize).div_ceil(8);
         let want = stride * h as usize;
         if bits.len() != want {
@@ -55,6 +55,13 @@ impl BitPlane {
                 need: want,
                 have: bits.len(),
             });
+        }
+        let rem = w % 8;
+        if rem != 0 && stride > 0 {
+            let mask = !((1u8 << (8 - rem)) - 1);
+            for row in bits.chunks_exact_mut(stride) {
+                row[stride - 1] &= mask;
+            }
         }
         Ok(BitPlane { w, h, stride, bits })
     }
@@ -562,5 +569,14 @@ mod tests {
                 printhead_px: 96,
             }
         );
+    }
+
+    #[test]
+    fn from_bits_clears_trailing_padding_bits() {
+        let plane = BitPlane::from_bits(12, 1, vec![0x00, 0x0F]).unwrap();
+        assert_eq!(plane.row(0), &[0x00, 0x00]);
+        let page = encode_page(&plane, &HeadSpec::new(96, PrintDirection::Top)).unwrap();
+        assert_eq!(page.frames.len(), 1);
+        assert_eq!(page.frames[0].id, 0x84, "blank row with masked pad bits");
     }
 }
