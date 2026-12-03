@@ -733,7 +733,11 @@ fn inset_rect(content: RectDots, c: &Canvas) -> RectDots {
 fn within(f: &RectDots, b: &RectDots) -> bool {
     let (fx, fy) = (i64::from(f.feed), i64::from(f.head));
     let (bx, by) = (i64::from(b.feed), i64::from(b.head));
-    fx >= bx
+    f.feed_len >= 0
+        && f.head_len >= 0
+        && b.feed_len >= 0
+        && b.head_len >= 0
+        && fx >= bx
         && fy >= by
         && fx + i64::from(f.feed_len) <= bx + i64::from(b.feed_len)
         && fy + i64::from(f.head_len) <= by + i64::from(b.head_len)

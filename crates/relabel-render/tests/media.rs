@@ -813,3 +813,24 @@ fn the_dots_a_short_panel_loses_are_the_dots_it_reports() {
         "which is the 120 dots of panel 0 that had no room"
     );
 }
+
+#[test]
+fn negative_frame_lengths_are_rejected_as_off_canvas_and_outside_bounds() {
+    let t = targets()[0];
+    let el = r#"{ "type": "barcode", "id": 1, "frame": { "feed": 500, "head": 10, "feed_len": -400, "head_len": 80 }, "symbology": "code128", "data": "1234", "module_dots": 2, "bar_dots": 40 }"#;
+    let l = label("", "\"none\"", el);
+    let (_, report) = rasterise(&l, &t).unwrap();
+    assert_eq!(report.off_canvas, vec![1]);
+    let pf = preflight(&l, None, &t, now()).unwrap();
+    assert!(pf.refused());
+    let b = Bounds::of(&l);
+    assert!(
+        !b.outline.contains(&RectDots {
+            feed: 500,
+            head: 10,
+            feed_len: -400,
+            head_len: 80,
+        }),
+        "negative frame length must not pass Outline::contains / media::within"
+    );
+}

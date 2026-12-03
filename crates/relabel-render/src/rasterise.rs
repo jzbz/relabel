@@ -204,6 +204,8 @@ fn fits(f: &RectDots, canvas: &crate::document::Canvas) -> bool {
     let (fl, hl) = (i64::from(f.feed_len), i64::from(f.head_len));
     feed >= 0
         && head >= 0
+        && fl >= 0
+        && hl >= 0
         && feed + fl <= i64::from(canvas.feed)
         && head + hl <= i64::from(canvas.head)
 }
