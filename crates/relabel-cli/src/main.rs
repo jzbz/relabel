@@ -710,6 +710,9 @@ fn parse_hex(parts: &[String]) -> Result<Vec<u8>> {
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
+    if !joined.is_ascii() {
+        bail!("hex must contain only ASCII hex digits");
+    }
     if !joined.len().is_multiple_of(2) {
         bail!("hex needs an even number of digits");
     }
@@ -832,5 +835,11 @@ mod tests {
     fn hex_rejects_an_odd_digit_count() {
         assert!(parse_hex(&["400".into()]).is_err());
         assert!(parse_hex(&["zz".into()]).is_err());
+    }
+
+    #[test]
+    fn hex_rejects_non_ascii_without_panicking() {
+        assert!(parse_hex(&["€a".into()]).is_err());
+        assert!(parse_hex(&["€€".into()]).is_err());
     }
 }
