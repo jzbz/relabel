@@ -76,26 +76,26 @@ impl Dpmm {
     /// `i64` intermediates: 3000 times a length in tenths overflows `i32` at
     /// about 71 cm, which a continuous roll can exceed.
     pub fn dots_from_tenths_mm(self, tenths: i32) -> i32 {
-        let n = i64::from(tenths) * i64::from(self.num);
-        let d = i64::from(self.den) * 10;
+        let n = i128::from(tenths) * i128::from(self.num);
+        let d = i128::from(self.den) * 10;
         let r = if n >= 0 {
             (n + d / 2) / d
         } else {
             (n - d / 2) / d
         };
-        r as i32
+        r.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
     }
 
     /// Whole dots back to tenths of a millimetre, for display only.
     pub fn tenths_mm_from_dots(self, dots: i32) -> i32 {
-        let n = i64::from(dots) * i64::from(self.den) * 10;
-        let d = i64::from(self.num);
+        let n = i128::from(dots) * i128::from(self.den) * 10;
+        let d = i128::from(self.num);
         let r = if n >= 0 {
             (n + d / 2) / d
         } else {
             (n - d / 2) / d
         };
-        r as i32
+        r.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
     }
 
     /// Millimetres, for a readout. Never for storage.
@@ -337,5 +337,19 @@ mod tests {
     fn feed_length_is_reported_in_tenths_of_a_millimetre() {
         let t = Target::for_label(96, 320, 203, PrintDirection::Left).unwrap();
         assert_eq!(t.feed_tenths_mm(), 400, "40.0 mm");
+    }
+
+    #[test]
+    fn dpmm_conversions_saturate_instead_of_wrapping_i32() {
+        assert_eq!(Dpmm::DPI_300.dots_from_tenths_mm(i32::MAX), i32::MAX);
+        assert_eq!(Dpmm::DPI_300.dots_from_tenths_mm(i32::MIN), i32::MIN);
+        assert_eq!(Dpmm::DPI_203.tenths_mm_from_dots(i32::MAX), i32::MAX);
+        assert_eq!(Dpmm::DPI_203.tenths_mm_from_dots(i32::MIN), i32::MIN);
+        let tiny = Dpmm {
+            num: 1,
+            den: 100_000,
+        };
+        assert_eq!(tiny.tenths_mm_from_dots(3000), i32::MAX);
+        assert_eq!(tiny.tenths_mm_from_dots(-3000), i32::MIN);
     }
 }
