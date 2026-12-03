@@ -19,6 +19,12 @@
 //! A row of the wrong length is returned as it is: binding refuses it, where
 //! it can say which row it was.
 
+/// Structural caps on parsed CSV tables, bounding memory amplification when
+/// reading a 64 MiB file packed with empty cells.
+pub const MAX_COLUMNS: usize = 1_024;
+pub const MAX_ROWS: usize = 100_000;
+pub const MAX_CELLS: usize = 2_000_000;
+
 /// A CSV file's header and rows, verbatim.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CsvTable {
@@ -44,6 +50,8 @@ pub enum CsvError {
     StrayQuote { line: u32 },
     #[error("line {line}: a quote is opened and never closed")]
     Unterminated { line: u32 },
+    #[error("the CSV has too many {what}; the limit is {limit}")]
+    TooLarge { what: &'static str, limit: usize },
 }
 
 /// Reads `bytes` as CSV separated by `delimiter`, taking the first row as the
@@ -66,11 +74,25 @@ pub fn read_csv(bytes: &[u8], delimiter: char, has_header: bool) -> Result<CsvTa
     };
     let mut table = CsvTable::default();
     let mut header = has_header;
+    let mut total_cells = 0usize;
     while let Some((line, fields)) = parser.record()? {
+        total_cells = total_cells.saturating_add(fields.len());
+        if total_cells > MAX_CELLS {
+            return Err(CsvError::TooLarge {
+                what: "cells",
+                limit: MAX_CELLS,
+            });
+        }
         if header {
             table.columns = fields;
             header = false;
             continue;
+        }
+        if table.rows.len() >= MAX_ROWS {
+            return Err(CsvError::TooLarge {
+                what: "rows",
+                limit: MAX_ROWS,
+            });
         }
         if !has_header && table.rows.is_empty() {
             table.columns = (1..=fields.len()).map(|n| n.to_string()).collect();
@@ -88,8 +110,8 @@ fn line_of(bytes: &[u8]) -> u32 {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'\n' => line += 1,
-            b'\r' if bytes.get(i + 1) != Some(&b'\n') => line += 1,
+            b'\n' => line = line.saturating_add(1),
+            b'\r' if bytes.get(i + 1) != Some(&b'\n') => line = line.saturating_add(1),
             _ => {}
         }
         i += 1;
@@ -123,6 +145,12 @@ impl Parser<'_> {
         let start = self.line;
         let mut fields = Vec::new();
         loop {
+            if fields.len() >= MAX_COLUMNS {
+                return Err(CsvError::TooLarge {
+                    what: "columns",
+                    limit: MAX_COLUMNS,
+                });
+            }
             let (field, end) = self.field()?;
             fields.push(field);
             match end {
@@ -137,7 +165,7 @@ impl Parser<'_> {
         if self.chars.next() == Some('\r') && self.chars.peek() == Some(&'\n') {
             self.chars.next();
         }
-        self.line += 1;
+        self.line = self.line.saturating_add(1);
     }
 
     /// One field, and what ended it.
@@ -160,11 +188,11 @@ impl Parser<'_> {
                             self.chars.next();
                             s.push('\n');
                         }
-                        self.line += 1;
+                        self.line = self.line.saturating_add(1);
                     }
                     Some('\n') => {
                         s.push('\n');
-                        self.line += 1;
+                        self.line = self.line.saturating_add(1);
                     }
                     Some(c) => s.push(c),
                 }

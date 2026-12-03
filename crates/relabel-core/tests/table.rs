@@ -167,3 +167,43 @@ fn hostile_input_is_linear() {
     ));
     assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
 }
+
+#[test]
+fn structural_limits_reject_cell_amplification_csvs() {
+    use relabel_core::table::{MAX_CELLS, MAX_COLUMNS, MAX_ROWS};
+
+    let wide = ",".repeat(MAX_COLUMNS);
+    assert_eq!(
+        read_csv(wide.as_bytes(), ',', true),
+        Err(CsvError::TooLarge {
+            what: "columns",
+            limit: MAX_COLUMNS,
+        })
+    );
+
+    let mut tall = String::from("h\n");
+    for _ in 0..=MAX_ROWS {
+        tall.push_str("x\n");
+    }
+    assert_eq!(
+        read_csv(tall.as_bytes(), ',', true),
+        Err(CsvError::TooLarge {
+            what: "rows",
+            limit: MAX_ROWS,
+        })
+    );
+
+    // 1000 columns x 2001 rows > MAX_CELLS (2_000_000) while staying under MAX_COLUMNS and MAX_ROWS.
+    let row = format!("{}\n", ",".repeat(999));
+    let mut dense = String::with_capacity(row.len() * 2002);
+    for _ in 0..2002 {
+        dense.push_str(&row);
+    }
+    assert_eq!(
+        read_csv(dense.as_bytes(), ',', true),
+        Err(CsvError::TooLarge {
+            what: "cells",
+            limit: MAX_CELLS,
+        })
+    );
+}
