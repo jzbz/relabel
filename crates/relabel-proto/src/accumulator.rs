@@ -261,14 +261,16 @@ mod tests {
     fn one_frame_split_across_reads() {
         let bytes = Frame::new(0x1A, [0x01]).encode().unwrap();
         let mut acc = Accumulator::new();
-        for chunk in bytes.chunks(1) {
+        for (i, chunk) in bytes.chunks(1).enumerate() {
             // Every prefix but the last must yield nothing at all.
             acc.push(chunk);
+            if i + 1 < bytes.len() {
+                assert_eq!(acc.pop(), None, "prefix of {} bytes", i + 1);
+            } else {
+                assert_eq!(acc.pop(), Some(Event::Frame(Frame::new(0x1A, [0x01]))));
+                assert_eq!(acc.pop(), None);
+            }
         }
-        assert_eq!(
-            frames(&mut acc),
-            vec![Event::Frame(Frame::new(0x1A, [0x01]))]
-        );
     }
 
     #[test]
