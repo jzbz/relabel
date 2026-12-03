@@ -215,9 +215,12 @@ impl EncodedPage {
 /// The plane is rotated first if the model needs it, so `plane` is always in
 /// the orientation the label reads.
 pub fn encode_page(plane: &BitPlane, head: &HeadSpec) -> Result<EncodedPage, ProtoError> {
-    let plane = plane.oriented(head.direction);
-    let stride = plane.stride();
-    if stride == 0 || plane.height() == 0 {
+    let (oriented_w, oriented_h) = match head.direction {
+        PrintDirection::Top => (plane.width(), plane.height()),
+        PrintDirection::Left => (plane.height(), plane.width()),
+    };
+    let stride = usize::from(oriented_w).div_ceil(8);
+    if stride == 0 || oriented_h == 0 {
         return Err(ProtoError::InvalidValue {
             what: "empty page",
             value: 0,
@@ -235,10 +238,10 @@ pub fn encode_page(plane: &BitPlane, head: &HeadSpec) -> Result<EncodedPage, Pro
     // the head width and is expected to fit the canvas to it, so an oversized
     // plane is a caller bug, and silently truncating a label is exactly the
     // failure this crate exists to avoid.
-    let cols = (stride * 8) as u16;
-    if head.printhead_px != 0 && cols > head.printhead_px {
+    let cols_usize = stride * 8;
+    if head.printhead_px != 0 && cols_usize > usize::from(head.printhead_px) {
         return Err(ProtoError::PageTooWide {
-            cols,
+            cols: u16::try_from(cols_usize).unwrap_or(u16::MAX),
             printhead_px: head.printhead_px,
         });
     }
@@ -248,6 +251,15 @@ pub fn encode_page(plane: &BitPlane, head: &HeadSpec) -> Result<EncodedPage, Pro
     if stride + 6 > crate::frame::MAX_PAYLOAD {
         return Err(ProtoError::PayloadTooLong(stride + 6));
     }
+    let cols = cols_usize as u16;
+    let rotated;
+    let plane = match head.direction {
+        PrintDirection::Top => plane,
+        PrintDirection::Left => {
+            rotated = plane.rotate_cw();
+            &rotated
+        }
+    };
 
     let mut frames = Vec::new();
     let mut y = 0u16;
@@ -527,5 +539,28 @@ mod tests {
         head.counts = CountsMode::ForceZero;
         let page = encode_page(&plane, &head).unwrap();
         assert_eq!(&page.frames[0].data[2..5], &[0, 0, 0]);
+    }
+
+    #[test]
+    fn encode_page_validates_width_without_u16_wrap_before_rotating() {
+        let wide = BitPlane::new(u16::MAX, 1);
+        let err = encode_page(&wide, &HeadSpec::new(96, PrintDirection::Top)).unwrap_err();
+        assert_eq!(
+            err,
+            ProtoError::PageTooWide {
+                cols: u16::MAX,
+                printhead_px: 96,
+            }
+        );
+
+        let tall = BitPlane::new(1, u16::MAX);
+        let err = encode_page(&tall, &HeadSpec::new(96, PrintDirection::Left)).unwrap_err();
+        assert_eq!(
+            err,
+            ProtoError::PageTooWide {
+                cols: u16::MAX,
+                printhead_px: 96,
+            }
+        );
     }
 }
