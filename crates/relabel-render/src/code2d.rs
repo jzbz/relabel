@@ -299,6 +299,21 @@ fn dm_candidates(size: &DmSize) -> Result<Vec<SymbolSize>, CodeError> {
     })
 }
 
+/// The most bytes any DataMatrix symbol holds: 3116, all ASCII digits, in the
+/// largest square (144x144, 1558 data codewords at two digits per codeword).
+/// Every non-digit or non-ASCII byte needs at least as many codewords, so
+/// longer UTF-8 strings cannot fit any symbol.
+const DM_MAX_BYTES: usize = 3116;
+
+fn dm_too_much_data(size: &DmSize) -> CodeError {
+    CodeError::TooMuchData(match size {
+        DmSize::Fixed { rows, cols } => format!("a {rows}x{cols} DataMatrix"),
+        DmSize::Square => "any square DataMatrix".into(),
+        DmSize::Rectangle => "any rectangular DataMatrix".into(),
+        _ => "any DataMatrix".into(),
+    })
+}
+
 /// Encode a DataMatrix: the smallest allowed size that holds the data and
 /// passes `fits`, and the size it chose, so an editor can pin it.
 ///
@@ -316,9 +331,13 @@ pub fn data_matrix(
     if data.is_empty() {
         return Err(CodeError::Empty);
     }
+    let candidates = dm_candidates(size)?;
+    if data.len() > DM_MAX_BYTES {
+        return Err(dm_too_much_data(size));
+    }
     let latin1: Option<Vec<u8>> = data.chars().map(|c| u8::try_from(c).ok()).collect();
     let mut first = None;
-    for s in dm_candidates(size)? {
+    for s in candidates {
         let b = DataMatrixBuilder::new()
             .with_macros(false)
             .with_symbol_list(s);
@@ -335,14 +354,7 @@ pub fn data_matrix(
         }
         first.get_or_insert((grid, chosen));
     }
-    first.ok_or_else(|| {
-        CodeError::TooMuchData(match size {
-            DmSize::Fixed { rows, cols } => format!("a {rows}x{cols} DataMatrix"),
-            DmSize::Square => "any square DataMatrix".into(),
-            DmSize::Rectangle => "any rectangular DataMatrix".into(),
-            _ => "any DataMatrix".into(),
-        })
-    })
+    first.ok_or_else(|| dm_too_much_data(size))
 }
 
 fn dm_grid(dm: &DataMatrix) -> ModuleGrid {
@@ -767,6 +779,37 @@ mod grid_tests {
         let (g, steered) = data_matrix(data, &DmSize::Rectangle, |g| g.w <= 30).unwrap();
         assert_ne!(smallest, steered);
         assert!(g.w <= 30);
+    }
+
+    #[test]
+    fn datamatrix_max_capacity_and_fast_fail_guard() {
+        // 3116 ASCII digits is the exact ISO/IEC 16022 maximum (144x144).
+        let (_, chosen) = data_matrix(&"1".repeat(DM_MAX_BYTES), &DmSize::Any, |_| true).unwrap();
+        assert_eq!(
+            chosen,
+            DmSize::Fixed {
+                rows: 144,
+                cols: 144
+            }
+        );
+        assert_eq!(
+            data_matrix(&"1".repeat(DM_MAX_BYTES + 1), &DmSize::Any, |_| true),
+            Err(CodeError::TooMuchData("any DataMatrix".into()))
+        );
+        // Oversized input must fail immediately without encoding 48 sizes,
+        // while invalid sizes still return UnknownSize.
+        assert_eq!(
+            data_matrix(&"1".repeat(1_000_000), &DmSize::Any, |_| true),
+            Err(CodeError::TooMuchData("any DataMatrix".into()))
+        );
+        assert_eq!(
+            data_matrix(
+                &"1".repeat(1_000_000),
+                &DmSize::Unknown("bogus".into()),
+                |_| true
+            ),
+            Err(CodeError::UnknownSize("bogus".into()))
+        );
     }
 
     #[test]
