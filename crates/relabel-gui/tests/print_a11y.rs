@@ -187,6 +187,9 @@ fn connect_is_announced_three_times_and_the_verdict_once() {
         },
     );
     note(&mut said, &mut verdicts);
+    button_of(&ui, D110_M_NAME).invoke_accessible_default_action();
+    settle();
+    note(&mut said, &mut verdicts);
     let steps = handshake_steps();
     assert_eq!(steps.len(), 11);
     for step in steps {
@@ -218,6 +221,7 @@ fn connect_is_announced_three_times_and_the_verdict_once() {
         said,
         [
             "Looking for printers.",
+            "Found 1 printer: choose it to connect.",
             "Connecting to D110_M-GB28010920.",
             "Connected to D110_M-GB28010920, a D110_M.",
         ]
@@ -462,6 +466,8 @@ fn connected(ui: &InsProbe, plug: &HeldPlug) {
             }],
         },
     );
+    button_of(ui, D110_M_NAME).invoke_accessible_default_action();
+    settle();
     hear(
         plug,
         Heard::Ready {

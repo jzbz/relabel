@@ -57,22 +57,32 @@ fn the_native_plug_delivers_through_spawn_local() {
     button_of(&ui, "Connect").invoke_accessible_default_action();
     assert_eq!(ui.get_printer_line(), "Looking for printers");
 
-    // Every 50 ms, a look posted to the loop, which quits it once the Printer line
-    // names the printer, or at the cap either way.
+    // Every 50 ms, a look posted to the loop: once the scan offers the single
+    // discovered printer, choose it; then quit once the Printer line names the
+    // connected printer, or at the cap either way.
     let weak = ui.as_weak();
     let stop = Arc::new(AtomicBool::new(false));
+    let chosen = Arc::new(AtomicBool::new(false));
     let looker = {
         let stop = stop.clone();
+        let chosen = chosen.clone();
         std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(5);
             while !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(50));
-                let (weak, stop) = (weak.clone(), stop.clone());
+                let (weak, stop, chosen) = (weak.clone(), stop.clone(), chosen.clone());
                 let late = Instant::now() >= deadline;
                 let posted = slint::invoke_from_event_loop(move || {
-                    let named = weak
-                        .upgrade()
-                        .is_some_and(|ui| ui.get_printer_line().starts_with(D110_M_NAME));
+                    let named = weak.upgrade().is_some_and(|ui| {
+                        let line = ui.get_printer_line();
+                        if line == "Choose a printer (Control+P)"
+                            && !chosen.swap(true, Ordering::SeqCst)
+                        {
+                            button_of(&ui, D110_M_NAME).invoke_accessible_default_action();
+                            return false;
+                        }
+                        line.starts_with(D110_M_NAME)
+                    });
                     if (named || late) && !stop.swap(true, Ordering::SeqCst) {
                         let _ = slint::quit_event_loop();
                     }

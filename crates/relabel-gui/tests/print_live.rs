@@ -65,11 +65,20 @@ fn probe_over(device: MockDevice) -> (InsProbe, Wired, Rc<LivePlug>) {
     (ui, wired, plug)
 }
 
-/// Control+P, Connect, and the link's news pumped until the Printer line names the
-/// D110_M.
+/// Control+P, Connect, choose the found D110_M, and pump until connected.
 fn connect(ui: &InsProbe, plug: &LivePlug) {
     press(ui.window(), "p", false, true);
     button_of(ui, "Connect").invoke_accessible_default_action();
+    let offered = plug.pump_until(Duration::from_secs(3), || {
+        ui.get_printer_line() == "Choose a printer (Control+P)"
+    });
+    assert!(
+        offered,
+        "offered within 3 s; the Printer line says {:?} and the status {:?}",
+        ui.get_printer_line(),
+        ui.get_status()
+    );
+    button_of(ui, "D110_M-GB28010920").invoke_accessible_default_action();
     let named = plug.pump_until(Duration::from_secs(3), || {
         ui.get_printer_line()
             .starts_with("D110_M-GB28010920: a D110_M")

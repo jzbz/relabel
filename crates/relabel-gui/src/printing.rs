@@ -968,10 +968,11 @@ impl Printing {
                         )
                         .moving(Focus::Close),
                     ),
-                    1 => {
-                        let out = self.open(&seen[0]);
-                        return out;
-                    }
+                    1 => (
+                        State::Choosing { seen },
+                        PrintOutcome::said("Found 1 printer: choose it to connect.")
+                            .moving(Focus::FirstChoice),
+                    ),
                     n => {
                         let mut note = format!("Found {n} printers: choose one.");
                         if let Some(more) = more_than_offered(n) {
@@ -1123,7 +1124,11 @@ impl Printing {
                 format!("Looking for printers ({FIND_SECS} seconds)"),
             ),
             State::Choosing { seen } => {
-                let mut step = format!("Found {} printers. Choose one.", seen.len());
+                let mut step = if seen.len() == 1 {
+                    "Found 1 printer. Choose it to connect.".to_string()
+                } else {
+                    format!("Found {} printers. Choose one.", seen.len())
+                };
                 if let Some(more) = more_than_offered(seen.len()) {
                     step.push(' ');
                     step.push_str(&more);
@@ -1909,6 +1914,7 @@ mod tests {
         let mut p = Printing::new();
         p.apply(PrintCmd::Connect);
         found(&mut p, vec![seen(7, NAME, true)]);
+        p.apply(PrintCmd::Choose(0));
         ready(&mut p, mock::facts(2320, NAME));
         p
     }
@@ -1943,10 +1949,23 @@ mod tests {
     }
 
     #[test]
-    fn one_printer_found_is_opened_unasked() {
+    fn one_printer_found_requires_choice_before_opening() {
         let mut p = Printing::new();
         p.apply(PrintCmd::Connect);
         let out = found(&mut p, vec![seen(7, NAME, true)]);
+        assert_eq!(out.order, None);
+        assert_eq!(
+            out.note.as_deref(),
+            Some("Found 1 printer: choose it to connect.")
+        );
+        assert_eq!(out.focus, Some(Focus::FirstChoice));
+        let v = p.view();
+        assert_eq!(v.printer_line, "Choose a printer (Control+P)");
+        assert_eq!(v.step, "Found 1 printer. Choose it to connect.");
+        assert_eq!(v.primary, Some(Primary::CancelChoice));
+        assert_eq!(v.focus, Focus::FirstChoice);
+
+        let out = p.apply(PrintCmd::Choose(0));
         assert_eq!(out.order, Some((1, Order::Open { key: DeviceKey(7) })));
         assert_eq!(
             out.note.as_deref(),
@@ -1956,8 +1975,6 @@ mod tests {
         assert_eq!(v.printer_line, "Connecting to D110_M-GB28010920");
         assert_eq!(v.step, "Connecting to D110_M-GB28010920 (up to 15 seconds)");
         assert_eq!(v.primary, Some(Primary::StopWaiting));
-        // Off Stop waiting, for the reason choosing moves it: the operator did
-        // not ask for this connect, and Return must not stop it by accident.
         assert_eq!(out.focus, Some(Focus::Close));
         assert_eq!(v.focus, Focus::Close);
     }
@@ -1966,7 +1983,9 @@ mod tests {
     fn one_unheard_printer_is_still_opened_and_said_to_be_slow() {
         let mut p = Printing::new();
         p.apply(PrintCmd::Connect);
-        let out = found(&mut p, vec![seen(7, NAME, false)]);
+        let offered = found(&mut p, vec![seen(7, NAME, false)]);
+        assert_eq!(offered.order, None);
+        let out = p.apply(PrintCmd::Choose(0));
         assert!(matches!(out.order, Some((1, Order::Open { .. }))));
         let note = out.note.expect("said");
         assert!(note.contains("was not heard in the scan"), "{note}");
@@ -2068,6 +2087,7 @@ mod tests {
         let mut p = Printing::new();
         p.apply(PrintCmd::Connect);
         found(&mut p, vec![seen(7, NAME, true)]);
+        p.apply(PrintCmd::Choose(0));
         let out = step(
             &mut p,
             HandshakeStep::Info {
@@ -2088,6 +2108,7 @@ mod tests {
         let mut p = Printing::new();
         p.apply(PrintCmd::Connect);
         found(&mut p, vec![seen(7, NAME, true)]);
+        p.apply(PrintCmd::Choose(0));
         step(&mut p, HandshakeStep::Connect);
         let before = p.generation();
         assert!(p.facts().is_none());
@@ -2126,6 +2147,7 @@ mod tests {
         let mut p = Printing::new();
         p.apply(PrintCmd::Connect);
         found(&mut p, vec![seen(7, "X", true)]);
+        p.apply(PrintCmd::Choose(0));
         let out = ready(&mut p, mock::facts(9999, "X"));
         let note = out.note.expect("said");
         assert!(note.contains("but relabel cannot print on it"), "{note}");
@@ -2138,6 +2160,7 @@ mod tests {
         let mut p = Printing::new();
         p.apply(PrintCmd::Connect);
         found(&mut p, vec![seen(7, "Y", true)]);
+        p.apply(PrintCmd::Choose(0));
         let note = ready(&mut p, mock::facts(2305, "Y")).note.expect("said");
         assert!(
             note.contains("its id is shared by the D110") && note.contains("the Hi-D110"),
@@ -2205,6 +2228,7 @@ mod tests {
         let mut p = Printing::new();
         p.apply(PrintCmd::Connect);
         found(&mut p, vec![seen(7, "X", true)]);
+        p.apply(PrintCmd::Choose(0));
         let out = p.apply(PrintCmd::StopWaiting);
         assert_eq!(out.order, Some((2, Order::StopWaiting)));
         assert_eq!(out.note.as_deref(), Some("Stopped connecting to X."));
@@ -2214,6 +2238,7 @@ mod tests {
         let mut p = Printing::new();
         p.apply(PrintCmd::Connect);
         found(&mut p, vec![seen(7, "X", true)]);
+        p.apply(PrintCmd::Choose(0));
         step(&mut p, HandshakeStep::Heartbeat);
         let out = p.apply(PrintCmd::StopWaiting);
         assert_eq!(out.note.as_deref(), Some("Stopped connecting to X."));
@@ -2340,6 +2365,7 @@ mod tests {
         let mut p = Printing::new();
         p.apply(PrintCmd::Connect);
         found(&mut p, vec![seen(7, NAME, true)]);
+        p.apply(PrintCmd::Choose(0));
         step(&mut p, HandshakeStep::Heartbeat);
         let out = p.apply(PrintCmd::Heard(Heard::Failed {
             ticket: 1,
@@ -2539,6 +2565,7 @@ mod tests {
         let mut p = Printing::new();
         p.apply(PrintCmd::Connect);
         found(&mut p, vec![seen(7, NAME, true)]);
+        p.apply(PrintCmd::Choose(0));
         states.push(p.clone());
         step(&mut p, HandshakeStep::Heartbeat);
         states.push(p);
@@ -2603,6 +2630,7 @@ mod tests {
         let mut p = Printing::new();
         p.apply(PrintCmd::Connect);
         found(&mut p, vec![seen(7, "X", true)]);
+        p.apply(PrintCmd::Choose(0));
         ready(&mut p, mock::facts(9999, "X"));
         assert_eq!(p.view().job_slot, None);
         assert!(!p.view().copies_shown);
@@ -3383,6 +3411,7 @@ mod tests {
         p.apply(PrintCmd::StopWaiting);
         p.apply(PrintCmd::Connect);
         found(&mut p, vec![seen(7, NAME, true)]);
+        p.apply(PrintCmd::Choose(0));
         ready(&mut p, mock::facts(2320, NAME));
         copies(&mut p, "3");
         let out = print(&mut p);
@@ -3587,6 +3616,7 @@ mod tests {
         let mut p = Printing::new();
         p.apply(PrintCmd::Connect);
         found(&mut p, vec![seen(7, "X", true)]);
+        p.apply(PrintCmd::Choose(0));
         ready(&mut p, mock::facts(9999, "X"));
         assert_eq!((p.view().controls, p.view().settings), (None, None));
     }
@@ -3688,6 +3718,7 @@ mod tests {
         assert_eq!(p.view().controls, None);
         p.apply(PrintCmd::Connect);
         found(&mut p, vec![seen(7, NAME, true)]);
+        p.apply(PrintCmd::Choose(0));
         ready(&mut p, mock::facts(2320, NAME));
         let c = controls_of(&p);
         assert_eq!((c.density, c.label_type), (5, 1));
@@ -3697,6 +3728,7 @@ mod tests {
         p.apply(PrintCmd::Heard(Heard::Closed { ticket }));
         p.apply(PrintCmd::Connect);
         found(&mut p, vec![seen(8, "D110-X", true)]);
+        p.apply(PrintCmd::Choose(0));
         ready(&mut p, mock::facts(2304, "D110-X"));
         let c = controls_of(&p);
         assert_eq!((c.density, c.min, c.max, c.label_type), (2, 1, 3, 0));
@@ -3713,6 +3745,7 @@ mod tests {
             p.apply(PrintCmd::Heard(Heard::Closed { ticket }));
             p.apply(PrintCmd::Connect);
             found(&mut p, vec![seen(key, name, true)]);
+            p.apply(PrintCmd::Choose(0));
             ready(&mut p, mock::facts(wire, name));
             let c = controls_of(&p);
             assert_eq!((c.density, c.label_type), want, "{name}");
@@ -3726,6 +3759,7 @@ mod tests {
         let mut p = Printing::new();
         p.apply(PrintCmd::Connect);
         found(&mut p, vec![seen(7, "ET10-X", true)]);
+        p.apply(PrintCmd::Choose(0));
         ready(&mut p, mock::facts(5376, "ET10-X"));
         let c = controls_of(&p);
         assert_eq!((c.density, c.min, c.max), (3, 3, 3));

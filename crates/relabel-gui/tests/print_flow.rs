@@ -161,7 +161,7 @@ const D110_M_OWN: Chosen = Chosen {
     label_type: Some(LabelType::Gap),
 };
 
-/// Control+P, Connect, one D110_M found and connected on the first ticket.
+/// Control+P, Connect, one D110_M found, chosen, and connected on the first ticket.
 fn connected(ui: &InsProbe, plug: &HeldPlug, facts: Facts) {
     ctrl(ui, "p");
     activate(ui, "Connect");
@@ -172,6 +172,7 @@ fn connected(ui: &InsProbe, plug: &HeldPlug, facts: Facts) {
             seen: vec![heard_printer(0, &facts.name, true)],
         },
     );
+    activate(ui, &facts.name);
     hear(plug, Heard::Ready { ticket: 1, facts });
 }
 
@@ -252,7 +253,7 @@ fn control_p_from_a_field_commits_the_field_first() {
 }
 
 #[test]
-fn connect_orders_a_scan_and_one_printer_is_opened() {
+fn connect_orders_a_scan_and_one_printer_requires_choice_before_opening() {
     let (_dir, a) = with_a("connect_one");
     let plug = Rc::new(HeldPlug::default());
     let (ui, _wired) = probe(&a, plug.clone());
@@ -268,6 +269,12 @@ fn connect_orders_a_scan_and_one_printer_is_opened() {
             seen: vec![heard_printer(7, D110_M_NAME, true)],
         },
     );
+    // Single discovered printer must wait for explicit choice rather than
+    // auto-connecting unasked.
+    assert_eq!(plug.orders(), [(1, Order::Find { secs: 4 })]);
+    assert_eq!(ui.get_status(), "Found 1 printer: choose it to connect.");
+    assert_eq!(ui.get_printer_line(), "Choose a printer (Control+P)");
+    activate(&ui, D110_M_NAME);
     assert_eq!(
         plug.orders().last(),
         Some(&(1, Order::Open { key: DeviceKey(7) }))
@@ -310,11 +317,10 @@ fn return_twice_or_held_on_connect_closes_the_pane_and_never_stops_the_scan() {
     }
 }
 
-/// One printer found is opened without asking, and the keyboard goes to Close as it
-/// does on choosing. An operator who went back to Stop waiting to stop the scan is
-/// not left holding a button that would now stop a connect nobody asked for.
+/// Choosing a printer moves the keyboard to Close so a second Return never stops
+/// the connect it just started.
 #[test]
-fn one_printer_opened_unasked_takes_the_keyboard_off_stop_waiting() {
+fn choosing_one_printer_takes_the_keyboard_off_stop_waiting() {
     let (_dir, a) = with_a("opened_unasked");
     let plug = Rc::new(HeldPlug::default());
     let (ui, _wired) = probe(&a, plug.clone());
@@ -329,6 +335,9 @@ fn one_printer_opened_unasked_takes_the_keyboard_off_stop_waiting() {
             seen: vec![heard_printer(7, D110_M_NAME, false)],
         },
     );
+    // Focus landed on the single printer choice: first Return chooses it,
+    // second Return presses Close instead of Stop waiting.
+    key(&ui, Key::Return);
     assert_eq!(
         plug.orders().last(),
         Some(&(1, Order::Open { key: DeviceKey(7) }))
@@ -471,7 +480,11 @@ fn news_that_turns_the_primary_slot_into_connect_takes_the_keyboard_off_it() {
         ctrl(&ui, "p");
         key(&ui, Key::Return);
         for h in before {
+            let choose = matches!(&h, Heard::Found { seen, .. } if !seen.is_empty());
             hear(&plug, h);
+            if choose {
+                activate(&ui, D110_M_NAME);
+            }
         }
         // Stop waiting; or Disconnect once connected, past Print and Copies.
         back_to_primary(&ui);
@@ -1478,6 +1491,8 @@ fn the_return_that_connected_cannot_print() {
             seen: vec![heard_printer(0, D110_M_NAME, true)],
         },
     );
+    // First Return chooses the discovered printer, moving focus to Close.
+    pressed();
     hear(
         &plug,
         Heard::Ready {
@@ -2179,6 +2194,7 @@ fn a_choice_survives_closing_the_pane_and_a_reconnect() {
                 seen: vec![heard_printer(0, name, true)],
             },
         );
+        activate(&ui, name);
         hear(&plug, Heard::Ready { ticket, facts });
         assert_eq!(chosen(&ui), want, "{name}");
     }
@@ -2212,6 +2228,7 @@ fn the_range_is_the_connected_models() {
             seen: vec![heard_printer(0, "D110-X", true)],
         },
     );
+    activate(&ui, "D110-X");
     hear(
         &plug,
         Heard::Ready {
@@ -2240,6 +2257,7 @@ fn the_range_is_the_connected_models() {
             seen: vec![heard_printer(0, D110_M_NAME, true)],
         },
     );
+    activate(&ui, D110_M_NAME);
     hear(
         &plug,
         Heard::Ready {
