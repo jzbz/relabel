@@ -371,13 +371,17 @@ fn isolation(g: &usvg::Group, depth: usize, count: &mut usize, deepest: &mut usi
         if *count > MAX_ISOLATED || *deepest > MAX_ISOLATION_DEPTH {
             return;
         }
-        if let usvg::Node::Group(cg) = child {
-            isolation(cg, depth, count, deepest);
-        }
+        let child_depth = match child {
+            usvg::Node::Group(cg) => {
+                isolation(cg, depth, count, deepest);
+                depth + usize::from(cg.should_isolate())
+            }
+            _ => depth,
+        };
         if *count > MAX_ISOLATED || *deepest > MAX_ISOLATION_DEPTH {
             return;
         }
-        child.subroots(|sg| isolation(sg, depth, count, deepest));
+        child.subroots(|sg| isolation(sg, child_depth, count, deepest));
     }
 }
 

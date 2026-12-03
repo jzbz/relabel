@@ -351,3 +351,23 @@ fn shared_mask_dag_exits_early_without_hanging() {
         "{r:?}"
     );
 }
+
+#[test]
+fn nested_masks_respect_isolation_depth_limit() {
+    let nested_masks = |n: usize| {
+        let mut defs =
+            String::from(r#"<mask id="m0"><rect width="9" height="9" fill="white"/></mask>"#);
+        for i in 1..n {
+            let prev = i - 1;
+            defs += &format!(
+                r#"<mask id="m{i}"><g mask="url(#m{prev})"><rect width="9" height="9" fill="white"/></g></mask>"#
+            );
+        }
+        let top = n - 1;
+        format!(
+            r#"<svg {NS} width="9" height="9"><defs>{defs}</defs><g mask="url(#m{top})"><rect width="9" height="9"/></g></svg>"#
+        )
+    };
+    assert!(import(&nested_masks(8), (96, 96), ImageFit::Contain).is_ok());
+    assert_eq!(refusal(&nested_masks(9)), SvgRefusal::TooDeep(9));
+}
