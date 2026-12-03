@@ -25,10 +25,10 @@ impl<'a> Reader<'a> {
     }
 
     fn need(&self, n: usize) -> Result<(), ProtoError> {
-        if self.pos + n > self.buf.len() {
+        if n > self.remaining() {
             Err(ProtoError::ShortPayload {
                 what: self.what,
-                need: self.pos + n,
+                need: self.pos.saturating_add(n),
                 have: self.buf.len(),
             })
         } else {
@@ -610,5 +610,29 @@ mod tests {
         assert_eq!(battery_percent(&[0]), Some(0));
         assert_eq!(battery_percent(&[4]), Some(100));
         assert_eq!(battery_percent(&[]), None);
+    }
+
+    #[test]
+    fn reader_take_and_skip_reject_overflowing_lengths() {
+        let mut r = Reader::new(&[1, 2, 3], "t");
+        assert_eq!(r.u8().unwrap(), 1);
+        assert!(matches!(
+            r.take(usize::MAX),
+            Err(ProtoError::ShortPayload {
+                what: "t",
+                have: 3,
+                ..
+            })
+        ));
+        assert_eq!(r.remaining(), 2);
+        assert!(matches!(
+            r.skip(usize::MAX),
+            Err(ProtoError::ShortPayload {
+                what: "t",
+                have: 3,
+                ..
+            })
+        ));
+        assert_eq!(r.remaining(), 2);
     }
 }
