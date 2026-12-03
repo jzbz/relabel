@@ -8,6 +8,10 @@ pub enum RenderError {
     #[error("a target must have a non-zero size, got {w}x{h}")]
     EmptyTarget { w: u16, h: u16 },
 
+    /// A target whose dot area exceeds the renderer's allocation budget.
+    #[error("target {w}x{h} exceeds the {max_dots}-dot maximum")]
+    TargetTooLarge { w: u16, h: u16, max_dots: u64 },
+
     /// The canvas is not exactly as wide as the print head.
     ///
     /// For a model that prints along its short axis the encoder rotates the

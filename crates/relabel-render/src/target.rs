@@ -104,6 +104,15 @@ impl Dpmm {
     }
 }
 
+/// Maximum dot area accepted by [`Target::with_direction`] and
+/// [`crate::canvas::Canvas::new`].
+///
+/// 16,777,216 dots (64 MiB RGBA pixmap plus 16 MiB zone plane) comfortably
+/// covers a 108 mm-wide 300 dpi continuous roll over a metre long while
+/// rejecting crafted 65535x65535 `.relabel` files before they allocate
+/// gigabytes.
+pub const MAX_TARGET_DOTS: u64 = 16_777_216;
+
 /// Everything the rasteriser is allowed to know about the destination.
 ///
 /// Sized in **canvas orientation**: the way the finished label reads, which is
@@ -148,6 +157,13 @@ impl Target {
             return Err(RenderError::EmptyTarget {
                 w: width_px,
                 h: height_px,
+            });
+        }
+        if u64::from(width_px) * u64::from(height_px) > MAX_TARGET_DOTS {
+            return Err(RenderError::TargetTooLarge {
+                w: width_px,
+                h: height_px,
+                max_dots: MAX_TARGET_DOTS,
             });
         }
         Ok(Target {
@@ -351,5 +367,26 @@ mod tests {
         };
         assert_eq!(tiny.tenths_mm_from_dots(3000), i32::MAX);
         assert_eq!(tiny.tenths_mm_from_dots(-3000), i32::MIN);
+    }
+
+    #[test]
+    fn with_direction_rejects_targets_over_dot_area_cap() {
+        assert!(Target::new(4096, 4096, 300).is_ok());
+        assert_eq!(
+            Target::new(65_535, 65_535, 203),
+            Err(RenderError::TargetTooLarge {
+                w: 65_535,
+                h: 65_535,
+                max_dots: MAX_TARGET_DOTS,
+            })
+        );
+        assert_eq!(
+            Target::with_direction(4097, 4096, 300, PrintDirection::Top),
+            Err(RenderError::TargetTooLarge {
+                w: 4097,
+                h: 4096,
+                max_dots: MAX_TARGET_DOTS,
+            })
+        );
     }
 }

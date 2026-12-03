@@ -30,7 +30,7 @@ use crate::coverage::Coverage;
 use crate::document::Ink;
 use crate::error::RenderError;
 use crate::greymap::GreyMap;
-use crate::target::Target;
+use crate::target::{MAX_TARGET_DOTS, Target};
 use tiny_skia::{Color, Paint, Pixmap, Rect, Shader, Transform};
 
 pub struct Canvas {
@@ -49,6 +49,19 @@ impl Canvas {
     /// premultiplied red byte *is* the luminance and reading it back needs no
     /// division and no colour conversion.
     pub fn new(target: &Target) -> Result<Canvas, RenderError> {
+        if target.width_px == 0 || target.height_px == 0 {
+            return Err(RenderError::EmptyTarget {
+                w: target.width_px,
+                h: target.height_px,
+            });
+        }
+        if u64::from(target.width_px) * u64::from(target.height_px) > MAX_TARGET_DOTS {
+            return Err(RenderError::TargetTooLarge {
+                w: target.width_px,
+                h: target.height_px,
+                max_dots: MAX_TARGET_DOTS,
+            });
+        }
         let mut pixmap = Pixmap::new(u32::from(target.width_px), u32::from(target.height_px))
             .ok_or(RenderError::EmptyTarget {
                 w: target.width_px,
@@ -477,5 +490,23 @@ mod tests {
             Err(RenderError::NotOnGrid { .. })
         ));
         assert!(Canvas::require_whole("x", f32::NAN).is_err());
+    }
+
+    #[test]
+    fn canvas_new_rejects_oversized_struct_literal_target() {
+        let huge = Target {
+            width_px: u16::MAX,
+            height_px: u16::MAX,
+            dpi: 203,
+            direction: relabel_proto::PrintDirection::Left,
+        };
+        assert_eq!(
+            Canvas::new(&huge).err(),
+            Some(RenderError::TargetTooLarge {
+                w: u16::MAX,
+                h: u16::MAX,
+                max_dots: MAX_TARGET_DOTS,
+            })
+        );
     }
 }
