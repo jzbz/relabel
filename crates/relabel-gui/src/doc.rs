@@ -58,6 +58,10 @@ use relabel_render::target::{Dpmm, Target};
 /// journal, would remove the per-image cost; neither is worth it yet.
 const UNDO_DEPTH: usize = 50;
 
+/// Approximate memory cap across all retained undo snapshots. Always keeps at
+/// least one undo entry so the latest edit can be undone even on a huge file.
+const UNDO_MAX_BYTES: usize = 64 << 20;
+
 /// One edit. Every gesture the canvas can make is one of these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cmd {
@@ -1558,8 +1562,13 @@ impl Doc {
     /// clean again by accident.
     fn push_undo(&mut self, before: (Label, u64)) {
         self.undo.push(before);
-        if self.undo.len() > UNDO_DEPTH {
+        while self.undo.len() > UNDO_DEPTH {
             self.undo.remove(0);
+        }
+        let mut total: usize = self.undo.iter().map(|(l, _)| approx_label_bytes(l)).sum();
+        while self.undo.len() > 1 && total > UNDO_MAX_BYTES {
+            let removed = self.undo.remove(0);
+            total = total.saturating_sub(approx_label_bytes(&removed.0));
         }
         self.redo.clear();
     }
@@ -1745,6 +1754,49 @@ pub fn frame(feed: i32, head: i32, feed_len: i32, head_len: i32) -> RectDots {
 /// Exposed so the canvas tests and the application build the same document.
 pub fn rotation(deg: i32) -> Rot {
     Rot::from(deg)
+}
+
+struct ByteCount(usize);
+
+impl std::fmt::Write for ByteCount {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0 = self.0.saturating_add(s.len());
+        Ok(())
+    }
+}
+
+fn approx_display_bytes(v: &impl std::fmt::Display) -> usize {
+    use std::fmt::Write;
+    let mut c = ByteCount(0);
+    let _ = write!(&mut c, "{v}");
+    c.0
+}
+
+fn approx_label_bytes(label: &Label) -> usize {
+    let mut total = 512usize;
+    for el in &label.elements {
+        total = total.saturating_add(match el {
+            ElementOrRaw::Known(e) => {
+                let common = e.common();
+                let body = match e {
+                    Element::Text(t) => t.text.len() + t.family.len(),
+                    Element::Barcode(b) => b.data.len() + b.symbology.len(),
+                    Element::Qr(q) => q.data.len(),
+                    Element::DataMatrix(d) => d.data.len(),
+                    Element::Image(i) => i.png.len() + i.path.len(),
+                    Element::Rect(_) | Element::Line(_) => 0,
+                };
+                256 + common.name.len() + body
+            }
+            ElementOrRaw::Raw(v) => 64 + approx_display_bytes(v),
+        });
+    }
+    for (k, v) in &label.unknown {
+        total = total
+            .saturating_add(24 + k.len())
+            .saturating_add(approx_display_bytes(v));
+    }
+    total
 }
 
 #[cfg(test)]
@@ -4102,5 +4154,44 @@ mod tests {
         });
         assert_eq!(frame_of(&d2, 1).feed, 319);
         assert_eq!(frame_of(&d2, 1).head, 1 - frame_of(&d2, 1).head_len);
+    }
+
+    #[test]
+    fn push_undo_enforces_memory_budget_while_keeping_latest_step() {
+        let mut label = doc().label().clone();
+        // Attach a 24 MiB embedded base64 payload so 50 copies would exceed 1 GiB.
+        label
+            .elements
+            .push(ElementOrRaw::Known(Element::Image(ImageEl {
+                common: Common::new(
+                    99,
+                    RectDots {
+                        feed: 0,
+                        head: 0,
+                        feed_len: 10,
+                        head_len: 10,
+                    },
+                ),
+                path: "big.png".into(),
+                png: "A".repeat(24 << 20),
+                fit: ImageFit::Contain,
+                halftone: None,
+                threshold: None,
+            })));
+        let mut d = Doc::open(label, PrintDirection::Left).unwrap();
+        for _ in 0..8 {
+            d.apply(Cmd::Nudge {
+                id: 1,
+                dx: 1,
+                dy: 0,
+                coarse: false,
+            });
+        }
+        assert!(
+            d.undo.len() <= 2,
+            "undo stack exceeded byte budget: {}",
+            d.undo.len()
+        );
+        assert!(!d.undo.is_empty(), "latest undo step must always remain");
     }
 }
