@@ -85,11 +85,12 @@ pub(crate) fn rasterise(
     let text = std::str::from_utf8(bytes).map_err(|_| refuse(SvgRefusal::NotUtf8))?;
     // Parsed here rather than by `Tree::from_str`, which cannot be given a node
     // limit: roxmltree's own default is four billion, and a 30 MB file of
-    // rectangles built 393 MB of tree before usvg refused it.
+    // rectangles built 393 MB of tree before usvg refused it. `allow_dtd: false`
+    // also refuses shallow entity-expansion bombs before any expansion runs.
     let doc = usvg::roxmltree::Document::parse_with_options(
         text,
         usvg::roxmltree::ParsingOptions {
-            allow_dtd: true,
+            allow_dtd: false,
             nodes_limit: MAX_NODES,
             ..Default::default()
         },

@@ -311,3 +311,17 @@ fn svg_size_budget_and_byte_order_mark() {
     );
     assert!(import(&bom, (9, 9), ImageFit::Contain).is_ok());
 }
+
+#[test]
+fn shallow_entity_expansion_and_dtd_are_refused() {
+    let payload = "a".repeat(1024);
+    let refs = "&a;".repeat(64);
+    let bomb = format!(
+        r#"<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY a "{payload}">]><svg {NS} width="9" height="9"><desc>{refs}</desc><rect width="9" height="9"/></svg>"#
+    );
+    assert!(matches!(refusal(&bomb), SvgRefusal::Xml(_)));
+    let doctype = format!(
+        r#"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg {NS} width="9" height="9"><rect width="9" height="9"/></svg>"#
+    );
+    assert!(matches!(refusal(&doctype), SvgRefusal::Xml(_)));
+}
