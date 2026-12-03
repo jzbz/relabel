@@ -262,3 +262,36 @@ async fn printer_check_line_request_receives_d3_reply_while_unsolicited_d3_stays
     assert_eq!(page_reply.id, 0x04);
     assert_eq!(events.recv().await.unwrap(), PrinterEvent::RowsReceived(12));
 }
+
+#[tokio::test(start_paused = true)]
+async fn hung_write_times_out_and_is_interruptible_by_close() {
+    // 1. Hung write inside request() respects the request timeout.
+    let (t, h) = MockTransport::always_ok();
+    h.hang_writes();
+    let s = Session::start(Box::new(t));
+    let err = s
+        .request(payload::connect(), Duration::from_millis(250))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SessionError::Timeout { ms: 250, .. }),
+        "expected write timeout, got {err:?}"
+    );
+
+    // 2. Hung write inside send_bulk() respects DEFAULT_WRITE_TIMEOUT.
+    let err = s.send_bulk(&[payload::print_status()]).await.unwrap_err();
+    assert!(
+        matches!(err, SessionError::Timeout { .. }),
+        "expected bulk write timeout, got {err:?}"
+    );
+
+    // 3. Closing from outside interrupts an in-flight hung write immediately.
+    let closer = s.closer();
+    let write_task = tokio::spawn(async move { s.send_bulk(&[payload::print_status()]).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let began = tokio::time::Instant::now();
+    closer.close().await;
+    assert!(began.elapsed() < Duration::from_millis(100));
+    let res = write_task.await.unwrap();
+    assert!(matches!(res, Err(SessionError::Ended)), "{res:?}");
+}

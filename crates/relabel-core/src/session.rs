@@ -25,8 +25,12 @@ use relabel_proto::{
 };
 use std::collections::VecDeque;
 use std::time::Duration;
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
+
+/// Maximum time a single `Transport::write` call may block in `send_oneway` or
+/// `send_bulk` before failing with a timeout error.
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Something the printer said that no request was waiting for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +78,7 @@ enum Command {
     Write {
         writes: Vec<Vec<u8>>,
         first_id: u8,
+        deadline: Option<Instant>,
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
     Trace {
@@ -93,6 +98,7 @@ enum Command {
 /// Anything that opens a session and outlives it calls [`Session::close`].
 pub struct Session {
     cmd: mpsc::Sender<Command>,
+    closing: watch::Sender<bool>,
     /// Serialises the request path. See the module note.
     gate: Mutex<()>,
     events: broadcast::Sender<PrinterEvent>,
@@ -115,10 +121,12 @@ impl Session {
         let pace = transport.default_pace();
         let max_write = transport.max_write();
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (closing_tx, closing_rx) = watch::channel(false);
         let (ev_tx, _) = broadcast::channel(256);
-        tokio::spawn(run(transport, reader, cmd_rx, ev_tx.clone()));
+        tokio::spawn(run(transport, reader, cmd_rx, closing_rx, ev_tx.clone()));
         Session {
             cmd: cmd_tx,
+            closing: closing_tx,
             gate: Mutex::new(()),
             events: ev_tx,
             pace,
@@ -182,7 +190,7 @@ impl Session {
     pub async fn send_oneway(&self, frame: Frame) -> Result<(), SessionError> {
         let bytes = relabel_proto::payload::encode_on_wire(&frame)?;
         self.check_size(bytes.len())?;
-        self.write_all(vec![bytes], frame.id).await
+        self.write_all(vec![bytes], frame.id, None).await
     }
 
     /// Stream many frames in order, pacing between writes.
@@ -191,6 +199,24 @@ impl Session {
     /// writes multiplied by the pace, not by the byte count, which is why
     /// bundling exists at all.
     pub async fn send_bulk(&self, frames: &[Frame]) -> Result<(), SessionError> {
+        self.send_bulk_inner(frames, None).await
+    }
+
+    /// Like [`send_bulk`](Self::send_bulk), stopping with a timeout if the
+    /// writes do not finish before `deadline`.
+    pub async fn send_bulk_until(
+        &self,
+        frames: &[Frame],
+        deadline: Instant,
+    ) -> Result<(), SessionError> {
+        self.send_bulk_inner(frames, Some(deadline)).await
+    }
+
+    async fn send_bulk_inner(
+        &self,
+        frames: &[Frame],
+        deadline: Option<Instant>,
+    ) -> Result<(), SessionError> {
         if frames.is_empty() {
             return Ok(());
         }
@@ -212,15 +238,21 @@ impl Session {
         if !current.is_empty() {
             writes.push(current);
         }
-        self.write_all(writes, first_id).await
+        self.write_all(writes, first_id, deadline).await
     }
 
-    async fn write_all(&self, writes: Vec<Vec<u8>>, first_id: u8) -> Result<(), SessionError> {
+    async fn write_all(
+        &self,
+        writes: Vec<Vec<u8>>,
+        first_id: u8,
+        deadline: Option<Instant>,
+    ) -> Result<(), SessionError> {
         let (tx, rx) = oneshot::channel();
         self.cmd
             .send(Command::Write {
                 writes,
                 first_id,
+                deadline,
                 reply: tx,
             })
             .await
@@ -245,7 +277,7 @@ impl Session {
     /// nothing. Returns at once if the session has already ended, and never
     /// fails: a transport that cannot close cleanly is still finished with.
     pub async fn close(&self) {
-        close_over(&self.cmd).await;
+        close_over(&self.cmd, &self.closing).await;
     }
 
     /// Something that can close this session later, from wherever the session
@@ -255,6 +287,7 @@ impl Session {
     pub fn closer(&self) -> Closer {
         Closer {
             cmd: self.cmd.clone(),
+            closing: self.closing.clone(),
         }
     }
 
@@ -274,21 +307,69 @@ impl Session {
 #[derive(Clone)]
 pub struct Closer {
     cmd: mpsc::Sender<Command>,
+    closing: watch::Sender<bool>,
 }
 
 impl Closer {
     /// What [`Session::close`] does.
     pub async fn close(&self) {
-        close_over(&self.cmd).await;
+        close_over(&self.cmd, &self.closing).await;
     }
 }
 
-async fn close_over(cmd: &mpsc::Sender<Command>) {
+async fn close_over(cmd: &mpsc::Sender<Command>, closing: &watch::Sender<bool>) {
+    let _ = closing.send(true);
     let (tx, rx) = oneshot::channel();
     if cmd.send(Command::Close { reply: tx }).await.is_err() {
         return;
     }
     let _ = rx.await;
+}
+
+async fn wait_closing(closing: &mut watch::Receiver<bool>) {
+    if *closing.borrow() {
+        return;
+    }
+    while closing.changed().await.is_ok() {
+        if *closing.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+async fn write_bounded(
+    transport: &mut dyn Transport,
+    buf: &[u8],
+    timeout: Duration,
+    closing: &mut watch::Receiver<bool>,
+) -> Result<(), SessionError> {
+    if *closing.borrow() {
+        return Err(SessionError::Ended);
+    }
+    tokio::select! {
+        biased;
+        () = wait_closing(closing) => Err(SessionError::Ended),
+        res = tokio::time::timeout(timeout, transport.write(buf)) => match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e.into()),
+            Err(_) => Err(SessionError::Timeout {
+                what: "a printer write",
+                ms: timeout.as_millis() as u64,
+            }),
+        },
+    }
+}
+
+async fn sleep_or_close(dur: Duration, closing: &mut watch::Receiver<bool>) -> bool {
+    if *closing.borrow() {
+        return true;
+    }
+    tokio::select! {
+        biased;
+        () = wait_closing(closing) => true,
+        () = tokio::time::sleep(dur) => false,
+    }
 }
 
 struct Pending {
@@ -303,6 +384,7 @@ async fn run(
     mut transport: Box<dyn Transport>,
     mut reader: mpsc::UnboundedReceiver<Vec<u8>>,
     mut cmd: mpsc::Receiver<Command>,
+    mut closing: watch::Receiver<bool>,
     events: broadcast::Sender<PrinterEvent>,
 ) {
     let started = Instant::now();
@@ -372,35 +454,72 @@ async fn run(
                         let _ = reply.send(());
                         return;
                     }
-                    Command::Write { writes, first_id, reply } => {
+                    Command::Write {
+                        writes,
+                        first_id,
+                        deadline,
+                        reply,
+                    } => {
                         let mut res = Ok(());
                         for (i, w) in writes.iter().enumerate() {
+                            let step_timeout = match deadline {
+                                Some(dl) => {
+                                    let Some(rem) = dl.checked_duration_since(Instant::now())
+                                    else {
+                                        res = Err(SessionError::Timeout {
+                                            what: "a printer write",
+                                            ms: DEFAULT_WRITE_TIMEOUT.as_millis() as u64,
+                                        });
+                                        break;
+                                    };
+                                    rem.min(DEFAULT_WRITE_TIMEOUT)
+                                }
+                                None => DEFAULT_WRITE_TIMEOUT,
+                            };
                             record_out(&mut trace, started, first_id, w);
-                            if let Err(e) = transport.write(w).await {
-                                res = Err(e.into());
+                            if let Err(e) =
+                                write_bounded(transport.as_mut(), w, step_timeout, &mut closing)
+                                    .await
+                            {
+                                res = Err(e);
                                 break;
                             }
-                            if !pace.is_zero() && i + 1 < writes.len() {
-                                tokio::time::sleep(pace).await;
+                            if !pace.is_zero()
+                                && i + 1 < writes.len()
+                                && sleep_or_close(pace, &mut closing).await
+                            {
+                                res = Err(SessionError::Ended);
+                                break;
                             }
                         }
                         let _ = reply.send(res);
                     }
-                    Command::Request { bytes, id, expect, info_subtype, timeout, reply } => {
+                    Command::Request {
+                        bytes,
+                        id,
+                        expect,
+                        info_subtype,
+                        timeout,
+                        reply,
+                    } => {
                         record_out(&mut trace, started, id, &bytes);
-                        if let Err(e) = transport.write(&bytes).await {
-                            let _ = reply.send(Err(e.into()));
+                        let deadline = Instant::now() + timeout;
+                        if let Err(e) =
+                            write_bounded(transport.as_mut(), &bytes, timeout, &mut closing).await
+                        {
+                            let _ = reply.send(Err(e));
                             continue;
                         }
-                        if !pace.is_zero() {
-                            tokio::time::sleep(pace).await;
+                        if !pace.is_zero() && sleep_or_close(pace, &mut closing).await {
+                            let _ = reply.send(Err(SessionError::Ended));
+                            continue;
                         }
                         // A reply that beat this assignment is impossible: the
                         // reader branch cannot run until this one yields.
                         pending = Some(Pending {
                             expect,
                             info_subtype,
-                            deadline: Instant::now() + timeout,
+                            deadline,
                             timeout,
                             reply,
                         });

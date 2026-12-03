@@ -734,7 +734,9 @@ async fn run(
         }
 
         on_stage(Stage::Rows);
-        session.send_bulk(&page.frames).await?;
+        session
+            .send_bulk_until(&page.frames, started + budget)
+            .await?;
 
         let r = session.request(payload::page_end(), t.page_end).await?;
         refused(&r, "PageEnd")?;
