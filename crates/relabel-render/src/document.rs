@@ -896,7 +896,7 @@ impl PartialEq for Label {
             && *repeat == other.repeat
             && *data == other.data
             && *unknown == other.unknown
-            && self.strangers.live(self).eq(other.strangers.live(other))
+            && self.strangers.eq_live(self, &other.strangers, other)
     }
 }
 
@@ -966,13 +966,13 @@ impl Place {
     /// Whether the label still has this place to write. A tail set to `None`,
     /// a deleted element or a shape replaced by a stranger's takes its
     /// strangers with it.
-    fn holds(self, label: &Label) -> bool {
+    fn holds(self, label: &Label, ids: &std::collections::HashMap<ElementId, usize>) -> bool {
         match self {
             Place::AuthoredFor => label.meta.authored_for.is_some(),
             Place::Shape => matches!(label.media.shape, MediaShape::Known(_)),
             Place::Tail => label.media.tail.is_some(),
             Place::Fold => label.media.fold.is_some(),
-            Place::Frame(id) => label.index_of(id).is_some(),
+            Place::Frame(id) => ids.contains_key(&id),
             Place::Meta | Place::Media | Place::Dpmm | Place::Inset | Place::Canvas => true,
         }
     }
@@ -980,7 +980,12 @@ impl Place {
     /// This place's object in the plain serialiser's output for `label`. A
     /// zero inset and a rectangular shape are left out of that output, so one
     /// that carries a stranger is written in whole here.
-    fn object_in<'v>(self, label: &Label, v: &'v mut Value) -> Option<&'v mut Map<String, Value>> {
+    fn object_in<'v>(
+        self,
+        label: &Label,
+        ids: &std::collections::HashMap<ElementId, usize>,
+        v: &'v mut Value,
+    ) -> Option<&'v mut Map<String, Value>> {
         let found = match self {
             Place::Meta => v.get_mut("meta"),
             Place::AuthoredFor => v.get_mut("meta")?.get_mut("authored_for"),
@@ -1004,7 +1009,7 @@ impl Place {
             }
             Place::Frame(id) => v
                 .get_mut("elements")?
-                .get_mut(label.index_of(id)?)?
+                .get_mut(*ids.get(&id)?)?
                 .get_mut("frame"),
         };
         found?.as_object_mut()
@@ -1069,23 +1074,50 @@ impl Strangers {
         Strangers(found)
     }
 
+    fn has_frame_entries(&self) -> bool {
+        self.0.keys().any(|p| matches!(p, Place::Frame(_)))
+    }
+
     /// The strangers a save of `label` puts back, in the order it puts them.
     fn live<'a>(
         &'a self,
         label: &'a Label,
+        ids: &'a std::collections::HashMap<ElementId, usize>,
     ) -> impl Iterator<Item = (Place, &'a Map<String, Value>)> + 'a {
         self.0
             .iter()
-            .filter(|(place, _)| place.holds(label))
+            .filter(move |(place, _)| place.holds(label, ids))
             .map(|(place, keys)| (*place, keys))
+    }
+
+    fn eq_live(&self, a: &Label, other: &Strangers, b: &Label) -> bool {
+        if self.0.is_empty() && other.0.is_empty() {
+            return true;
+        }
+        let ids_a = if self.has_frame_entries() {
+            a.frame_index()
+        } else {
+            std::collections::HashMap::new()
+        };
+        let ids_b = if other.has_frame_entries() {
+            b.frame_index()
+        } else {
+            std::collections::HashMap::new()
+        };
+        self.live(a, &ids_a).eq(other.live(b, &ids_b))
     }
 
     /// Put the strangers back into the plain serialiser's output for `label`,
     /// after the keys its struct wrote and never over one of them.
-    fn graft(&self, label: &Label, v: &mut Value) {
-        for (place, keys) in self.live(label) {
+    fn graft(
+        &self,
+        label: &Label,
+        ids: &std::collections::HashMap<ElementId, usize>,
+        v: &mut Value,
+    ) {
+        for (place, keys) in self.live(label, ids) {
             // Every place that holds is in that output, or is made there.
-            let Some(object) = place.object_in(label, v) else {
+            let Some(object) = place.object_in(label, ids, v) else {
                 continue;
             };
             for (k, x) in keys {
@@ -1377,10 +1409,17 @@ impl Label {
     pub fn to_json(&self) -> Result<String, LoadError> {
         self.writable()?;
         let mut s = serde_json::to_string_pretty(self)?;
-        if self.strangers.live(self).next().is_some() {
-            let mut v: Value = serde_json::from_str(&s)?;
-            self.strangers.graft(self, &mut v);
-            s = serde_json::to_string_pretty(&v)?;
+        if !self.strangers.0.is_empty() {
+            let ids = if self.strangers.has_frame_entries() {
+                self.frame_index()
+            } else {
+                std::collections::HashMap::new()
+            };
+            if self.strangers.live(self, &ids).next().is_some() {
+                let mut v: Value = serde_json::from_str(&s)?;
+                self.strangers.graft(self, &ids, &mut v);
+                s = serde_json::to_string_pretty(&v)?;
+            }
         }
         s.push('\n');
         Ok(s)
@@ -1452,11 +1491,15 @@ impl Label {
         })
     }
 
-    /// Where the known element with this id sits in `elements`.
-    fn index_of(&self, id: ElementId) -> Option<usize> {
-        self.elements
-            .iter()
-            .position(|e| e.known().is_some_and(|e| e.common().id == id))
+    /// First position of each known element id in `elements`, for O(1) lookups.
+    fn frame_index(&self) -> std::collections::HashMap<ElementId, usize> {
+        let mut index = std::collections::HashMap::with_capacity(self.elements.len());
+        for (i, e) in self.elements.iter().enumerate() {
+            if let Some(el) = e.known() {
+                index.entry(el.common().id).or_insert(i);
+            }
+        }
+        index
     }
 }
 
@@ -1557,5 +1600,25 @@ mod tests {
                 "{other:?}"
             );
         }
+    }
+
+    #[test]
+    fn many_frame_strangers_round_trip_and_compare_in_linear_time() {
+        let mut elements = Vec::with_capacity(2000);
+        for id in 1..=2000u32 {
+            elements.push(format!(
+                r#"{{"type":"rect","id":{id},"frame":{{"feed":0,"head":0,"feed_len":10,"head_len":10,"future_k":{id}}}}}"#
+            ));
+        }
+        let json = format!(
+            r#"{{"format":"relabel-label","version":1,"media":{{"feed_tenths_mm":400,"head_tenths_mm":120}},"canvas":{{"feed":320,"head":96,"dpmm":{{"num":8,"den":1}}}},"elements":[{}]}}"#,
+            elements.join(",")
+        );
+        let label = Label::from_json(&json).unwrap();
+        assert_eq!(label, label.clone());
+        let saved = label.to_json().unwrap();
+        let reloaded = Label::from_json(&saved).unwrap();
+        assert_eq!(label, reloaded);
+        assert!(saved.contains("\"future_k\": 2000"));
     }
 }
