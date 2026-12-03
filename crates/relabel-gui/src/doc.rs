@@ -1440,7 +1440,11 @@ impl Doc {
         let Some(s) = self.shown_one(id) else {
             return Outcome::nothing();
         };
-        let (feed, head) = geom::to_document(&self.target, s.x + dx * step, s.y + dy * step);
+        let (feed, head) = geom::to_document(
+            &self.target,
+            s.x.saturating_add(dx.saturating_mul(step)),
+            s.y.saturating_add(dy.saturating_mul(step)),
+        );
         self.one_step(id, feed, head)
     }
 
@@ -4062,5 +4066,41 @@ mod tests {
         assert_eq!(a11y::parse_say(&say), Some((160, 0)));
         let say = doc.shown_one(1).expect("shown").say;
         assert!(!say.contains("no artwork"), "{say}");
+    }
+
+    #[test]
+    fn nudge_at_extreme_coordinates_saturates_without_overflow() {
+        let mut label = doc().label().clone();
+        if let ElementOrRaw::Known(Element::Rect(r)) = &mut label.elements[0] {
+            r.common.frame.feed = i32::MAX;
+            r.common.frame.head = i32::MIN;
+        } else {
+            panic!("expected first element to be rect");
+        }
+        let mut d = Doc::open(label, PrintDirection::Left).unwrap();
+        d.apply(Cmd::Nudge {
+            id: 1,
+            dx: 1,
+            dy: -1,
+            coarse: false,
+        });
+        assert_eq!(frame_of(&d, 1).feed, 319);
+        assert_eq!(frame_of(&d, 1).head, 1 - frame_of(&d, 1).head_len);
+
+        // Coarse nudge at extreme coordinates must also saturate cleanly.
+        let mut label2 = doc().label().clone();
+        if let ElementOrRaw::Known(Element::Rect(r)) = &mut label2.elements[0] {
+            r.common.frame.feed = i32::MAX - 2;
+            r.common.frame.head = i32::MIN + 2;
+        }
+        let mut d2 = Doc::open(label2, PrintDirection::Left).unwrap();
+        d2.apply(Cmd::Nudge {
+            id: 1,
+            dx: 1,
+            dy: -1,
+            coarse: true,
+        });
+        assert_eq!(frame_of(&d2, 1).feed, 319);
+        assert_eq!(frame_of(&d2, 1).head, 1 - frame_of(&d2, 1).head_len);
     }
 }
