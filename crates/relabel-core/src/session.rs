@@ -432,8 +432,19 @@ fn dispatch(f: Frame, pending: &mut Option<Pending>, events: &broadcast::Sender<
         return;
     }
 
-    // Packets the printer sends on its own schedule must never be mistaken for a
-    // reply, even when one happens to be outstanding.
+    // Match an explicit pending expectation first (e.g. 0x86 PrinterCheckLine
+    // waiting on 0xD3), then classify unprompted packets like 0xE0/0xD3 as
+    // events so they never satisfy an unrelated request.
+    let matched = pending
+        .as_ref()
+        .is_some_and(|p| id.satisfies(p.expect, p.info_subtype));
+    if matched {
+        if let Some(p) = pending.take() {
+            let _ = p.reply.send(Ok(f));
+        }
+        return;
+    }
+
     if id.is_unsolicited() {
         let ev = match id {
             ResponseId::PRINTER_PAGE_INDEX => parse::page_index(&f.data)
@@ -445,16 +456,6 @@ fn dispatch(f: Frame, pending: &mut Option<Pending>, events: &broadcast::Sender<
             _ => PrinterEvent::Other(f),
         };
         let _ = events.send(ev);
-        return;
-    }
-
-    let matched = pending
-        .as_ref()
-        .is_some_and(|p| id.satisfies(p.expect, p.info_subtype));
-    if matched {
-        if let Some(p) = pending.take() {
-            let _ = p.reply.send(Ok(f));
-        }
     } else {
         let _ = events.send(PrinterEvent::Other(f));
     }

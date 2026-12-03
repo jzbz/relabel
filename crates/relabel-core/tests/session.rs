@@ -234,3 +234,31 @@ async fn closing_after_the_link_dropped_still_returns() {
     // Closing twice is harmless: the task has gone, so the second returns at once.
     s.close().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn printer_check_line_request_receives_d3_reply_while_unsolicited_d3_stays_an_event() {
+    let (t, _h) = MockTransport::new(Box::new(|req: &Frame| match req.id {
+        0x86 => vec![Frame::new(0xD3, 200u16.to_be_bytes())],
+        0x03 => vec![
+            Frame::new(0xD3, 12u16.to_be_bytes()),
+            Frame::new(0x04, [0x01]),
+        ],
+        _ => vec![],
+    }));
+    let s = Session::start(Box::new(t));
+    let mut events = s.events();
+
+    // Explicit 0x86 request must receive its 0xD3 reply rather than timing out.
+    let reply = s
+        .request(payload::printer_check_line(200), T)
+        .await
+        .expect("0x86 PrinterCheckLine must match 0xD3 reply");
+    assert_eq!(reply.id, 0xD3);
+    assert_eq!(reply.data, 200u16.to_be_bytes());
+
+    // Unsolicited 0xD3 arriving during an unrelated 0x03 PageStart must still
+    // go to the event stream and never satisfy PageStart.
+    let page_reply = s.request(payload::page_start(), T).await.unwrap();
+    assert_eq!(page_reply.id, 0x04);
+    assert_eq!(events.recv().await.unwrap(), PrinterEvent::RowsReceived(12));
+}
