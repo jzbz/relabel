@@ -101,8 +101,47 @@ pub fn read_capped(path: &Path) -> Result<Vec<u8>, String> {
     if len > MAX_INPUT {
         return Err(ArtworkError::InputTooLarge { bytes: len }.to_string());
     }
-    let file = File::open(path).map_err(|e| unread(&e))?;
-    read_at_most(file, MAX_INPUT, len)
+    let (file, fd_len) = open_checked(path)?;
+    read_at_most(file, MAX_INPUT, fd_len)
+}
+
+/// Open `path` without blocking on a FIFO swapped in after `fs::metadata`, and
+/// re-check `is_file()` and `len <= MAX_INPUT` on the opened descriptor.
+fn open_checked(path: &Path) -> Result<(File, usize), String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+        )
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK (0o4000) prevents open(2) from blocking on a swapped FIFO;
+        // regular files ignore O_NONBLOCK.
+        opts.custom_flags(0o4000);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK on macOS (0x0004).
+        opts.custom_flags(0x0004);
+    }
+    let file = opts.open(path).map_err(|e| unread(&e))?;
+    let meta = file.metadata().map_err(|e| unread(&e))?;
+    if !meta.is_file() {
+        return Err("it is not a regular file".into());
+    }
+    let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+    if len > MAX_INPUT {
+        return Err(ArtworkError::InputTooLarge { bytes: len }.to_string());
+    }
+    Ok((file, len))
 }
 
 /// Read `r` to its end, or stop one byte past `cap` and refuse it: what is in
@@ -1013,5 +1052,28 @@ mod tests {
             Pin::new(&mut rx).poll(&mut cx),
             Poll::Ready(Err(NO_ANSWER.to_string()))
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn open_checked_rejects_fifo_and_device_without_blocking() {
+        assert_eq!(
+            open_checked(Path::new("/dev/zero")).map(|_| ()),
+            Err("it is not a regular file".into())
+        );
+        let dir = std::env::temp_dir().join(format!("relabel-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe.png");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo available on unix");
+        assert!(status.success());
+        assert_eq!(
+            open_checked(&fifo).map(|_| ()),
+            Err("it is not a regular file".into())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
