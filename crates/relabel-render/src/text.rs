@@ -392,24 +392,27 @@ impl TextEngine {
             .iter()
             .filter_map(|b| FontRef::new(b).ok())
             .collect();
-        let mut missing: Vec<char> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut first: Vec<char> = Vec::new();
         for c in text.chars() {
-            if c == '\n' || default_ignorable(c) || missing.contains(&c) {
+            if c == '\n' || default_ignorable(c) || seen.contains(&c) {
                 continue;
             }
             if c.is_control() || !fonts.iter().any(|f| f.charmap().map(c).is_some()) {
-                missing.push(c);
+                seen.insert(c);
+                if first.len() < 8 {
+                    first.push(c);
+                }
             }
         }
-        if missing.is_empty() {
+        if first.is_empty() {
             return Ok(());
         }
-        let shown: Vec<String> = missing
+        let shown: Vec<String> = first
             .iter()
-            .take(8)
             .map(|c| format!("{c:?} (U+{:04X})", u32::from(*c)))
             .collect();
-        let more = missing.len().saturating_sub(8);
+        let more = seen.len().saturating_sub(8);
         let tail = if more > 0 {
             format!(" and {more} more")
         } else {
@@ -569,7 +572,7 @@ impl TextEngine {
         if w > MAX_SIDE || h > MAX_SIDE || u64::from(w) * u64::from(h) > limit {
             return Err(TextError::FrameTooLarge { w, h });
         }
-        let text = normalise(text);
+        let text = normalise_capped(text, MAX_TEXT_CHARS + 1);
         let layout = self.layout(&text, style, w as f32)?;
         let mut clip = TextClip::default();
         let mut widest = 0.0f32;
@@ -659,13 +662,33 @@ impl TextEngine {
 /// Every line break to `\n`, which parley breaks on, and tabs to spaces, since
 /// there are no tab stops and a tab would otherwise draw as the missing-glyph
 /// box. A `\r\n` would otherwise lay out as two breaks.
-fn normalise(text: &str) -> String {
-    text.replace("\r\n", "\n")
-        .replace(
-            ['\r', '\u{0B}', '\u{0C}', '\u{85}', '\u{2028}', '\u{2029}'],
-            "\n",
-        )
-        .replace('\t', " ")
+///
+/// Stops after `max_chars` normalised characters so oversized text does not
+/// allocate three full copies of a multi-megabyte string before `layout`
+/// rejects it against `MAX_TEXT_CHARS`.
+fn normalise_capped(text: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max_chars.saturating_mul(4)));
+    let mut chars = text.chars().peekable();
+    let mut count = 0usize;
+    while let Some(c) = chars.next() {
+        if count >= max_chars {
+            break;
+        }
+        let mapped = match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                '\n'
+            }
+            '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}' => '\n',
+            '\t' => ' ',
+            other => other,
+        };
+        out.push(mapped);
+        count += 1;
+    }
+    out
 }
 
 fn check(text: &str, layout: &Layout<()>, family: &'static str) -> Result<(), TextError> {
@@ -737,5 +760,61 @@ impl OutlinePen for Pen<'_> {
     }
     fn close(&mut self) {
         self.b.close()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalise_capped_and_check_coverage_handle_large_inputs() {
+        // 10_000 CRLF pairs normalise to exactly MAX_TEXT_CHARS newlines and fit.
+        let crlf = "\r\n".repeat(MAX_TEXT_CHARS);
+        let norm = normalise_capped(&crlf, MAX_TEXT_CHARS + 1);
+        assert_eq!(norm.len(), MAX_TEXT_CHARS);
+        assert!(norm.bytes().all(|b| b == b'\n'));
+
+        // Oversized text stops at MAX_TEXT_CHARS + 1 chars without copying the rest.
+        let huge = "a\t\r\n".repeat(500_000);
+        let capped = normalise_capped(&huge, MAX_TEXT_CHARS + 1);
+        assert_eq!(capped.chars().count(), MAX_TEXT_CHARS + 1);
+
+        let mut engine = TextEngine::new().unwrap();
+        let style = TextStyle {
+            family: SANS,
+            weight: TextWeight::Regular,
+            ppem: 16.0,
+            line_height: 1.2,
+            align: TextAlign::Start,
+            raster: GlyphRaster::Smooth,
+        };
+
+        // 10_000 distinct unsupported CJK chars complete quickly and report the exact count.
+        let cjk: String = (0x4E00u32..0x4E00 + MAX_TEXT_CHARS as u32)
+            .filter_map(char::from_u32)
+            .collect();
+        let err = engine.layout(&cjk, &style, 100.0).unwrap_err();
+        match err {
+            TextError::MissingGlyphs { chars, .. } => {
+                assert!(chars.ends_with(" and 9992 more"), "{chars}");
+                assert!(chars.starts_with("'一' (U+4E00)"), "{chars}");
+            }
+            other => panic!("expected MissingGlyphs, got {other:?}"),
+        }
+
+        // Oversized input still preserves ppem error precedence when ppem is invalid.
+        let bad_ppem = TextStyle {
+            ppem: 0.0,
+            ..style.clone()
+        };
+        let err = engine
+            .render_local(&huge, &bad_ppem, 100, 100, 100_000)
+            .unwrap_err();
+        assert!(matches!(err, TextError::BadParam(m) if m.contains("text size")));
+        let err = engine
+            .render_local(&huge, &style, 100, 100, 100_000)
+            .unwrap_err();
+        assert!(matches!(err, TextError::BadParam(m) if m.contains("10000")));
     }
 }
