@@ -519,7 +519,9 @@ pub fn repeat_grey(grey: &GreyMap, t: &Target, plan: &RepeatPlan) -> GreyMap {
             (Ok(x), Ok(y)) => grey.at(x, y),
             _ => 255,
         };
-        out.px[(dy * w + dx) as usize] = v;
+        if let Some(p) = out.px.get_mut((dy * w + dx) as usize) {
+            *p = v;
+        }
     });
     out
 }

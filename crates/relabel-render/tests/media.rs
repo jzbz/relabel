@@ -870,3 +870,18 @@ fn zero_and_negative_frames_inside_repeated_panel_do_not_overlap() {
         "negative-length frame is not Keepout::Repeated (fails within(content) instead)"
     );
 }
+
+#[test]
+fn repeat_grey_does_not_panic_on_short_pixel_buffer() {
+    let l = label(&feed_fold(160, 2), "\"copy\"", "");
+    let plan = media::plan(&l).unwrap().unwrap();
+    let t = targets()[0];
+    let short = GreyMap {
+        w: 320,
+        h: 96,
+        px: vec![255; 10],
+        zone: vec![],
+    };
+    let out = media::repeat_grey(&short, &t, &plan);
+    assert_eq!(out.px.len(), 10);
+}
