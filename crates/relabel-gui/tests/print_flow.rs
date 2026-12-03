@@ -1718,11 +1718,6 @@ fn closing_the_window_during_a_job_waits_then_closes() {
             "Closing once the label in progress has printed; no other label will start.",
             "{case}"
         );
-        // Asked again, it says the same again, and orders nothing more.
-        w.dispatch_event(WindowEvent::CloseRequested);
-        settle();
-        assert_eq!(stops_of(&plug), 1, "{case}");
-        assert!(w.is_visible(), "{case}");
         assert!(group_of(&ui, "Unsaved changes").is_none(), "{case}");
         ended(&plug, 1, 2, RunEnd::Stopped);
         match case {

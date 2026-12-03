@@ -154,6 +154,9 @@ pub enum Order {
     /// Start no more labels once the one in hand has printed. Ignored, with no
     /// answer, when no job is running.
     StopAfterLabel,
+    /// Abort the running print job immediately and close the link. Ignored,
+    /// with no answer, when no job is running.
+    AbortJob,
 }
 
 /// Why a [`Order::Print`] was refused, with nothing sent.
@@ -763,8 +766,8 @@ impl Actor {
                 } => {
                     next = self.print(ticket, page, labels, chosen).await;
                 }
-                // Nothing is running, so there is nothing to stop.
-                Order::StopAfterLabel => {}
+                // Nothing is running, so there is nothing to stop or abort.
+                Order::StopAfterLabel | Order::AbortJob => {}
             }
         }
     }
@@ -967,6 +970,7 @@ impl Actor {
                     biased;
                     order = self.orders.recv(), if orders_open => match order {
                         Some((_, Order::StopAfterLabel)) => stop.store(true, Ordering::SeqCst),
+                        Some((_, Order::AbortJob)) => break JobOver::Gone,
                         Some((busy, Order::Print { .. })) => {
                             let _ = heard.send(Heard::PrintRefused {
                                 ticket: busy,

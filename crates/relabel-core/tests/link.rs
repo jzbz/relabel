@@ -1068,6 +1068,37 @@ async fn a_hung_write_does_not_hold_the_actor() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn abort_job_ends_a_hung_write_immediately_and_closes_the_link() {
+    let (link, mut events, _actor, mock) = connected(vec![MockDevice::d110_m()]).await;
+    link.send(
+        1,
+        Order::Print {
+            page: page(96),
+            labels: 3,
+            chosen: Chosen::default(),
+        },
+    )
+    .unwrap();
+    until(
+        &mut events,
+        "Sending 1",
+        is_news(RunNews::Sending { n: 1, of: 3 }),
+    )
+    .await;
+    mock.transport().unwrap().hang_writes();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let began = Instant::now();
+    link.send(1, Order::AbortJob).unwrap();
+    let (_, _, after) = until_ended(&mut events).await;
+    assert_eq!(after, LinkAfter::Gone);
+    assert!(
+        began.elapsed() <= CLOSE_WITHIN + Duration::from_millis(100),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
 /// A write that fails with the platform saying nothing: the link is taken to
 /// have gone, and is closed.
 #[tokio::test(start_paused = true)]

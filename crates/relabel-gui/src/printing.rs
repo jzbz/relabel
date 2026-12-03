@@ -899,12 +899,27 @@ impl Printing {
         .moving(Focus::Close)
     }
 
-    /// The window's close button while a job runs: the close is held until the
-    /// job ends, and no label starts after the one in hand. Pressed again, it
-    /// says the same again. With no job, nothing holds the close. The note names
-    /// no label, for `stop_after_label`'s reason.
+    /// The window's close button while a job runs: the first press holds the
+    /// close until the label in hand finishes and stops any further labels. A
+    /// second press while already waiting to close aborts the job immediately,
+    /// closes the link, and replays the window close so a stalled BLE print can
+    /// never trap the operator.
     fn window_closing(&mut self) -> PrintOutcome {
         let ticket = self.ticket;
+        let already_closing = matches!(&self.state, State::Printing { job, .. } if job.closing);
+        if already_closing {
+            self.ticket += 1;
+            self.generation += 1;
+            let note = "Print aborted; closing.".to_string();
+            self.state = State::Off {
+                last: Some(note.clone()),
+            };
+            return PrintOutcome {
+                order: Some((ticket, Order::AbortJob)),
+                replay_close: true,
+                ..PrintOutcome::said(note)
+            };
+        }
         let State::Printing { job, .. } = &mut self.state else {
             return PrintOutcome::quiet();
         };
@@ -3283,11 +3298,6 @@ mod tests {
         // The slot hid: nothing more can be stopped.
         assert_eq!(p.view().job_slot, None);
         assert_eq!(out.focus, Some(Focus::Close));
-        // Again: said again, and nothing ordered twice.
-        let again = p.apply(PrintCmd::WindowClosing);
-        assert_eq!(again.order, None);
-        assert_eq!(again.note.as_deref(), Some(says));
-        assert!(p.busy());
         let out = ended(&mut p, report(1, 3, RunEnd::Stopped), LinkAfter::Up);
         assert!(out.replay_close);
         assert!(!p.busy());
@@ -3295,6 +3305,18 @@ mod tests {
             out.note.as_deref(),
             Some("Stopped after label 1 of 3: 1 printed, 2 not printed.")
         );
+
+        // Pressing Close a second time while already waiting to close aborts
+        // the stalled job immediately and releases the close hold.
+        let mut p = printing(3);
+        news(&mut p, RunNews::Starting { n: 1, of: 3 });
+        let first = p.apply(PrintCmd::WindowClosing);
+        assert!(p.busy());
+        assert!(!first.replay_close);
+        let second = p.apply(PrintCmd::WindowClosing);
+        assert_eq!(second.order, Some((1, Order::AbortJob)));
+        assert!(second.replay_close);
+        assert!(!p.busy());
 
         // With no job, nothing is held.
         let mut p = connected();
