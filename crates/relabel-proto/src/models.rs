@@ -300,20 +300,23 @@ pub fn px_to_mm(px: u16, dpi: u16) -> f32 {
     f32::from(px) / dpmm
 }
 
-/// Round a printhead-axis dimension down to a whole number of bytes, refusing
-/// anything wider than the head.
+/// Round a printhead-axis dimension down to a whole number of bytes, clamping
+/// to `head_px` when known (`head_px != 0`), and refusing widths that round to
+/// zero.
 pub fn fit_to_head(px: u16, head_px: u16) -> Result<u16, ProtoError> {
-    if px == 0 {
+    let rounded = px - (px % 8);
+    let clamped = if head_px != 0 && rounded > head_px {
+        head_px - (head_px % 8)
+    } else {
+        rounded
+    };
+    if clamped == 0 {
         return Err(ProtoError::InvalidValue {
             what: "printhead-axis width of zero",
             value: 0,
         });
     }
-    let rounded = px - (px % 8);
-    if head_px != 0 && rounded > head_px {
-        return Ok(head_px - (head_px % 8));
-    }
-    Ok(rounded)
+    Ok(clamped)
 }
 
 #[cfg(test)]
@@ -444,5 +447,12 @@ mod tests {
         assert_eq!(fit_to_head(90, 96).unwrap(), 88, "rounded down to a byte");
         // An unknown head does not clamp, it only rounds.
         assert_eq!(fit_to_head(1000, 0).unwrap(), 1000);
+    }
+
+    #[test]
+    fn fit_to_head_rejects_widths_that_round_to_zero() {
+        assert!(fit_to_head(0, 96).is_err());
+        assert!(fit_to_head(7, 96).is_err());
+        assert!(fit_to_head(16, 7).is_err());
     }
 }
