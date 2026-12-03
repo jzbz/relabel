@@ -117,10 +117,16 @@ fn keep_axis(pos: i32, len: i32, canvas: i32) -> i32 {
 /// the tail, so this is asked first - the order `rasterise` uses, where off the
 /// canvas is a different sentence from on paper the label does not keep.
 pub fn inside_canvas(canvas: &RectDots, f: &RectDots) -> bool {
-    f.feed >= canvas.feed
-        && f.head >= canvas.head
-        && f.feed.saturating_add(f.feed_len) <= canvas.feed.saturating_add(canvas.feed_len)
-        && f.head.saturating_add(f.head_len) <= canvas.head.saturating_add(canvas.head_len)
+    f.feed_len >= 0
+        && f.head_len >= 0
+        && canvas.feed_len >= 0
+        && canvas.head_len >= 0
+        && i64::from(f.feed) >= i64::from(canvas.feed)
+        && i64::from(f.head) >= i64::from(canvas.head)
+        && i64::from(f.feed) + i64::from(f.feed_len)
+            <= i64::from(canvas.feed) + i64::from(canvas.feed_len)
+        && i64::from(f.head) + i64::from(f.head_len)
+            <= i64::from(canvas.head) + i64::from(canvas.head_len)
 }
 
 /// The most dots of pointer padding a frame is offered on any side.
@@ -1109,5 +1115,23 @@ mod tests {
         assert_eq!(len_reach(-30), (31, 65535));
         assert_eq!(len_reach(-70000), (70001, 70001));
         assert_eq!(len_reach(i32::MIN), (i32::MAX, i32::MAX));
+    }
+
+    #[test]
+    fn inside_canvas_rejects_negative_lengths_and_i32_overflow() {
+        let canvas = frame(0, 0, 320, 96);
+        assert!(
+            !inside_canvas(&canvas, &frame(10, 10, -20, 10)),
+            "negative feed_len must be outside canvas"
+        );
+        assert!(
+            !inside_canvas(&canvas, &frame(10, 10, 10, -20)),
+            "negative head_len must be outside canvas"
+        );
+        let huge_canvas = frame(10, 0, i32::MAX - 10, 96);
+        assert!(
+            !inside_canvas(&huge_canvas, &frame(100, 0, i32::MAX, 10)),
+            "overflowing feed + feed_len must not saturate equal to canvas end"
+        );
     }
 }
