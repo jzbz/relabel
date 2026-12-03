@@ -694,6 +694,9 @@ async fn run(
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 
+    // Subscribe before uploading rows so coalesced PageEnd + PageIndex frames
+    // and mid-upload 0xDB printer errors are queued instead of dropped.
+    let mut events = session.events();
     let budget = budget(t, pages.len());
     for page in pages {
         check_deadline(started, budget)?;
@@ -732,7 +735,7 @@ async fn run(
         refused(&r, "PageEnd")?;
     }
 
-    wait_for_pages(session, total, started, budget, opts, on_stage).await
+    wait_for_pages(session, &mut events, total, started, budget, opts, on_stage).await
 }
 
 /// The second discarded packet, sent after `PrintEnd`.
@@ -765,6 +768,7 @@ fn budget(t: &Timeouts, pages: usize) -> Duration {
 /// are handled by the same code.
 async fn wait_for_pages(
     session: &Session,
+    events: &mut tokio::sync::broadcast::Receiver<PrinterEvent>,
     total: u16,
     started: Instant,
     budget: Duration,
@@ -772,7 +776,6 @@ async fn wait_for_pages(
     on_stage: &mut impl FnMut(Stage),
 ) -> Result<(), JobError> {
     let t = &opts.timeouts;
-    let mut events = session.events();
     let mut last_page = 0u16;
 
     loop {

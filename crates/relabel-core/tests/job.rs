@@ -9,7 +9,8 @@ use relabel_core::job::{
 };
 use relabel_core::session::Session;
 use relabel_core::transport::mock::{
-    FakeCounts, FakePrinter, MockHandle, MockTransport, Responder, d110_m_out_of_labels_on_second,
+    FakeCounts, FakePrinter, Fragmentation, MockHandle, MockTransport, Responder,
+    d110_m_out_of_labels_on_second,
 };
 use relabel_core::{Identity, JobError, SessionError, handshake};
 use relabel_proto::payload::HeartbeatKind;
@@ -1280,4 +1281,43 @@ async fn print_saying_saturates_wire_page_index_overflow() {
         2,
         "PrintEnd must still be sent for both batches"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn wait_for_pages_catches_page_index_coalesced_with_page_end() {
+    let (t, _handle) = MockTransport::new(Box::new(|req: &Frame| {
+        use relabel_proto::{Expect, RequestId};
+        match req.id {
+            // Coalesce PageEnd ack with volunteered PageIndex(1) in one packet.
+            0xE3 => vec![Frame::new(0xE4, [0x01]), Frame::new(0xE0, [0x00, 0x01])],
+            // Volunteer-only printer: ignores PrintStatus polls.
+            0xA3 => vec![],
+            _ => match RequestId(req.id).expect() {
+                Expect::Nothing => vec![],
+                Expect::InfoSubtype => {
+                    let sub = req.data.first().copied().unwrap_or(0);
+                    vec![Frame::new(0x40u8.wrapping_add(sub), [0x01])]
+                }
+                Expect::Any(set) => vec![Frame::new(set[0].0, [0x01])],
+                Expect::One(r) => vec![Frame::new(r.0, [0x01])],
+            },
+        }
+    }));
+    let session = Session::start(Box::new(t.with_fragmentation(Fragmentation::Coalesced)));
+    let opts = PrintOptions {
+        timeouts: Timeouts {
+            job: Duration::from_secs(2),
+            status: Duration::from_millis(100),
+            poll_interval: Duration::from_millis(50),
+            ..Timeouts::default()
+        },
+        ..PrintOptions::default()
+    };
+    let mut seen = Vec::new();
+    print(&session, PrintFlow::V5, &[label()], &opts, |p| {
+        seen.push(p.page)
+    })
+    .await
+    .expect("coalesced PageIndex must complete job instead of timing out");
+    assert_eq!(seen, vec![1]);
 }
