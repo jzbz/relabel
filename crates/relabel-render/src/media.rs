@@ -748,7 +748,11 @@ fn within(f: &RectDots, b: &RectDots) -> bool {
 fn overlaps(f: &RectDots, b: &RectDots) -> bool {
     let (fx, fy) = (i64::from(f.feed), i64::from(f.head));
     let (bx, by) = (i64::from(b.feed), i64::from(b.head));
-    fx < bx + i64::from(b.feed_len)
+    f.feed_len > 0
+        && f.head_len > 0
+        && b.feed_len > 0
+        && b.head_len > 0
+        && fx < bx + i64::from(b.feed_len)
         && bx < fx + i64::from(f.feed_len)
         && fy < by + i64::from(b.head_len)
         && by < fy + i64::from(f.head_len)

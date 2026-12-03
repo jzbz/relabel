@@ -834,3 +834,39 @@ fn negative_frame_lengths_are_rejected_as_off_canvas_and_outside_bounds() {
         "negative frame length must not pass Outline::contains / media::within"
     );
 }
+
+#[test]
+fn zero_and_negative_frames_inside_repeated_panel_do_not_overlap() {
+    let l = label(&feed_fold(160, 2), "\"copy\"", "");
+    let b = Bounds::of(&l);
+    assert_eq!(
+        b.keepout(&RectDots {
+            feed: 200,
+            head: 20,
+            feed_len: 0,
+            head_len: 0,
+        }),
+        None,
+        "zero-sized frame inside overwritten panel must not report Keepout::Repeated"
+    );
+    assert_eq!(
+        b.keepout(&RectDots {
+            feed: 200,
+            head: 20,
+            feed_len: 0,
+            head_len: 10,
+        }),
+        None,
+        "zero-width frame inside overwritten panel must not report Keepout::Repeated"
+    );
+    assert_eq!(
+        b.keepout(&RectDots {
+            feed: 200,
+            head: 20,
+            feed_len: -10,
+            head_len: 10,
+        }),
+        Some(Keepout::Tail),
+        "negative-length frame is not Keepout::Repeated (fails within(content) instead)"
+    );
+}
