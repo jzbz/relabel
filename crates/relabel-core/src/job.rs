@@ -637,12 +637,17 @@ async fn one_job(
     let result = run(session, flow, pages, opts, total, started, on_stage).await;
 
     // Always, on every path. See the module note.
-    let _ = session
+    let end = session
         .request(payload::print_end(), opts.timeouts.print_end)
         .await;
     after_print_end(session, flow).await;
 
-    result
+    match (result, end) {
+        (Err(e), _) => Err(e),
+        (Ok(()), Ok(_)) => Ok(()),
+        (Ok(()), Err(e)) if !e.is_unsupported() => Err(e.into()),
+        (Ok(()), Err(_)) => Ok(()),
+    }
 }
 
 async fn run(

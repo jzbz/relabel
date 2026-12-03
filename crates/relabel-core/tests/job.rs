@@ -1321,3 +1321,24 @@ async fn wait_for_pages_catches_page_index_coalesced_with_page_end() {
     .expect("coalesced PageIndex must complete job instead of timing out");
     assert_eq!(seen, vec![1]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn print_end_transport_drop_is_not_swallowed() {
+    let (t, handle) = counting_printer();
+    let session = Session::start(Box::new(t));
+    let opts = PrintOptions::default();
+    let err = print(&session, PrintFlow::V5, &[label()], &opts, |p| {
+        if p.page >= p.total {
+            handle.disconnect();
+        }
+    })
+    .await
+    .expect_err("PrintEnd transport failure must not be swallowed");
+    assert!(
+        matches!(
+            err,
+            JobError::Session(SessionError::Transport(_) | SessionError::Ended)
+        ),
+        "expected transport/session error, got {err:?}"
+    );
+}
