@@ -214,12 +214,29 @@ pub fn width_dots(sym: Symbology, data: &str, module_dots: u16) -> Result<u32, B
     Ok(encode(sym, data)?.width_dots(module_dots))
 }
 
+/// Maximum payload length accepted by [`encode`]. Even dense Code 128C at two
+/// digits per 11 modules exceeds 22,000 dots at 2 dots/module past 2,048 chars.
+pub const MAX_BARCODE_CHARS: usize = 2_048;
+
 /// Turn data into modules, refusing anything that would not scan as typed.
 pub fn encode(sym: Symbology, data: &str) -> Result<Modules, BarcodeError> {
     use barcoders::sym::{code39::Code39, ean8::EAN8, ean13::EAN13, tf::TF};
 
     if data.is_empty() {
         return Err(BarcodeError::Empty);
+    }
+    if data.len() > MAX_BARCODE_CHARS
+        && data.chars().take(MAX_BARCODE_CHARS + 1).count() > MAX_BARCODE_CHARS
+    {
+        let expected = match sym {
+            Symbology::Code128 | Symbology::Itf | Symbology::Codabar => "at most 2048 characters",
+            _ => sym.expected(),
+        };
+        return Err(BarcodeError::Length {
+            sym: sym.label(),
+            expected,
+            got: data.chars().count(),
+        });
     }
     let fail = |e| from_barcoders(sym, data, e);
     let raw = match sym {
@@ -250,17 +267,17 @@ pub fn encode(sym: Symbology, data: &str) -> Result<Modules, BarcodeError> {
         Symbology::Ean13 => EAN13::new(data).map_err(fail)?.encode(),
         Symbology::Ean8 => EAN8::new(data).map_err(fail)?.encode(),
         Symbology::UpcA => {
-            if !data.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(BarcodeError::Character {
-                    sym: sym.label(),
-                    what: format!("{data:?}; UPC-A is digits only"),
-                });
-            }
             if !(11..=12).contains(&data.len()) {
                 return Err(BarcodeError::Length {
                     sym: sym.label(),
                     expected: sym.expected(),
-                    got: data.len(),
+                    got: data.chars().count(),
+                });
+            }
+            if !data.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(BarcodeError::Character {
+                    sym: sym.label(),
+                    what: format!("{}; UPC-A is digits only", preview_data(data)),
                 });
             }
             // A UPC-A is an EAN-13 with a leading zero, and the two check
@@ -319,13 +336,12 @@ pub fn check_retail(
 }
 
 fn check_codabar(data: &str) -> Result<(), BarcodeError> {
-    let guard = |c: &char| matches!(c, 'A'..='D');
-    let chars: Vec<char> = data.chars().collect();
-    let ok = chars.len() >= 2
-        && guard(&chars[0])
-        && guard(&chars[chars.len() - 1])
-        && !chars[1..chars.len() - 1].iter().any(guard);
-    if ok {
+    let guard = |c: char| matches!(c, 'A'..='D');
+    let mut chars = data.chars();
+    let (Some(first), Some(last)) = (chars.next(), chars.next_back()) else {
+        return Err(BarcodeError::CodabarGuards);
+    };
+    if guard(first) && guard(last) && !chars.any(guard) {
         Ok(())
     } else {
         Err(BarcodeError::CodabarGuards)
@@ -383,6 +399,14 @@ fn codabar(data: &str) -> Result<Vec<u8>, BarcodeError> {
     Ok(out)
 }
 
+fn preview_data(data: &str) -> String {
+    const MAX_PREVIEW_CHARS: usize = 64;
+    match data.char_indices().nth(MAX_PREVIEW_CHARS) {
+        Some((cut, _)) => format!("{:?}... ({} chars)", &data[..cut], data.chars().count()),
+        None => format!("{data:?}"),
+    }
+}
+
 fn from_barcoders(sym: Symbology, data: &str, e: barcoders::error::Error) -> BarcodeError {
     use barcoders::error::Error as E;
     match e {
@@ -397,7 +421,7 @@ fn from_barcoders(sym: Symbology, data: &str, e: barcoders::error::Error) -> Bar
         },
         E::Character | E::Generate => BarcodeError::Character {
             sym: sym.label(),
-            what: format!("{data:?}"),
+            what: preview_data(data),
         },
     }
 }
@@ -494,5 +518,37 @@ mod tests {
         assert_eq!(default_module_dots(PrintDirection::Left), 3);
         assert_eq!(default_module_dots(PrintDirection::Top), 2);
         assert!(default_module_dots(PrintDirection::Top) >= MIN_MODULE_DOTS);
+    }
+
+    #[test]
+    fn encode_caps_length_and_truncates_error_previews() {
+        let huge = "1".repeat(MAX_BARCODE_CHARS + 1);
+        for sym in [
+            Symbology::Code128,
+            Symbology::Itf,
+            Symbology::Codabar,
+            Symbology::UpcA,
+        ] {
+            assert!(
+                matches!(
+                    encode(sym, &huge),
+                    Err(BarcodeError::Length { got, .. }) if got == MAX_BARCODE_CHARS + 1
+                ),
+                "{sym:?}"
+            );
+        }
+        // Invalid Code 39 input under the cap truncates its error preview.
+        let bad = "!".repeat(200);
+        match encode(Symbology::Code39, &bad) {
+            Err(BarcodeError::Character { what, .. }) => {
+                assert!(what.len() < 120, "preview not truncated: {what}");
+                assert!(what.contains("200 chars"), "{what}");
+            }
+            other => panic!("expected Character error, got {other:?}"),
+        }
+        // Streaming Codabar guard check handles valid and invalid strings.
+        assert!(check_codabar("A1234B").is_ok());
+        assert!(check_codabar("A").is_err());
+        assert!(check_codabar("A12B3C").is_err());
     }
 }
