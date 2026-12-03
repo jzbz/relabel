@@ -1137,7 +1137,7 @@ pub enum LoadError {
     #[error(
         "this label needs a newer relabel: it is version {found}, this build reads {supported}"
     )]
-    TooNew { found: u32, supported: u32 },
+    TooNew { found: u64, supported: u32 },
     #[error("an element has no type tag")]
     UntypedElement,
     /// An element whose `type` this build *does* know, but which failed to
@@ -1248,7 +1248,7 @@ fn migrate(version: u32, raw: Value) -> Result<Value, LoadError> {
     match version {
         1 => Ok(raw),
         other => Err(LoadError::TooNew {
-            found: other,
+            found: u64::from(other),
             supported: FORMAT_VERSION,
         }),
     }
@@ -1329,7 +1329,7 @@ impl Label {
         }
         if version > u64::from(FORMAT_VERSION) {
             return Err(LoadError::TooNew {
-                found: version as u32,
+                found: version,
                 supported: FORMAT_VERSION,
             });
         }
@@ -1620,5 +1620,16 @@ mod tests {
         let reloaded = Label::from_json(&saved).unwrap();
         assert_eq!(label, reloaded);
         assert!(saved.contains("\"future_k\": 2000"));
+    }
+
+    #[test]
+    fn from_json_reports_large_future_version_without_u32_truncation() {
+        let err =
+            Label::from_json(r#"{"format":"relabel-label","version":4294967297}"#).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("version 4294967297"),
+            "expected untruncated version in TooNew message, got: {msg}"
+        );
     }
 }
