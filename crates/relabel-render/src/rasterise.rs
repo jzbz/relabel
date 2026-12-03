@@ -265,6 +265,9 @@ fn rect(feed: i32, head: i32, feed_len: i32, head_len: i32) -> RectDots {
 
 fn draw_rect(s: &mut Surface, t: &Target, e: &RectEl, zone: u8) {
     let f = rotated(&e.common.frame, e.common.rot);
+    if f.feed_len <= 0 || f.head_len <= 0 {
+        return;
+    }
     let ink = e.common.ink;
     if e.stroke_dots == 0 {
         blit(s, t, f, ink, zone);
@@ -278,7 +281,7 @@ fn draw_rect(s: &mut Surface, t: &Target, e: &RectEl, zone: u8) {
     blit(
         s,
         t,
-        rect(f.feed, f.head + f.head_len - w, f.feed_len, w),
+        rect(f.feed, f.head.saturating_add(f.head_len - w), f.feed_len, w),
         ink,
         zone,
     );
@@ -286,7 +289,7 @@ fn draw_rect(s: &mut Surface, t: &Target, e: &RectEl, zone: u8) {
     blit(
         s,
         t,
-        rect(f.feed + f.feed_len - w, f.head, w, f.head_len),
+        rect(f.feed.saturating_add(f.feed_len - w), f.head, w, f.head_len),
         ink,
         zone,
     );
@@ -743,5 +746,47 @@ fn zone_plan(label: &Label, page: Zone) -> (Vec<Zone>, Vec<u32>) {
         (zones, overridden)
     } else {
         (zones, Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::{Common, Element, ElementOrRaw, Label, RectDots, RectEl};
+    use crate::target::Dpmm;
+
+    #[test]
+    fn draw_rect_handles_overflowing_and_negative_stroked_frames() {
+        let target = Target::new(320, 96, 203).unwrap();
+        for frame in [
+            RectDots {
+                feed: i32::MAX - 5,
+                head: 0,
+                feed_len: 20,
+                head_len: 20,
+            },
+            RectDots {
+                feed: 0,
+                head: i32::MAX - 5,
+                feed_len: 20,
+                head_len: 20,
+            },
+            RectDots {
+                feed: 0,
+                head: 0,
+                feed_len: i32::MIN,
+                head_len: 20,
+            },
+        ] {
+            let mut label = Label::new(320, 96, Dpmm::DPI_203);
+            label.elements = vec![ElementOrRaw::Known(Element::Rect(RectEl {
+                common: Common::new(1, frame),
+                stroke_dots: 2,
+                radius_dots: 0,
+            }))];
+            let (grey, report) = rasterise(&label, &target).unwrap();
+            assert_eq!(report.off_canvas, vec![1]);
+            assert!(grey.px.iter().all(|&p| p == 255));
+        }
     }
 }
