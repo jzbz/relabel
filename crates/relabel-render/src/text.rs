@@ -87,6 +87,9 @@ pub const MAX_SIDE: u32 = 8191;
 /// The largest em size accepted, in dots: half a metre at 203 dpi, and far past
 /// any label. Beyond it the glyphs' own arithmetic stops being meaningful.
 pub const MAX_PPEM: f32 = 4096.0;
+/// The smallest line height accepted, as a multiple of the em size. Smaller
+/// values stack lines onto the same dot rows in tiny-skia.
+pub const MIN_LINE_HEIGHT: f32 = 0.5;
 /// The largest line height accepted, as a multiple of the em size.
 pub const MAX_LINE_HEIGHT: f32 = 100.0;
 /// The longest text accepted, in characters. Layout and outlining cost grows
@@ -295,11 +298,11 @@ impl TextEngine {
             ));
         }
         if !(style.line_height.is_finite()
-            && style.line_height > 0.0
+            && style.line_height >= MIN_LINE_HEIGHT
             && style.line_height <= MAX_LINE_HEIGHT)
         {
             return Err(TextError::BadParam(
-                "the line height must be a positive number no larger than 100",
+                "the line height must be between 0.5 and 100",
             ));
         }
         if !(width.is_finite() && width > 0.0) {
