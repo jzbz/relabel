@@ -131,6 +131,7 @@ pub fn qr(data: &str, ec: QrEc, version: Option<u8>) -> Result<(ModuleGrid, u8),
     };
     let bytes = data.as_bytes();
     let (code, chosen) = match version {
+        Some(v @ 1..=40) if bytes.len() > QR_MAX_BYTES => (Err(QrError::DataTooLong), v),
         Some(v @ 1..=40) => (qr_at(bytes, v, level), v),
         Some(v) => return Err(CodeError::BadVersion(v)),
         // Refused before the walk: data that fits no tuning at version 40
@@ -836,6 +837,16 @@ mod grid_tests {
         // Digits are the densest: 7089 fit, one more does not.
         assert_eq!(qr(&"1".repeat(QR_MAX_BYTES), QrEc::L, None).unwrap().1, 40);
         assert!(qr(&"1".repeat(QR_MAX_BYTES + 1), QrEc::L, None).is_err());
+        assert_eq!(
+            qr(&"1".repeat(1_000_000), QrEc::L, Some(1)),
+            Err(CodeError::TooMuchData(
+                "a version 1 QR code at level L".into()
+            ))
+        );
+        assert_eq!(
+            qr(&"1".repeat(1_000_000), QrEc::L, Some(41)),
+            Err(CodeError::BadVersion(41))
+        );
         assert_eq!(
             qr("RELABEL", QrEc::M, Some(0)),
             Err(CodeError::BadVersion(0))
