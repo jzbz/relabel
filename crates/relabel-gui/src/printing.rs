@@ -940,6 +940,9 @@ impl Printing {
         let state = std::mem::replace(&mut self.state, State::Broken);
         let (state, out) = match (state, h) {
             (State::Looking, Heard::Found { mut seen, .. }) => {
+                for s in &mut seen {
+                    s.name = clean_ble_name(&s.name);
+                }
                 // Stable, so the link's own order holds within each group.
                 seen.sort_by_key(|s| !s.heard);
                 match seen.len() {
@@ -982,7 +985,8 @@ impl Printing {
             (State::Opening { name } | State::Asking { name, .. }, Heard::Step { step, .. }) => {
                 (State::Asking { name, step }, PrintOutcome::quiet())
             }
-            (State::Opening { .. } | State::Asking { .. }, Heard::Ready { facts, .. }) => {
+            (State::Opening { .. } | State::Asking { .. }, Heard::Ready { mut facts, .. }) => {
+                facts.name = clean_ble_name(&facts.name);
                 self.generation += 1;
                 let note = ready_says(&facts);
                 // Return then closes the pane, and can never disconnect.
@@ -1374,6 +1378,50 @@ fn battery_says(percent: u8) -> String {
 
 /// The Printer line for a connected printer. A part that is not known is left
 /// out rather than said to be unknown.
+/// Strip control and Unicode BiDi override characters, collapse whitespace to
+/// single spaces, and cap length so an untrusted BLE advertised name cannot
+/// break layout or spoof status/screen-reader text.
+fn clean_ble_name(s: &str) -> String {
+    const MAX_CHARS: usize = 64;
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut prev_space = true;
+    for c in s.chars() {
+        if matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        ) {
+            continue;
+        }
+        if c.is_control() || c.is_whitespace() {
+            if !prev_space && count < MAX_CHARS {
+                out.push(' ');
+                count += 1;
+                prev_space = true;
+            }
+            continue;
+        }
+        if count >= MAX_CHARS {
+            break;
+        }
+        out.push(c);
+        count += 1;
+        prev_space = false;
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "(unnamed printer)".into()
+    } else {
+        out
+    }
+}
+
 fn printer_line(facts: &Facts) -> String {
     let id = facts
         .model_id
@@ -3844,5 +3892,38 @@ mod tests {
         );
         assert!(!p.busy());
         assert_eq!(p.view().job_slot, Some(JobSlot::Print));
+    }
+
+    #[test]
+    fn ble_names_are_sanitized_at_ingress() {
+        assert_eq!(clean_ble_name("D110_M-1234"), "D110_M-1234");
+        assert_eq!(
+            clean_ble_name("D110\n\n\r\t\u{202e}spoof\x07"),
+            "D110 spoof"
+        );
+        assert_eq!(clean_ble_name(&"A".repeat(200)).chars().count(), 64);
+        assert_eq!(clean_ble_name("\n\r\u{202e}"), "(unnamed printer)");
+
+        let mut p = Printing::new();
+        p.apply(PrintCmd::Connect);
+        let out = p.apply(PrintCmd::Heard(Heard::Found {
+            ticket: 1,
+            seen: vec![
+                Seen {
+                    key: DeviceKey(1),
+                    name: "D110\n\n\u{202e}evil".into(),
+                    heard: true,
+                },
+                Seen {
+                    key: DeviceKey(2),
+                    name: "B1\r\nsecond".into(),
+                    heard: true,
+                },
+            ],
+        }));
+        assert!(out.note.is_some());
+        let view = p.view();
+        assert_eq!(view.choices[0].0, "D110 evil");
+        assert_eq!(view.choices[1].0, "B1 second");
     }
 }
