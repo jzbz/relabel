@@ -257,12 +257,12 @@ impl Prepared {
 
     fn dry_run(&self) -> Result<()> {
         let spec = HeadSpec::new(self.target.head_axis(), self.target.direction);
-        let (mut frames, mut bytes) = (0u64, 0u64);
+        let (mut frames, mut bytes) = (0u128, 0u128);
         let mut preview = self.preview;
         for (r, n) in self.printing() {
             let page = self.page(r, &spec, std::mem::take(&mut preview))?;
-            frames += page.frames.len() as u64 * n;
-            bytes += page.wire_bytes() as u64 * n;
+            (frames, bytes) =
+                accumulate_wire(frames, bytes, page.frames.len(), page.wire_bytes(), n);
         }
         println!("{}; nothing refused.", self.counted());
         println!("{frames} frames and {bytes} bytes on the wire in all.");
@@ -436,9 +436,23 @@ pub fn parse_now(s: &str) -> Result<CivilTime> {
         .map_err(|e| anyhow!("--now {s:?}: {e}"))
 }
 
+fn accumulate_wire(
+    frames: u128,
+    bytes: u128,
+    page_frames: usize,
+    page_bytes: usize,
+    copies: u64,
+) -> (u128, u128) {
+    let n = u128::from(copies);
+    (
+        frames + (page_frames as u128) * n,
+        bytes + (page_bytes as u128) * n,
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_now;
+    use super::{accumulate_wire, parse_now};
     use relabel_render::datetime::CivilTime;
 
     #[test]
@@ -475,5 +489,17 @@ mod tests {
         ] {
             assert!(parse_now(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn accumulate_wire_handles_u64_crossing_totals() {
+        let copies = 10_000u64 * u64::from(u16::MAX);
+        let (mut frames, mut bytes) = (0u128, 0u128);
+        for _ in 0..1_700 {
+            (frames, bytes) = accumulate_wire(frames, bytes, 65_535, 17_000_000, copies);
+        }
+        assert!(bytes > u128::from(u64::MAX));
+        assert_eq!(frames, 1_700u128 * 65_535 * u128::from(copies));
+        assert_eq!(bytes, 1_700u128 * 17_000_000 * u128::from(copies));
     }
 }
