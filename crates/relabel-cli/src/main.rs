@@ -600,7 +600,13 @@ fn build_ruler(
 ) -> Result<relabel_proto::BitPlane> {
     let length_px =
         relabel_render::Dpmm::for_dpi(dpi).dots_from_tenths_mm(i32::from(length_mm) * 10);
-    let target = relabel_render::Target::for_label(head, length_px as u16, dpi, dir)?;
+    let length_px = u16::try_from(length_px).with_context(|| {
+        format!(
+            "ruler length {length_mm} mm at {dpi} dpi exceeds maximum {} dots",
+            u16::MAX
+        )
+    })?;
+    let target = relabel_render::Target::for_label(head, length_px, dpi, dir)?;
     let grey = relabel_render::calibration::ruler(&target, dir == PrintDirection::Left)?;
     Ok(grey.threshold(128))
 }
@@ -841,5 +847,14 @@ mod tests {
     fn hex_rejects_non_ascii_without_panicking() {
         assert!(parse_hex(&["€a".into()]).is_err());
         assert!(parse_hex(&["€€".into()]).is_err());
+    }
+
+    #[test]
+    fn build_ruler_refuses_lengths_that_overflow_u16() {
+        use super::build_ruler;
+        use relabel_proto::PrintDirection;
+        assert!(build_ruler(96, 8192, 203, PrintDirection::Left).is_err());
+        assert!(build_ruler(96, 8193, 203, PrintDirection::Left).is_err());
+        assert!(build_ruler(96, 5549, 300, PrintDirection::Left).is_err());
     }
 }
