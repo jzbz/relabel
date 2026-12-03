@@ -136,16 +136,18 @@ fn threshold_hint(imported: &Imported, dither: Dither, threshold: u8) -> Option<
 
 /// Render a plane as text, so a dry run shows what would be printed.
 pub fn preview(plane: &BitPlane, max_cols: u16) -> String {
-    let step = (plane.width() / max_cols.max(1)).max(1);
+    let w = usize::from(plane.width());
+    let h = usize::from(plane.height());
+    let step = (w / usize::from(max_cols.max(1))).max(1);
     let mut out = String::new();
-    let mut y = 0;
-    while y < plane.height() {
-        let mut x = 0;
-        while x < plane.width() {
+    let mut y = 0usize;
+    while y < h {
+        let mut x = 0usize;
+        while x < w {
             // Two rows per line of text, using half-block characters, so the
             // aspect ratio in a terminal is roughly square.
-            let top = plane.get(x, y);
-            let bottom = y + step < plane.height() && plane.get(x, y + step);
+            let top = plane.get(x as u16, y as u16);
+            let bottom = y + step < h && plane.get(x as u16, (y + step) as u16);
             out.push(match (top, bottom) {
                 (true, true) => '█',
                 (true, false) => '▀',
@@ -500,5 +502,16 @@ mod tests {
                 assert_ne!(a, b);
             }
         }
+    }
+
+    #[test]
+    fn preview_handles_max_u16_dimensions_without_overflow() {
+        let wide = BitPlane::new(u16::MAX, 1);
+        let out_wide = preview(&wide, 120);
+        assert_eq!(out_wide.lines().count(), 1);
+
+        let tall = BitPlane::new(1, u16::MAX);
+        let out_tall = preview(&tall, 120);
+        assert_eq!(out_tall.lines().count(), usize::from(u16::MAX).div_ceil(2));
     }
 }
