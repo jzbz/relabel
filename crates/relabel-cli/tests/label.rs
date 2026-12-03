@@ -203,7 +203,7 @@ fn print_of_no_copies_does_not_connect() {
 fn a_data_file_outside_the_labels_directory_is_refused() {
     let dir = scratch("a_data_file_outside_the_labels_directory_is_refused");
     std::fs::write(dir.join("rows.csv"), "sku,name\nA1,Widget\n").unwrap();
-    for path in ["../rows.csv", "/etc/passwd", "sub/../rows.csv"] {
+    for path in ["", "../rows.csv", "/etc/passwd", "sub/../rows.csv"] {
         let file = dir.join("escape.relabel");
         std::fs::write(
             &file,
@@ -278,4 +278,45 @@ fn a_file_without_end_is_refused() {
     let (code, out, err) = run(&["print", "/dev/zero", "--dry-run"]);
     assert_eq!(code, Some(1), "{out}{err}");
     assert!(err.contains("longer than"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_csv_escaping_label_dir_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let root = scratch("symlinked_csv_escaping_label_dir_is_refused");
+    let sub = root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let secret = root.join("secret.csv");
+    std::fs::write(&secret, "sku,name\nA1,Secret\n").unwrap();
+    let link = sub.join("rows.csv");
+    let _ = std::fs::remove_file(&link);
+    symlink(&secret, &link).unwrap();
+
+    let file = sub.join("escape.relabel");
+    std::fs::write(
+        &file,
+        r#"{ "format": "relabel-label", "version": 1,
+          "media": { "feed_tenths_mm": 400, "head_tenths_mm": 120 },
+          "canvas": { "feed": 320, "head": 96, "dpmm": { "num": 8, "den": 1 } },
+          "data": { "kind": "csv_file", "path": "rows.csv" },
+          "elements": [ { "type": "text", "id": 1,
+            "frame": { "feed": 8, "head": 8, "feed_len": 200, "head_len": 32 },
+            "text": "{name}", "family": "Noto Sans", "size": 20.0 } ] }"#,
+    )
+    .unwrap();
+    let (code, out, err) = run(&["label", file.to_str().unwrap(), "--check"]);
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(err.contains("not beside the label"), "{err}");
+
+    // Explicit --csv still allows following the symlink.
+    let (code, out, err) = run(&[
+        "label",
+        file.to_str().unwrap(),
+        "--check",
+        "--csv",
+        link.to_str().unwrap(),
+    ]);
+    assert_eq!(code, Some(0), "{out}{err}");
 }

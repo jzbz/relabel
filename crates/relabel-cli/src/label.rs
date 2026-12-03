@@ -169,13 +169,25 @@ fn read_rows(label: &Label, file: &Path, csv: Option<&Path>) -> Result<Option<Ro
 /// someone sent read a file of their choosing. `--csv` is the way to name a
 /// file anywhere.
 fn beside(label: &Path, path: &str) -> Result<PathBuf> {
-    if !Path::new(path)
-        .components()
-        .all(|c| matches!(c, Component::Normal(_)))
+    if path.is_empty()
+        || !Path::new(path)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
     {
         bail!("the label's data file {path:?} is not beside the label; --csv reads one elsewhere");
     }
-    Ok(label.parent().unwrap_or(Path::new("")).join(path))
+    let dir = match label.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let joined = dir.join(path);
+    if let (Ok(canon_dir), Ok(canon_csv)) =
+        (std::fs::canonicalize(dir), std::fs::canonicalize(&joined))
+        && !canon_csv.starts_with(&canon_dir)
+    {
+        bail!("the label's data file {path:?} is not beside the label; --csv reads one elsewhere");
+    }
+    Ok(joined)
 }
 
 /// A file, refused past `limit` bytes. The length is counted as the bytes
