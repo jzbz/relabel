@@ -17,7 +17,12 @@
 //! `break`), and one BLE client assumes one notification equals one packet.
 
 use crate::error::ProtoError;
-use crate::frame::{Frame, FrameShape, HEAD, MAX_FRAME, Probe, is_unparseable};
+use crate::frame::{
+    FIRMWARE_OVERHEAD, Frame, FrameShape, HEAD, MAX_FRAME, MAX_PAYLOAD, Probe, is_unparseable,
+};
+
+/// Largest frame any shape can carry: a 255-byte firmware frame (267 bytes).
+const MIN_LIMIT: usize = MAX_PAYLOAD + FIRMWARE_OVERHEAD;
 
 /// How much unparsed input to hold before discarding the oldest.
 ///
@@ -98,7 +103,7 @@ impl Accumulator {
             // of a read that holds exactly one reply.
             buf: Vec::with_capacity(MAX_FRAME),
             head: 0,
-            limit: limit.max(MAX_FRAME),
+            limit: limit.max(MIN_LIMIT),
             pending_drop: 0,
             pending_reason: None,
             pending_event: None,
@@ -446,6 +451,26 @@ mod tests {
                 },
                 Event::Frame(Frame::new(0x1A, [0x01])),
             ]
+        );
+    }
+
+    #[test]
+    fn with_limit_floor_fits_maximum_firmware_frame() {
+        // Maximum firmware frame: 255-byte payload + 12-byte firmware overhead = 267 bytes.
+        let mut fw = vec![0x55, 0x55, 0x9A, 0x00, 0x01, 255];
+        fw.extend_from_slice(&[0x42; 255]);
+        fw.extend_from_slice(&[0, 0, 0, 0]); // CRC-32
+        fw.extend_from_slice(&[0xAA, 0xAA]);
+        assert_eq!(fw.len(), 267);
+
+        let mut acc = Accumulator::with_limit(0);
+        acc.push(&fw);
+        assert_eq!(
+            frames(&mut acc),
+            vec![Event::SkippedFirmware {
+                id: 0x9A,
+                bytes: 267,
+            }]
         );
     }
 }
