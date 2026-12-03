@@ -112,6 +112,15 @@ impl RenderReport {
 /// for a different head is a decision for the caller to make explicitly, not
 /// something to do silently on the way to the printer.
 pub fn rasterise(label: &Label, target: &Target) -> Result<(GreyMap, RenderReport), RenderError> {
+    let mut engine = None;
+    rasterise_with_engine(label, target, &mut engine)
+}
+
+pub(crate) fn rasterise_with_engine(
+    label: &Label,
+    target: &Target,
+    engine: &mut Option<TextEngine>,
+) -> Result<(GreyMap, RenderReport), RenderError> {
     let mut surface = Surface::new(target)?;
     let mut report = RenderReport::default();
 
@@ -119,9 +128,6 @@ pub fn rasterise(label: &Label, target: &Target) -> Result<(GreyMap, RenderRepor
         report.unrecognised.push(kind.to_string());
     }
 
-    // Built on the first text element, and only then: a few microseconds, and
-    // no state outlives the render.
-    let mut engine: Option<TextEngine> = None;
     report.zone_shared = zone_plan(label, Zone::PAGE).1;
     // The media's own geometry, resolved once: the tail, the inset, the die-cut
     // and the panels a repeat overwrites. None of it draws anything.
@@ -172,7 +178,7 @@ pub fn rasterise(label: &Label, target: &Target) -> Result<(GreyMap, RenderRepor
                     report.failed.push((c.id, err.into()));
                 }
             }
-            Element::Text(e) => match draw_text(&mut surface, target, e, zone, &mut engine) {
+            Element::Text(e) => match draw_text(&mut surface, target, e, zone, engine) {
                 Ok(clip) if clip.is_clipped() => report.text_clipped.push((c.id, clip)),
                 Ok(_) => {}
                 Err(err) => report.failed.push((c.id, err.into())),

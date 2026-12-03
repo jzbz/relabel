@@ -23,7 +23,7 @@ use crate::datetime::CivilTime;
 use crate::document::{DmSize, Element, ElementId, ElementOrRaw, Label};
 use crate::error::RenderError;
 use crate::media::{self, GeometryFault, Keepout};
-use crate::rasterise::{Failure, rasterise};
+use crate::rasterise::{Failure, rasterise_with_engine};
 use crate::target::Target;
 use crate::template::{is_js_space, placeholders};
 use crate::text::TextClip;
@@ -514,13 +514,16 @@ pub fn preflight(
     }
 
     // 3. One render bound only to the clock, for everything no row can change.
+    // Reuse a single TextEngine across the static pass and all CSV rows so the
+    // embedded font collection is built at most once per preflight call.
+    let mut engine = None;
     match bind(label, &Bindings::clock_only(now)) {
         Err(e) => {
             raise(None, e.element(), IssueKind::Bind(e), Severity::Refuse);
             stop = true;
         }
         Ok(bound) => {
-            let (_, r) = rasterise(&bound, target)?;
+            let (_, r) = rasterise_with_engine(&bound, target, &mut engine)?;
             for id in r.off_canvas {
                 // The canvas would clip a symbol's bars, so it is refused;
                 // anything else is drawn as far as the edge.
@@ -608,7 +611,7 @@ pub fn preflight(
                     continue;
                 }
             };
-            let (_, report) = rasterise(&bound, target)?;
+            let (_, report) = rasterise_with_engine(&bound, target, &mut engine)?;
             for (id, f) in report.failed {
                 raise(Some(r), Some(id), IssueKind::Failed(f), Severity::Refuse);
             }
