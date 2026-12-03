@@ -292,9 +292,10 @@ pub fn prove(doc: &Doc, printer: Option<&Facts>, generation: u64) -> Proof {
             proof.stops.push(Stop::TakesRows {
                 file: f.path.clone(),
                 // relabel-cli `label.rs` `beside`, which refuses anything else.
-                beside: std::path::Path::new(&f.path)
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_))),
+                beside: !f.path.is_empty()
+                    && std::path::Path::new(&f.path)
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_))),
             });
         }
         Some(DataBinding::Unknown(_)) => proof.stops.push(Stop::LaterData),
@@ -1552,5 +1553,39 @@ mod tests {
         let refused = rows.iter().filter(|r| r.starts_with("Refused: ")).count();
         assert_eq!(refused, proof.count(Severity::Refuse), "{rows:?}");
         assert!(rows[MAX_ROWS - 1].starts_with("and "), "{rows:?}");
+    }
+
+    #[test]
+    fn empty_csv_path_is_not_beside_the_label() {
+        let mut label = reference_label();
+        label.data = Some(DataBinding::Known(KnownBinding::CsvFile(CsvFile {
+            path: String::new(),
+            delimiter: ',',
+            has_header: true,
+            unknown: serde_json::Map::new(),
+        })));
+        let proof = prove(&open(label.clone()), None, 0);
+        assert_eq!(
+            proof.stops,
+            vec![Stop::TakesRows {
+                file: String::new(),
+                beside: false,
+            }]
+        );
+
+        label.data = Some(DataBinding::Known(KnownBinding::CsvFile(CsvFile {
+            path: "rows.csv".into(),
+            delimiter: ',',
+            has_header: true,
+            unknown: serde_json::Map::new(),
+        })));
+        let proof = prove(&open(label), None, 0);
+        assert_eq!(
+            proof.stops,
+            vec![Stop::TakesRows {
+                file: "rows.csv".into(),
+                beside: true,
+            }]
+        );
     }
 }
