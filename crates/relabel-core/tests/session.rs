@@ -295,3 +295,28 @@ async fn hung_write_times_out_and_is_interruptible_by_close() {
     let res = write_task.await.unwrap();
     assert!(matches!(res, Err(SessionError::Ended)), "{res:?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn unsolicited_flood_cannot_starve_timeout_or_close() {
+    let (t, h) = MockTransport::new(Box::new(|_| vec![]));
+    let s = Session::start(Box::new(t));
+    // Flood the bounded reader channel far past capacity with unsolicited frames.
+    let spam = Frame::new(0xE0, [0x00, 0x01]);
+    for _ in 0..4096 {
+        h.inject(&spam);
+    }
+    let err = s
+        .request(payload::connect(), Duration::from_millis(100))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SessionError::Timeout { ms: 100, .. }),
+        "flood must not starve request timeout: {err:?}"
+    );
+    // Refill the channel and verify close() still completes without starvation.
+    for _ in 0..4096 {
+        h.inject(&spam);
+    }
+    s.close().await;
+    assert!(h.is_closed());
+}

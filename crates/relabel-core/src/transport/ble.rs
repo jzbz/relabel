@@ -244,7 +244,7 @@ pub struct BleTransport {
     peripheral: Peripheral,
     characteristic: Characteristic,
     write_type: WriteType,
-    reader: Option<mpsc::UnboundedReceiver<Vec<u8>>>,
+    reader: Option<mpsc::Receiver<Vec<u8>>>,
     max_write: usize,
     pace: Duration,
     /// The task moving notifications into `reader`.
@@ -292,16 +292,24 @@ impl BleTransport {
             .await
             .map_err(|e| TransportError::Connect(format!("subscribing: {e}")))?;
 
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(super::READER_CHANNEL_CAPACITY);
         let want = characteristic.uuid;
         let drain = tokio::spawn(async move {
             while let Some(n) = notifications.next().await {
                 if n.uuid != want {
                     continue;
                 }
-                if tx.send(n.value).is_err() {
-                    // The session is gone; nothing left to deliver to.
-                    break;
+                match tx.try_send(n.value) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        // Drop excess notifications under a flood instead of
+                        // growing heap memory without bound; the session's
+                        // accumulator reports any broken frame as Desync.
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        // The session is gone; nothing left to deliver to.
+                        break;
+                    }
                 }
             }
         });
@@ -429,7 +437,7 @@ impl Transport for BleTransport {
             .map_err(|e| TransportError::Write(e.to_string()))
     }
 
-    fn take_reader(&mut self) -> Option<mpsc::UnboundedReceiver<Vec<u8>>> {
+    fn take_reader(&mut self) -> Option<mpsc::Receiver<Vec<u8>>> {
         self.reader.take()
     }
 
@@ -446,14 +454,14 @@ impl Transport for BleTransport {
     }
 
     async fn close(&mut self) -> Result<(), TransportError> {
+        // Abort notification draining first so a flooding peer cannot keep
+        // pushing chunks while unsubscribe/disconnect is in flight.
+        self.drain.abort();
         let _ = self.peripheral.unsubscribe(&self.characteristic).await;
-        let disconnected = self
-            .peripheral
+        self.peripheral
             .disconnect()
             .await
-            .map_err(|e| TransportError::Write(e.to_string()));
-        self.drain.abort();
-        disconnected
+            .map_err(|e| TransportError::Write(e.to_string()))
     }
 }
 

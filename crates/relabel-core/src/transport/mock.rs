@@ -116,7 +116,7 @@ struct State {
 #[derive(Clone)]
 pub struct MockHandle {
     state: Arc<Mutex<State>>,
-    to_session: mpsc::UnboundedSender<Vec<u8>>,
+    to_session: mpsc::Sender<Vec<u8>>,
 }
 
 impl MockHandle {
@@ -143,7 +143,7 @@ impl MockHandle {
     /// Push a frame at the session that nothing asked for.
     pub fn inject(&self, frame: &Frame) {
         if let Ok(bytes) = frame.encode() {
-            let _ = self.to_session.send(bytes);
+            let _ = self.to_session.try_send(bytes);
         }
     }
 
@@ -161,8 +161,8 @@ impl MockHandle {
 }
 
 pub struct MockTransport {
-    to_session: mpsc::UnboundedSender<Vec<u8>>,
-    reader: Option<mpsc::UnboundedReceiver<Vec<u8>>>,
+    to_session: mpsc::Sender<Vec<u8>>,
+    reader: Option<mpsc::Receiver<Vec<u8>>>,
     acc: Accumulator,
     responder: Responder,
     state: Arc<Mutex<State>>,
@@ -173,7 +173,7 @@ pub struct MockTransport {
 
 impl MockTransport {
     pub fn new(responder: Responder) -> (MockTransport, MockHandle) {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(super::READER_CHANNEL_CAPACITY);
         let state = Arc::new(Mutex::new(State::default()));
         let handle = MockHandle {
             state: Arc::clone(&state),
@@ -225,18 +225,18 @@ impl MockTransport {
         }
         match self.fragmentation {
             Fragmentation::Coalesced => {
-                let _ = self.to_session.send(bytes);
+                let _ = self.to_session.try_send(bytes);
             }
             Fragmentation::Whole => {
                 for f in replies {
                     if let Ok(b) = f.encode() {
-                        let _ = self.to_session.send(b);
+                        let _ = self.to_session.try_send(b);
                     }
                 }
             }
             Fragmentation::Chunks(n) => {
                 for chunk in bytes.chunks(n.max(1)) {
-                    let _ = self.to_session.send(chunk.to_vec());
+                    let _ = self.to_session.try_send(chunk.to_vec());
                 }
             }
         }
@@ -275,7 +275,7 @@ impl Transport for MockTransport {
         Ok(())
     }
 
-    fn take_reader(&mut self) -> Option<mpsc::UnboundedReceiver<Vec<u8>>> {
+    fn take_reader(&mut self) -> Option<mpsc::Receiver<Vec<u8>>> {
         self.reader.take()
     }
 

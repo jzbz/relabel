@@ -12,6 +12,11 @@ use tokio::sync::mpsc;
 pub mod ble;
 pub mod mock;
 
+/// Bounded capacity for inbound transport notification channels. Excess
+/// notifications from a flooding peer are dropped at the transport boundary
+/// rather than growing heap memory without bound.
+pub const READER_CHANNEL_CAPACITY: usize = 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
     Ble,
@@ -34,7 +39,7 @@ pub trait Transport: Send {
     ///
     /// Callable once; subsequent calls return `None`. The session takes it at
     /// construction and owns it for the life of the connection.
-    fn take_reader(&mut self) -> Option<mpsc::UnboundedReceiver<Vec<u8>>>;
+    fn take_reader(&mut self) -> Option<mpsc::Receiver<Vec<u8>>>;
 
     /// Largest single write this link accepts.
     ///

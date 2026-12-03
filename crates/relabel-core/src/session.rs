@@ -382,7 +382,7 @@ struct Pending {
 
 async fn run(
     mut transport: Box<dyn Transport>,
-    mut reader: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut reader: mpsc::Receiver<Vec<u8>>,
     mut cmd: mpsc::Receiver<Command>,
     mut closing: watch::Receiver<bool>,
     events: broadcast::Sender<PrinterEvent>,
@@ -393,6 +393,25 @@ async fn run(
     let mut pending: Option<Pending> = None;
     let mut trace: VecDeque<TraceEntry> = VecDeque::with_capacity(TRACE_CAPACITY);
 
+    let feed = |chunk: &[u8],
+                acc: &mut Accumulator,
+                trace: &mut VecDeque<TraceEntry>,
+                pending: &mut Option<Pending>| {
+        acc.push(chunk);
+        while let Some(ev) = acc.pop() {
+            match ev {
+                Event::Frame(f) => {
+                    push_trace(trace, false, started, &f);
+                    dispatch(f, pending, &events);
+                }
+                Event::SkippedFirmware { .. } => {}
+                Event::Desync { bytes, reason } => {
+                    let _ = events.send(PrinterEvent::Desync { bytes, reason });
+                }
+            }
+        }
+    };
+
     loop {
         // `sleep_until` on a far-future instant when nothing is pending, so the
         // branch is always well formed and simply never fires.
@@ -401,11 +420,9 @@ async fn run(
             .map(|p| p.deadline)
             .unwrap_or_else(|| started + Duration::from_secs(86_400));
 
+        // Fair select (not `biased;`) so a continuous flood of inbound
+        // notifications cannot starve request timeouts or `Command::Close`.
         tokio::select! {
-            biased;
-
-            // Inbound bytes first: a reply that has already arrived should be
-            // delivered before a timeout that expires in the same tick.
             chunk = reader.recv() => {
                 let Some(chunk) = chunk else {
                     let _ = events.send(PrinterEvent::Disconnected);
@@ -414,22 +431,30 @@ async fn run(
                     }
                     return;
                 };
-                acc.push(&chunk);
-                while let Some(ev) = acc.pop() {
-                    match ev {
-                        Event::Frame(f) => {
-                            push_trace(&mut trace, false, started, &f);
-                            dispatch(f, &mut pending, &events);
-                        }
-                        Event::SkippedFirmware { .. } => {}
-                        Event::Desync { bytes, reason } => {
-                            let _ = events.send(PrinterEvent::Desync { bytes, reason });
-                        }
-                    }
-                }
+                feed(&chunk, &mut acc, &mut trace, &mut pending);
             }
 
             _ = tokio::time::sleep_until(deadline), if pending.is_some() => {
+                // Give a reply that arrived in the same tick first shot, while
+                // capping the drain so a flood cannot defer timeout forever.
+                for _ in 0..16 {
+                    match reader.try_recv() {
+                        Ok(chunk) => {
+                            feed(&chunk, &mut acc, &mut trace, &mut pending);
+                            if pending.is_none() {
+                                break;
+                            }
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            let _ = events.send(PrinterEvent::Disconnected);
+                            if let Some(p) = pending.take() {
+                                let _ = p.reply.send(Err(TransportError::Disconnected.into()));
+                            }
+                            return;
+                        }
+                    }
+                }
                 if let Some(p) = pending.take() {
                     let _ = p.reply.send(Err(SessionError::Timeout {
                         what: "a printer reply",
