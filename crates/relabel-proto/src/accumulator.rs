@@ -68,6 +68,9 @@ pub enum DesyncReason {
 #[derive(Debug)]
 pub struct Accumulator {
     buf: Vec<u8>,
+    /// Index of the first unread byte in `buf`. Advancing `head` keeps resync
+    /// O(1) per rejected byte instead of shifting the remaining buffer.
+    head: usize,
     limit: usize,
     /// Bytes dropped since the last `Desync` was emitted, so a run of garbage
     /// becomes one event rather than one per byte.
@@ -94,6 +97,7 @@ impl Accumulator {
             // One frame's worth up front covers the overwhelmingly common case
             // of a read that holds exactly one reply.
             buf: Vec::with_capacity(MAX_FRAME),
+            head: 0,
             limit: limit.max(MAX_FRAME),
             pending_drop: 0,
             pending_reason: None,
@@ -103,13 +107,14 @@ impl Accumulator {
 
     /// Bytes currently held but not yet forming a complete frame.
     pub fn buffered(&self) -> usize {
-        self.buf.len()
+        self.buf.len() - self.head
     }
 
     /// Discard everything held. Called on reconnect, so a half-frame from the
     /// previous session cannot corrupt the first frame of the new one.
     pub fn reset(&mut self) {
         self.buf.clear();
+        self.head = 0;
         self.pending_drop = 0;
         self.pending_reason = None;
         self.pending_event = None;
@@ -117,13 +122,44 @@ impl Accumulator {
 
     /// Add raw bytes from the transport.
     pub fn push(&mut self, bytes: &[u8]) {
-        self.buf.extend_from_slice(bytes);
-        if self.buf.len() > self.limit {
+        if bytes.len() >= self.limit {
+            // Drop everything currently buffered plus the prefix of `bytes`
+            // beyond `self.limit`, without ever extending `self.buf` past
+            // `self.limit`.
+            let excess = self.buffered() + (bytes.len() - self.limit);
+            self.buf.clear();
+            self.head = 0;
+            self.buf
+                .extend_from_slice(&bytes[bytes.len() - self.limit..]);
+            if excess > 0 {
+                self.note_drop(excess, DesyncReason::Overflow);
+            }
+            return;
+        }
+        let have = self.buffered();
+        if have + bytes.len() > self.limit {
             // Drop from the front: the newest bytes are the ones most likely to
             // form a usable frame. This is unreachable in normal operation.
-            let excess = self.buf.len() - self.limit;
-            self.buf.drain(..excess);
+            let excess = have + bytes.len() - self.limit;
+            self.consume(excess);
             self.note_drop(excess, DesyncReason::Overflow);
+        }
+        if self.head > 0 {
+            self.buf.drain(..self.head);
+            self.head = 0;
+        }
+        self.buf.extend_from_slice(bytes);
+    }
+
+    fn slice(&self) -> &[u8] {
+        &self.buf[self.head..]
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.head += n;
+        if self.head == self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
         }
     }
 
@@ -143,22 +179,23 @@ impl Accumulator {
         loop {
             // A run of dropped bytes is reported once, at the point the stream
             // resynchronises or runs out.
-            if self.buf.len() < 2 {
+            let rem = self.slice();
+            if rem.len() < 2 {
                 return self.flush_drop();
             }
-            if self.buf[0..2] != HEAD {
+            if rem[0..2] != HEAD {
                 self.resync(DesyncReason::NoHead);
                 continue;
             }
-            if self.buf.len() >= 3 && is_unparseable(self.buf[2]) {
-                let id = self.buf[2];
+            if rem.len() >= 3 && is_unparseable(rem[2]) {
+                let id = rem[2];
                 self.resync(DesyncReason::UnparseableOpcode(id));
                 continue;
             }
-            match FrameShape::probe(&self.buf) {
+            match FrameShape::probe(rem) {
                 Ok(Probe::NeedMore(_)) => return self.flush_drop(),
                 Ok(Probe::Frame { shape, total }) => {
-                    let ev = match Frame::decode(&self.buf[..total]) {
+                    let ev = match Frame::decode(&rem[..total]) {
                         Ok((frame, used)) => {
                             debug_assert_eq!(used, total);
                             match shape {
@@ -186,7 +223,7 @@ impl Accumulator {
                             continue;
                         }
                     };
-                    self.buf.drain(..total);
+                    self.consume(total);
                     // A pending drop run is reported before the good frame, so
                     // the log reads in the order the bytes arrived.
                     if let Some(drop) = self.flush_drop() {
@@ -205,7 +242,7 @@ impl Accumulator {
 
     /// Step over one byte and record why.
     fn resync(&mut self, reason: DesyncReason) {
-        self.buf.drain(..1);
+        self.consume(1);
         self.note_drop(1, reason);
     }
 
@@ -382,6 +419,33 @@ mod tests {
         assert_eq!(
             frames(&mut acc),
             vec![Event::Frame(Frame::new(0x1A, [0x01]))]
+        );
+    }
+
+    #[test]
+    fn push_does_not_overallocate_past_limit_and_resync_is_linear() {
+        let mut acc = Accumulator::with_limit(1024);
+        let mut blob = vec![0x00u8; 64 * 1024];
+        let good = Frame::new(0x1A, [0x01]).encode().unwrap();
+        let tail_start = blob.len() - good.len();
+        blob[tail_start..].copy_from_slice(&good);
+        acc.push(&blob);
+        assert!(
+            acc.buf.capacity() <= 2048,
+            "push must not allocate past limit: capacity={}",
+            acc.buf.capacity()
+        );
+        assert_eq!(acc.buffered(), 1024);
+        let got = frames(&mut acc);
+        assert_eq!(
+            got,
+            vec![
+                Event::Desync {
+                    bytes: blob.len() - good.len(),
+                    reason: DesyncReason::Overflow,
+                },
+                Event::Frame(Frame::new(0x1A, [0x01])),
+            ]
         );
     }
 }
