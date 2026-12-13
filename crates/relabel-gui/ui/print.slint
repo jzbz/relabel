@@ -189,14 +189,23 @@ component TypeSlot {
             Rectangle {
                 width: 14px;
                 height: 14px;
-                border-radius: 7px;
-                border-width: 1px;
-                border-color: Palette.foreground;
-                Rectangle {
+                Image {
+                    accessible-role: AccessibleRole.none;
+                    width: parent.width;
+                    height: parent.height;
+                    source: @image-url("icons/circle-ring.svg");
+                    image-fit: contain;
+                    colorize: Palette.foreground;
+                }
+                if root.checked: Image {
+                    accessible-role: AccessibleRole.none;
+                    x: 4px;
+                    y: 4px;
                     width: 6px;
                     height: 6px;
-                    border-radius: 3px;
-                    background: root.checked ? Palette.foreground : transparent;
+                    source: @image-url("icons/circle-fill.svg");
+                    image-fit: contain;
+                    colorize: Palette.foreground;
                 }
             }
         }
