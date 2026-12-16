@@ -208,9 +208,9 @@ pub mod print_start {
         Frame::new(RequestId::PRINT_START.0, pages.to_be_bytes())
     }
 
-    /// Seven bytes: pages, four reserved zeros, and the page colour. The B1
-    /// flow, which is also the safest fallback for an unknown model below
-    /// protocol version 5.
+    /// Seven bytes: pages, four reserved zeros, and the page colour. Used by
+    /// [`PrintFlow::V4`](crate::PrintFlow::V4) (the B1 flow), which is also the
+    /// safest fallback for an unknown model below protocol version 5.
     pub fn b1(pages: u16, color: PageColor) -> Frame {
         let p = pages.to_be_bytes();
         Frame::new(
@@ -219,7 +219,8 @@ pub mod print_start {
         )
     }
 
-    /// Nine bytes: the B1 form plus speed and a flag byte. The V4 flow.
+    /// Nine bytes: the B1 form plus speed and a flag byte. Used by
+    /// [`PrintFlow::V5`](crate::PrintFlow::V5).
     pub fn v4(pages: u16, color: PageColor, speed: u8, flag: u8) -> Frame {
         let p = pages.to_be_bytes();
         Frame::new(
@@ -229,7 +230,7 @@ pub mod print_start {
     }
 }
 
-/// `SetPageSize` has six documented forms.
+/// `SetPageSize` has six documented forms; five are built here.
 ///
 /// **Rows come first, then columns**, both big-endian - rows along the feed
 /// axis, columns across the printhead. Getting the order backwards produces a
@@ -250,7 +251,9 @@ pub mod set_page_size {
         Frame::new(RequestId::SET_PAGE_SIZE.0, d)
     }
 
-    /// Six bytes: rows, columns and the copy count. The B1 flow.
+    /// Six bytes: rows, columns and the copy count. Used by
+    /// [`PrintFlow::High`](crate::PrintFlow::High) and
+    /// [`PrintFlow::V4`](crate::PrintFlow::V4).
     pub fn rows_cols_copies(rows: u16, cols: u16, copies: u16) -> Frame {
         let mut d = Vec::with_capacity(6);
         d.extend_from_slice(&rows.to_be_bytes());
@@ -270,7 +273,7 @@ pub mod set_page_size {
         Frame::new(RequestId::SET_PAGE_SIZE.0, d)
     }
 
-    /// Thirteen bytes. The V4 flow.
+    /// Thirteen bytes. Used by [`PrintFlow::V5`](crate::PrintFlow::V5).
     pub fn v4(rows: u16, cols: u16, copies: u16, send_all: bool, part_height: u16) -> Frame {
         let mut d = Vec::with_capacity(13);
         d.extend_from_slice(&rows.to_be_bytes());

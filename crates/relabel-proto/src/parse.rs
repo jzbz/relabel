@@ -428,8 +428,8 @@ pub fn battery_percent(data: &[u8]) -> Option<u8> {
     let level = *data.first()?;
     Some(match level {
         0..=4 => level * 25,
-        // Some firmware appears to send a real percentage here. Passing an
-        // out-of-enum value through unchanged is better than clamping it to 100.
+        // Some firmware appears to send a real percentage here; clamp
+        // out-of-enum values to 100.
         other => other.min(100),
     })
 }

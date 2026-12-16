@@ -212,6 +212,11 @@ impl MockTransport {
         self
     }
 
+    pub fn with_pace(mut self, pace: Duration) -> Self {
+        self.pace = pace;
+        self
+    }
+
     fn emit(&self, replies: &[Frame]) {
         let mut bytes = Vec::new();
         for f in replies {

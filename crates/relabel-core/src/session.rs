@@ -396,13 +396,17 @@ async fn run(
     let feed = |chunk: &[u8],
                 acc: &mut Accumulator,
                 trace: &mut VecDeque<TraceEntry>,
-                pending: &mut Option<Pending>| {
+                pending: &mut Option<Pending>|
+     -> Option<PrinterErrorCode> {
+        let mut fault = None;
         acc.push(chunk);
         while let Some(ev) = acc.pop() {
             match ev {
                 Event::Frame(f) => {
                     push_trace(trace, false, started, &f);
-                    dispatch(f, pending, &events);
+                    if let Some(code) = dispatch(f, pending, &events) {
+                        fault.get_or_insert(code);
+                    }
                 }
                 Event::SkippedFirmware { .. } => {}
                 Event::Desync { bytes, reason } => {
@@ -410,6 +414,7 @@ async fn run(
                 }
             }
         }
+        fault
     };
 
     loop {
@@ -487,6 +492,35 @@ async fn run(
                     } => {
                         let mut res = Ok(());
                         for (i, w) in writes.iter().enumerate() {
+                            // Drain any inbound notifications between writes so
+                            // mid-upload 0xDB faults abort promptly and the
+                            // reader channel cannot back up during long uploads.
+                            for _ in 0..64 {
+                                match reader.try_recv() {
+                                    Ok(chunk) => {
+                                        if let Some(code) =
+                                            feed(&chunk, &mut acc, &mut trace, &mut pending)
+                                        {
+                                            res = Err(SessionError::Printer(code));
+                                            break;
+                                        }
+                                    }
+                                    Err(mpsc::error::TryRecvError::Empty) => break,
+                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                        let _ = events.send(PrinterEvent::Disconnected);
+                                        if let Some(p) = pending.take() {
+                                            let _ = p
+                                                .reply
+                                                .send(Err(TransportError::Disconnected.into()));
+                                        }
+                                        let _ = reply.send(Err(TransportError::Disconnected.into()));
+                                        return;
+                                    }
+                                }
+                            }
+                            if res.is_err() {
+                                break;
+                            }
                             let step_timeout = match deadline {
                                 Some(dl) => {
                                     let Some(rem) = dl.checked_duration_since(Instant::now())
@@ -509,12 +543,51 @@ async fn run(
                                 res = Err(e);
                                 break;
                             }
-                            if !pace.is_zero()
-                                && i + 1 < writes.len()
-                                && sleep_or_close(pace, &mut closing).await
-                            {
-                                res = Err(SessionError::Ended);
-                                break;
+                            if !pace.is_zero() && i + 1 < writes.len() {
+                                let sleep = tokio::time::sleep_until(Instant::now() + pace);
+                                tokio::pin!(sleep);
+                                loop {
+                                    if *closing.borrow() {
+                                        res = Err(SessionError::Ended);
+                                        break;
+                                    }
+                                    tokio::select! {
+                                        biased;
+                                        () = wait_closing(&mut closing) => {
+                                            res = Err(SessionError::Ended);
+                                            break;
+                                        }
+                                        () = &mut sleep => break,
+                                        chunk = reader.recv() => match chunk {
+                                            Some(chunk) => {
+                                                if let Some(code) = feed(
+                                                    &chunk,
+                                                    &mut acc,
+                                                    &mut trace,
+                                                    &mut pending,
+                                                ) {
+                                                    res = Err(SessionError::Printer(code));
+                                                    break;
+                                                }
+                                            }
+                                            None => {
+                                                let _ = events.send(PrinterEvent::Disconnected);
+                                                if let Some(p) = pending.take() {
+                                                    let _ = p.reply.send(Err(
+                                                        TransportError::Disconnected.into(),
+                                                    ));
+                                                }
+                                                let _ = reply.send(Err(
+                                                    TransportError::Disconnected.into(),
+                                                ));
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                                if res.is_err() {
+                                    break;
+                                }
                             }
                         }
                         let _ = reply.send(res);
@@ -556,7 +629,14 @@ async fn run(
 }
 
 /// Route one inbound frame: to the waiting request, or to the event channel.
-fn dispatch(f: Frame, pending: &mut Option<Pending>, events: &broadcast::Sender<PrinterEvent>) {
+///
+/// Returns `Some(code)` when an unsolicited `0xDB` (`PRINT_ERROR`) fault
+/// arrives with no pending request, so a bulk upload in progress can abort.
+fn dispatch(
+    f: Frame,
+    pending: &mut Option<Pending>,
+    events: &broadcast::Sender<PrinterEvent>,
+) -> Option<PrinterErrorCode> {
     let id = ResponseId(f.id);
 
     // Fault reports and "not supported" can arrive in place of any expected
@@ -570,10 +650,12 @@ fn dispatch(f: Frame, pending: &mut Option<Pending>, events: &broadcast::Sender<
         };
         if let Some(p) = pending.take() {
             let _ = p.reply.send(Err(err));
+            return None;
         } else if let SessionError::Printer(code) = err {
             let _ = events.send(PrinterEvent::Error(code));
+            return Some(code);
         }
-        return;
+        return None;
     }
 
     // Match an explicit pending expectation first (e.g. 0x86 PrinterCheckLine
@@ -586,7 +668,7 @@ fn dispatch(f: Frame, pending: &mut Option<Pending>, events: &broadcast::Sender<
         if let Some(p) = pending.take() {
             let _ = p.reply.send(Ok(f));
         }
-        return;
+        return None;
     }
 
     if id.is_unsolicited() {
@@ -603,6 +685,7 @@ fn dispatch(f: Frame, pending: &mut Option<Pending>, events: &broadcast::Sender<
     } else {
         let _ = events.send(PrinterEvent::Other(f));
     }
+    None
 }
 
 fn push_trace(trace: &mut VecDeque<TraceEntry>, outbound: bool, started: Instant, f: &Frame) {

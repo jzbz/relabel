@@ -153,18 +153,24 @@ impl Stop {
     /// The whole sentence, which is the verdict when this stop comes first.
     pub fn says(&self) -> String {
         match self {
-            Stop::TakesRows { file, beside: true } => format!(
-                "This label prints one label for each row of {file}, and the editor does not \
-                 print from rows: relabel-cli label prints it."
-            ),
+            Stop::TakesRows { file, beside: true } => {
+                let file = crate::choose::clean_display(file, 80);
+                format!(
+                    "This label prints one label for each row of {file}, and the editor does not \
+                     print from rows: relabel-cli label prints it."
+                )
+            }
             Stop::TakesRows {
                 file,
                 beside: false,
-            } => format!(
-                "This label prints one label for each row of {file}, which is not beside the \
-                 label, and the editor does not print from rows: relabel-cli label with --csv \
-                 naming that file prints it."
-            ),
+            } => {
+                let file = crate::choose::clean_display(file, 80);
+                format!(
+                    "This label prints one label for each row of {file}, which is not beside the \
+                     label, and the editor does not print from rows: relabel-cli label with --csv \
+                     naming that file prints it."
+                )
+            }
             Stop::LaterData => "This label's data was set up by a later version of relabel, so \
                                 the editor cannot show what it would print."
                 .into(),
@@ -187,10 +193,13 @@ impl Stop {
                 unknown,
             } => {
                 let lead = match (assumed, unknown) {
-                    (true, Some(made_for)) => format!(
-                        "This label was made for a {made_for}, which this build does not know, \
-                         and it"
-                    ),
+                    (true, Some(made_for)) => {
+                        let made_for = crate::choose::clean_display(made_for, 80);
+                        format!(
+                            "This label was made for a {made_for}, which this build does not \
+                             know, and it"
+                        )
+                    }
                     (true, None) => {
                         "This label does not say which printer it was made for, and it".into()
                     }
@@ -649,12 +658,14 @@ fn issue_row(i: &Issue) -> String {
         Severity::Warn => "Warning",
         Severity::Note => "Note",
     };
-    let place = match (i.element, i.name.is_empty()) {
-        (Some(e), false) => format!("element {e} \"{}\": ", i.name),
+    let clean_name = crate::choose::clean_display(&i.name, 80);
+    let place = match (i.element, clean_name.is_empty()) {
+        (Some(e), false) => format!("element {e} \"{clean_name}\": "),
         (Some(e), true) => format!("element {e}: "),
         (None, _) => String::new(),
     };
-    format!("{severity}: {place}{}", i.kind)
+    let detail = crate::choose::clean_display(&i.kind.to_string(), 256);
+    format!("{severity}: {place}{detail}")
 }
 
 #[cfg(test)]

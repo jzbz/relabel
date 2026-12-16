@@ -320,3 +320,29 @@ async fn unsolicited_flood_cannot_starve_timeout_or_close() {
     s.close().await;
     assert!(h.is_closed());
 }
+
+#[tokio::test(start_paused = true)]
+async fn mid_upload_printer_error_aborts_bulk_write_promptly() {
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = std::sync::Arc::clone(&seen);
+    let (t, h) = MockTransport::new(Box::new(move |req: &Frame| {
+        if req.id == 0x85 && count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
+            return vec![Frame::new(
+                relabel_proto::ResponseId::PRINT_ERROR.0,
+                [PrinterErrorCode::CoverOpen.as_byte()],
+            )];
+        }
+        vec![]
+    }));
+    let s = Session::start(Box::new(t.with_pace(Duration::from_millis(10))));
+    let rows: Vec<Frame> = (0..50)
+        .map(|i| Frame::new(0x85, [0, i, 1, 0, 0, 0, 0xFF]))
+        .collect();
+    let err = s.send_bulk(&rows).await.unwrap_err();
+    assert_eq!(err, SessionError::Printer(PrinterErrorCode::CoverOpen));
+    assert!(
+        h.received_ids().len() < 10,
+        "bulk write should abort promptly after 0xDB, sent {}",
+        h.received_ids().len()
+    );
+}

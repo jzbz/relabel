@@ -343,7 +343,7 @@ impl<H: FileHost> Files<H> {
                 Some(DataBinding::Known(KnownBinding::CsvFile(f)))
                     if Path::new(&f.path).is_relative() =>
                 {
-                    Some(f.path.clone())
+                    Some(crate::choose::clean_display(&f.path, 80))
                 }
                 _ => None,
             },

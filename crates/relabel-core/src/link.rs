@@ -172,6 +172,8 @@ pub enum PrintRefusal {
     WrongHead,
     /// The chosen density or label type is not one the printer's model takes.
     BadSetting(BadSetting),
+    /// A row frame is longer than the link can carry in a single write.
+    FrameTooLarge { frame: usize, max: usize },
 }
 
 /// Whether the link was still up when a job ended.
@@ -924,6 +926,16 @@ impl Actor {
         let head = live.identity.printhead_px();
         if head == 0 || printable(&live.identity).is_err() || page.cols > head {
             self.say(refuse(PrintRefusal::WrongHead));
+            return None;
+        }
+        let max = live.session.max_write();
+        if let Some(frame) = page
+            .frames
+            .iter()
+            .map(crate::session::wire_len)
+            .find(|&n| n > max)
+        {
+            self.say(refuse(PrintRefusal::FrameTooLarge { frame, max }));
             return None;
         }
 

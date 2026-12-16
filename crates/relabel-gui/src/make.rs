@@ -340,7 +340,10 @@ pub fn import_box(label: &Label, bounds: &Bounds, target: &Target) -> (Option<u3
     let [_, _, aw, ah] = area(label, bounds, target);
     let less = |len: i32| {
         let inner = if len > 2 * mm { len - 2 * mm } else { len };
-        u32::try_from(inner).ok().filter(|&v| v > 0)
+        u32::try_from(inner)
+            .ok()
+            .filter(|&v| v > 0)
+            .map(|v| v.min(relabel_render::text::MAX_SIDE))
     };
     (less(aw), less(ah))
 }
@@ -1409,5 +1412,15 @@ mod tests {
             note.starts_with("Image element 1 now knocks out ") && note.ends_with("%)"),
             "{note}"
         );
+    }
+
+    #[test]
+    fn import_box_clamps_to_max_side() {
+        let l = Label::new(20_000, 96, Dpmm::DPI_203);
+        let bounds = Bounds::of(&l);
+        let target = Target::for_label(96, 20_000, 203, PrintDirection::Left).unwrap();
+        let (w, h) = import_box(&l, &bounds, &target);
+        assert_eq!(w, Some(relabel_render::text::MAX_SIDE));
+        assert_eq!(h, Some(80));
     }
 }

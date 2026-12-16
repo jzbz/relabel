@@ -897,13 +897,26 @@ pub fn stepped(e: &Element, f: Field, by: i32) -> String {
     let by = i64::from(by);
     match f {
         Field::Feed | Field::Head => whole_step(&now, by, i64::from(i32::MIN), i64::from(i32::MAX)),
-        // From one dot to the longest a canvas is. The floor a negative origin
-        // raises is `Doc`'s to hold and to say, as a placement's clamp is.
-        Field::FeedLen | Field::HeadLen => whole_step(&now, by, 1, i64::from(geom::MAX_LEN)),
+        // Respect the origin's reachable floor as well as MAX_LEN so decrementing
+        // an out-of-range loaded length stays put rather than jumping upward.
+        Field::FeedLen | Field::HeadLen => {
+            let c = e.common();
+            let quarter = matches!(c.rot.quantised(), Rot::D90 | Rot::D270);
+            let along_feed = (f == Field::FeedLen) != quarter;
+            let (lo, hi) = geom::len_reach(if along_feed {
+                c.frame.feed
+            } else {
+                c.frame.head
+            });
+            whole_step(&now, by, i64::from(lo), i64::from(hi))
+        }
         // A quarter turn, unbounded: the document normalises any degree, so 270
         // and a quarter turn more is 0 rather than a refusal.
         Field::Rot => whole_step(&now, 90 * by, i64::MIN / 2, i64::MAX / 2),
-        Field::Size | Field::LineHeight => decimal_step(&now, by, f.range().2),
+        Field::Size | Field::LineHeight => {
+            let (_, max, step) = f.range();
+            decimal_step(&now, by, max, step)
+        }
         Field::ModuleDots | Field::BarDots | Field::StrokeDots | Field::ThicknessDots => {
             whole_step(&now, by, 0, i64::from(u16::MAX))
         }
@@ -1007,15 +1020,26 @@ fn decimal(f: Field, id: ElementId, text: &str) -> Result<f32, String> {
 }
 
 /// Step a decimal on the digits it is showing, so no binary fraction is ever
-/// added to it.
-fn decimal_step(now: &str, by: i64, step: f32) -> String {
+/// added to it, clamped inside `(0, max]` without moving against the key when
+/// the file already holds a value outside that range.
+fn decimal_step(now: &str, by: i64, max: f32, step: f32) -> String {
     let places = |s: &str| s.split_once('.').map_or(0, |(_, frac)| frac.len());
     let Ok(v) = now.trim().parse::<f64>() else {
         return now.to_string();
     };
+    if !v.is_finite() || v <= 0.0 {
+        return now.to_string();
+    }
     let d = places(now.trim()).max(places(&step.to_string())).min(9);
     let scale = 10f64.powi(d as i32);
-    let scaled = (v * scale).round() + (by as f64) * (f64::from(step) * scale).round();
+    let scaled_v = (v * scale).round();
+    let scaled_step = (f64::from(step) * scale).round();
+    let scaled_max = (f64::from(max) * scale).round();
+    let hi = scaled_v.max(scaled_max);
+    let mut scaled = (scaled_v + (by as f64) * scaled_step).min(hi);
+    if scaled <= 0.0 {
+        scaled = scaled_v.min(scaled_step).max(1.0);
+    }
     let mut s = format!("{:.*}", d, scaled / scale);
     if s.contains('.') {
         s.truncate(s.trim_end_matches('0').trim_end_matches('.').len());
@@ -2013,5 +2037,36 @@ mod tests {
         }
         assert_eq!(read(&e, Field::LineHeight), "2");
         assert!(matches!(&e, Element::Text(t) if t.line_height == 2.0));
+    }
+
+    #[test]
+    fn decimal_step_stays_within_positive_bounds_and_never_moves_against_key() {
+        let mut e = text_of(every_kind());
+        if let Element::Text(t) = &mut e {
+            t.size = 1.0;
+        }
+        assert_eq!(stepped(&e, Field::Size, -1), "1");
+        if let Element::Text(t) = &mut e {
+            t.size = 0.5;
+        }
+        assert_eq!(stepped(&e, Field::Size, -1), "0.5");
+        if let Element::Text(t) = &mut e {
+            t.size = text::MAX_PPEM;
+        }
+        assert_eq!(stepped(&e, Field::Size, 1), "4096");
+        if let Element::Text(t) = &mut e {
+            t.size = 5000.0;
+        }
+        assert_eq!(stepped(&e, Field::Size, 1), "5000");
+        assert_eq!(stepped(&e, Field::Size, -1), "4999");
+
+        if let Element::Text(t) = &mut e {
+            t.line_height = 0.1;
+        }
+        assert_eq!(stepped(&e, Field::LineHeight, -1), "0.1");
+        if let Element::Text(t) = &mut e {
+            t.line_height = text::MAX_LINE_HEIGHT;
+        }
+        assert_eq!(stepped(&e, Field::LineHeight, 1), "100");
     }
 }

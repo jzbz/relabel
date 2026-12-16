@@ -320,3 +320,24 @@ fn symlinked_csv_escaping_label_dir_is_refused() {
     ]);
     assert_eq!(code, Some(0), "{out}{err}");
 }
+
+#[test]
+fn cli_error_messages_sanitise_control_and_bidi_in_label_paths() {
+    let dir = scratch("cli_error_messages_sanitise_control_and_bidi_in_label_paths");
+    let file = dir.join("hostile.relabel");
+    std::fs::write(
+        &file,
+        r#"{ "format": "relabel-label", "version": 1,
+          "media": { "feed_tenths_mm": 400, "head_tenths_mm": 120 },
+          "canvas": { "feed": 320, "head": 96, "dpmm": { "num": 8, "den": 1 } },
+          "data": { "kind": "csv_file", "path": "missing\u001b[31m\u202e.csv" },
+          "elements": [] }"#,
+    )
+    .unwrap();
+    let (code, _out, err) = run(&["label", file.to_str().unwrap(), "--check"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        !err.contains('\x1b') && !err.contains('\u{202e}'),
+        "raw control or BiDi leaked to stderr: {err:?}"
+    );
+}

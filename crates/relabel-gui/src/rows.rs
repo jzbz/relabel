@@ -70,21 +70,39 @@ pub enum RowEdit {
 /// `Label::from_json` and the id allocator both hold to; any rows left over at the
 /// end are removed rather than trusted.
 pub fn row_edits(have: &[i32], want: &[i32]) -> Vec<RowEdit> {
+    use std::collections::{HashMap, HashSet};
+
     let mut edits = Vec::new();
-    let mut now: Vec<i32> = have.to_vec();
-    for i in (0..now.len()).rev() {
-        if !want.contains(&now[i]) {
-            now.remove(i);
+    let want_set: HashSet<i32> = want.iter().copied().collect();
+    for (i, id) in have.iter().enumerate().rev() {
+        if !want_set.contains(id) {
             edits.push(RowEdit::Remove(i));
         }
     }
+    let mut now: Vec<i32> = have
+        .iter()
+        .copied()
+        .filter(|id| want_set.contains(id))
+        .collect();
+    let mut rem: HashMap<i32, usize> = HashMap::with_capacity(now.len());
+    for &id in &now {
+        *rem.entry(id).or_default() += 1;
+    }
     for (k, id) in want.iter().enumerate() {
         if now.get(k) == Some(id) {
+            if let Some(c) = rem.get_mut(id) {
+                *c = c.saturating_sub(1);
+            }
             continue;
         }
-        if let Some(j) = now[k.min(now.len())..].iter().position(|n| n == id) {
+        if rem.get(id).copied().unwrap_or(0) > 0
+            && let Some(j) = now[k.min(now.len())..].iter().position(|n| n == id)
+        {
             now.remove(k + j);
             edits.push(RowEdit::Remove(k + j));
+            if let Some(c) = rem.get_mut(id) {
+                *c = c.saturating_sub(1);
+            }
         }
         now.insert(k, *id);
         edits.push(RowEdit::Insert(k));

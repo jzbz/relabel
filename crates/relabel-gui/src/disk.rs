@@ -65,6 +65,10 @@ pub enum SaveError {
     ReadOnly,
     #[error("it is a link that points nowhere")]
     DanglingLink,
+    /// Serialised output exceeds [`MAX_LABEL_BYTES`], which `read_label` would
+    /// refuse to load back; nothing was written.
+    #[error("it is {} MB, far larger than any label", (.0 + 500_000) / 1_000_000)]
+    TooLarge(u64),
     /// The label itself would not load back; nothing was written.
     #[error(transparent)]
     Label(#[from] LoadError),
@@ -131,6 +135,9 @@ fn open_nonblocking(path: &Path) -> io::Result<File> {
 /// is refused before a byte is written.
 pub fn save(path: &Path, label: &Label) -> Result<(), SaveError> {
     let text = label.to_json()?;
+    if text.len() as u64 > MAX_LABEL_BYTES {
+        return Err(SaveError::TooLarge(text.len() as u64));
+    }
     write_atomic(path, text.as_bytes())
 }
 
@@ -393,6 +400,18 @@ mod tests {
         assert!(status.success());
         assert!(matches!(read_label(&fifo), Err(ReadError::NotAFile)));
         assert!(matches!(read_label(&dir), Err(ReadError::NotAFile)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_refuses_label_exceeding_max_label_bytes() {
+        let dir = scratch_dir("oversized-save");
+        let target = dir.join("huge.relabel");
+        let mut label = Label::new(320, 96, relabel_render::target::Dpmm::DPI_203);
+        label.meta.title = "x".repeat((MAX_LABEL_BYTES as usize) + 1);
+        let err = save(&target, &label).unwrap_err();
+        assert!(matches!(err, SaveError::TooLarge(_)), "{err:?}");
+        assert!(!target.exists(), "nothing should be written on TooLarge");
         let _ = fs::remove_dir_all(&dir);
     }
 }

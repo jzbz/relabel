@@ -671,9 +671,13 @@ impl Filing {
     }
 
     fn reply(&mut self, r: Reply, now: &Now) -> FileOutcome {
-        let Wait::Question(intent) = std::mem::replace(&mut self.wait, Wait::Idle) else {
-            // A late answer to a question already gone.
+        if !matches!(self.wait, Wait::Question(_)) {
+            // A late answer to a question already gone; keep the current state
+            // intact rather than resetting an active dialog, pane, or write.
             return FileOutcome::quiet();
+        }
+        let Wait::Question(intent) = std::mem::replace(&mut self.wait, Wait::Idle) else {
+            unreachable!("matched as Wait::Question above");
         };
         match r {
             Reply::Cancel => FileOutcome::said(intent.undone()),
@@ -796,6 +800,7 @@ impl Filing {
             && self.path.as_deref().and_then(Path::parent) != folder
         {
             let folder = folder.map(file_name).unwrap_or_default();
+            let csv = crate::choose::clean_display(csv, 80);
             note.push_str(&format!(
                 "; its data file {csv} is now looked for in {folder}"
             ));
@@ -1071,7 +1076,11 @@ impl Filing {
 /// The window's title: the file's name, marked when there is unsaved work.
 pub fn title(name: Option<&str>, unsaved: bool) -> String {
     let mark = if unsaved { "*" } else { "" };
-    let name = name.unwrap_or("Untitled label");
+    let cleaned = name.map(|n| crate::choose::clean_display(n, 80));
+    let name = cleaned
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Untitled label");
     format!("{mark}{name} \u{2014} relabel")
 }
 
@@ -1102,10 +1111,10 @@ pub fn with_extension(p: PathBuf, exists: impl Fn(&Path) -> bool) -> Result<Path
 /// A path as it is shown: the file name only. Inside a sandbox the full path
 /// is a document-portal path that means nothing to the operator.
 fn file_name(p: &Path) -> String {
-    p.file_name()
-        .unwrap_or(p.as_os_str())
-        .to_string_lossy()
-        .into_owned()
+    crate::choose::clean_display(
+        &p.file_name().unwrap_or(p.as_os_str()).to_string_lossy(),
+        80,
+    )
 }
 
 /// A command refused because an element is held. Nothing is kept for the
@@ -2861,5 +2870,21 @@ mod tests {
             assert_eq!(f.wait, Wait::Idle);
             assert_eq!(f.importing, None);
         }
+    }
+
+    #[test]
+    fn stale_reply_preserves_active_wait_state() {
+        let mut f = at("/l/a.relabel");
+        let _ = want(&mut f, Want::Preview, &clean());
+        assert_eq!(f.wait, Wait::Previewing);
+        assert_eq!(
+            f.apply(FileCmd::Reply(Reply::Cancel), &clean()),
+            FileOutcome::quiet()
+        );
+        assert_eq!(
+            f.wait,
+            Wait::Previewing,
+            "stale reply must not wipe Wait::Previewing"
+        );
     }
 }

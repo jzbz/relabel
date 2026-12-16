@@ -28,7 +28,8 @@ pub fn say(
 ) -> String {
     let mut s = String::new();
     s.push_str(kind);
-    if !name.is_empty() {
+    let clean = crate::choose::clean_display(name, 80);
+    if !clean.is_empty() {
         s.push_str(" \u{2018}");
         // The two quote marks are the name's delimiters in this sentence, so a
         // name carrying one is spoken with a plain apostrophe in its place.
@@ -37,7 +38,7 @@ pub fn say(
         // meaning one thing to whatever else reads the sentence - a reader who
         // hears punctuation, or a second parser that cuts at the first quote.
         // Only the sentence changes: the file keeps the name as it was typed.
-        s.extend(name.chars().map(|c| match c {
+        s.extend(clean.chars().map(|c| match c {
             '\u{2018}' | '\u{2019}' => '\'',
             c => c,
         }));

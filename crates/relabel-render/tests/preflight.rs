@@ -562,3 +562,20 @@ fn a_hidden_element_that_cannot_bind_refuses_its_row() {
     );
     assert!(p.refused());
 }
+
+#[test]
+fn preflight_caps_issue_name_length() {
+    let mut l = variables();
+    if let Some(ElementOrRaw::Known(Element::Barcode(b))) = l.elements.get_mut(2) {
+        b.common.name = "n".repeat(10_000);
+    }
+    let rows = table(
+        &["sku", "name"],
+        &[&["THIS-SKU-IS-WAY-TOO-LONG-FOR-THE-LABEL-WIDTH", "A"]],
+    );
+    let p = preflight(&l, Some(&rows), &target(), n1()).unwrap();
+    assert!(p.refused());
+    for i in &p.issues {
+        assert!(i.name.chars().count() <= 256, "name len {}", i.name.len());
+    }
+}

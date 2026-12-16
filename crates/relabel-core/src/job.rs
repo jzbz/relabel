@@ -412,6 +412,17 @@ pub async fn print_labels(
             end: RunEnd::Done,
         };
     }
+    if let Err(error) = check_page_frames(session, std::slice::from_ref(page)) {
+        return RunReport {
+            printed: 0,
+            of,
+            end: RunEnd::Failed {
+                label: 1,
+                reached: Reached::Check,
+                error,
+            },
+        };
+    }
     let one = PrintOptions { copies: 1, ..*opts };
 
     on_news(RunNews::Checking);
@@ -529,6 +540,7 @@ pub async fn print_saying(
     if pages.is_empty() {
         return Ok(());
     }
+    check_page_frames(session, pages)?;
     let started = Instant::now();
 
     // Some printers print exactly one page whatever the copy count says, then
@@ -618,6 +630,36 @@ async fn accepted_step(
         }
     }
     Err(JobError::Refused { step })
+}
+
+/// Validate every page's row packet wire lengths against the protocol frame
+/// ceiling and the session's single-write limit before sending setup or
+/// `PrintStart` frames.
+fn check_page_frames(session: &Session, pages: &[EncodedPage]) -> Result<(), JobError> {
+    let max = session.max_write();
+    for page in pages {
+        for frame in &page.frames {
+            if frame.data.len() > relabel_proto::MAX_PAYLOAD {
+                return Err(
+                    crate::SessionError::from(relabel_proto::ProtoError::PayloadTooLong(
+                        frame.data.len(),
+                    ))
+                    .into(),
+                );
+            }
+            let len = crate::session::wire_len(frame);
+            if len > max {
+                return Err(
+                    crate::SessionError::from(crate::TransportError::FrameTooLarge {
+                        frame: len,
+                        max,
+                    })
+                    .into(),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One complete start-to-`PrintEnd` cycle.

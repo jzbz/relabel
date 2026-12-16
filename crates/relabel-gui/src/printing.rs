@@ -1402,44 +1402,16 @@ fn battery_says(percent: u8) -> String {
 /// single spaces, and cap length so an untrusted BLE advertised name cannot
 /// break layout or spoof status/screen-reader text.
 fn clean_ble_name(s: &str) -> String {
-    const MAX_CHARS: usize = 64;
-    let mut out = String::new();
-    let mut count = 0usize;
-    let mut prev_space = true;
-    for c in s.chars() {
-        if matches!(
-            c,
-            '\u{061C}'
-                | '\u{200E}'
-                | '\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-        ) {
-            continue;
-        }
-        if c.is_control() || c.is_whitespace() {
-            if !prev_space && count < MAX_CHARS {
-                out.push(' ');
-                count += 1;
-                prev_space = true;
-            }
-            continue;
-        }
-        if count >= MAX_CHARS {
-            break;
-        }
-        out.push(c);
-        count += 1;
-        prev_space = false;
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
+    let out = crate::choose::clean_display(s, 64);
     if out.is_empty() {
         "(unnamed printer)".into()
     } else {
         out
     }
+}
+
+fn clean_ble_detail(s: &str) -> String {
+    crate::choose::clean_display(s, 160)
 }
 
 fn printer_line(facts: &Facts) -> String {
@@ -1494,28 +1466,42 @@ pub fn failure_says(f: &Failure) -> String {
             }
         }
         Failure::ScanFailed(detail) => {
+            let detail = clean_ble_detail(detail);
             format!("Looking for printers failed. Bluetooth said: {detail}")
         }
         Failure::NotFound { name } => {
+            let name = clean_ble_name(name);
             format!("{name} is no longer in Bluetooth's list. Connect again to look for it.")
         }
-        Failure::TimedOut { name, secs } => format!(
-            "{name} did not answer within {}. Check that it is switched on, nearby, and not \
-             connected to another device.",
-            counted(*secs, "second", "seconds")
-        ),
+        Failure::TimedOut { name, secs } => {
+            let name = clean_ble_name(name);
+            format!(
+                "{name} did not answer within {}. Check that it is switched on, nearby, and not \
+                 connected to another device.",
+                counted(*secs, "second", "seconds")
+            )
+        }
         Failure::ConnectFailed { name, detail } => {
+            let name = clean_ble_name(name);
+            let detail = clean_ble_detail(detail);
             format!("Could not connect to {name}. Bluetooth said: {detail}")
         }
-        Failure::NoChannel { name } => format!(
-            "{name} has no channel relabel knows how to use, so it is not a printer relabel can \
-             talk to."
-        ),
-        Failure::Handshake { name, step } => format!(
-            "{name} stopped answering while relabel was {}. Connect again.",
-            step.says()
-        ),
+        Failure::NoChannel { name } => {
+            let name = clean_ble_name(name);
+            format!(
+                "{name} has no channel relabel knows how to use, so it is not a printer relabel \
+                 can talk to."
+            )
+        }
+        Failure::Handshake { name, step } => {
+            let name = clean_ble_name(name);
+            format!(
+                "{name} stopped answering while relabel was {}. Connect again.",
+                step.says()
+            )
+        }
         Failure::DroppedWhileConnecting { name } => {
+            let name = clean_ble_name(name);
             format!("The connection to {name} dropped while connecting. Connect again.")
         }
     }
@@ -1874,6 +1860,10 @@ fn refusal_says(name: &str, why: PrintRefusal) -> String {
         // Not expected: the pane offers only what the model takes, checked by
         // the same function the link uses.
         PrintRefusal::BadSetting(bad) => format!("Nothing printed: {bad}."),
+        PrintRefusal::FrameTooLarge { frame, max } => format!(
+            "Nothing printed: a row of this label needs {frame} bytes and this link carries at \
+             most {max}."
+        ),
     }
 }
 #[cfg(test)]
@@ -3981,5 +3971,13 @@ mod tests {
         let view = p.view();
         assert_eq!(view.choices[0].0, "D110 evil");
         assert_eq!(view.choices[1].0, "B1 second");
+
+        let msg = failure_says(&Failure::ConnectFailed {
+            name: "D110\n\u{202e}bad\x07".into(),
+            detail: "err\r\n\u{202e}detail\x1b[31m".into(),
+        });
+        assert!(!msg.contains('\n') && !msg.contains('\r') && !msg.contains('\u{202e}'));
+        assert!(!msg.contains('\x07') && !msg.contains('\x1b'));
+        assert!(msg.contains("D110 bad"), "{msg}");
     }
 }

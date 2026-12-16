@@ -99,11 +99,13 @@ pub fn start(path: Option<&Path>) -> Started {
         };
     };
     let whole = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let name = whole
-        .file_name()
-        .unwrap_or(whole.as_os_str())
-        .to_string_lossy()
-        .into_owned();
+    let name = choose::clean_display(
+        &whole
+            .file_name()
+            .unwrap_or(whole.as_os_str())
+            .to_string_lossy(),
+        80,
+    );
     let why = match disk::read_label(&whole) {
         Ok(label) => match Doc::open(label, relabel_proto::PrintDirection::Left) {
             Ok(doc) => {

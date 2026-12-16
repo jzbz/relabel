@@ -122,6 +122,20 @@ pub(crate) fn rasterise_with_engine(
     engine: &mut Option<TextEngine>,
 ) -> Result<(GreyMap, RenderReport), RenderError> {
     let mut surface = Surface::new(target)?;
+    let report = rasterise_into_surface(label, target, &mut surface, engine);
+    Ok((surface.finish(), report))
+}
+
+/// Draw `label` onto an existing cleared [`Surface`], returning only its report.
+///
+/// Used by preflight so a multi-row CSV reuses one pixmap and zone buffer
+/// instead of allocating and discarding a fresh surface and [`GreyMap`] per row.
+pub(crate) fn rasterise_into_surface(
+    label: &Label,
+    target: &Target,
+    surface: &mut Surface,
+    engine: &mut Option<TextEngine>,
+) -> RenderReport {
     let mut report = RenderReport::default();
 
     for kind in label.unrecognised() {
@@ -150,17 +164,17 @@ pub(crate) fn rasterise_with_engine(
             report.rotation_approximated.push(c.id);
         }
         match el {
-            Element::Rect(e) => draw_rect(&mut surface, target, e, zone),
-            Element::Line(e) => draw_line(&mut surface, target, e, zone),
+            Element::Rect(e) => draw_rect(surface, target, e, zone),
+            Element::Line(e) => draw_line(surface, target, e, zone),
             Element::Barcode(e) => {
-                if let Err(err) = draw_barcode(&mut surface, target, e, zone) {
+                if let Err(err) = draw_barcode(surface, target, e, zone) {
                     report.failed.push((c.id, err.into()));
                 }
             }
             Element::Qr(e) => {
                 let r = code2d::check_module(e.module_dots, e.out_of_spec)
                     .and_then(|()| code2d::qr(&e.data, e.ec, e.version))
-                    .and_then(|(g, _)| draw_grid(&mut surface, target, c, &g, e.module_dots, zone));
+                    .and_then(|(g, _)| draw_grid(surface, target, c, &g, e.module_dots, zone));
                 if let Err(err) = r {
                     report.failed.push((c.id, err.into()));
                 }
@@ -173,25 +187,25 @@ pub(crate) fn rasterise_with_engine(
                     |g: &ModuleGrid| grid_fits(&oriented(g, c.rot, target), &f, e.module_dots);
                 let r = code2d::check_module(e.module_dots, e.out_of_spec)
                     .and_then(|()| code2d::data_matrix(&e.data, &e.size, fits))
-                    .and_then(|(g, _)| draw_grid(&mut surface, target, c, &g, e.module_dots, zone));
+                    .and_then(|(g, _)| draw_grid(surface, target, c, &g, e.module_dots, zone));
                 if let Err(err) = r {
                     report.failed.push((c.id, err.into()));
                 }
             }
-            Element::Text(e) => match draw_text(&mut surface, target, e, zone, engine) {
+            Element::Text(e) => match draw_text(surface, target, e, zone, engine) {
                 Ok(clip) if clip.is_clipped() => report.text_clipped.push((c.id, clip)),
                 Ok(_) => {}
                 Err(err) => report.failed.push((c.id, err.into())),
             },
             Element::Image(e) => {
-                if let Err(err) = draw_image(&mut surface, target, e, zone, &mut report) {
+                if let Err(err) = draw_image(surface, target, e, zone, &mut report) {
                     report.failed.push((c.id, err.into()));
                 }
             }
         }
     }
 
-    Ok((surface.finish(), report))
+    report
 }
 
 /// Whether a frame lies entirely within the document's own canvas.
@@ -303,6 +317,9 @@ fn draw_rect(s: &mut Surface, t: &Target, e: &RectEl, zone: u8) {
 
 fn draw_line(s: &mut Surface, t: &Target, e: &LineEl, zone: u8) {
     let f = rotated(&e.common.frame, e.common.rot);
+    if f.feed_len < 0 || f.head_len < 0 || (f.feed_len == 0 && f.head_len == 0) {
+        return;
+    }
     let w = i32::from(e.thickness_dots).max(1);
     // Only axis-aligned rules in this step. Which axis is decided by the
     // longer side, so a frame describes the line without a separate direction.
@@ -793,6 +810,62 @@ mod tests {
             let (grey, report) = rasterise(&label, &target).unwrap();
             assert_eq!(report.off_canvas, vec![1]);
             assert!(grey.px.iter().all(|&p| p == 255));
+        }
+    }
+
+    #[test]
+    fn draw_line_ignores_negative_or_zero_zero_frames_and_keeps_zero_depth_rules() {
+        let target = Target::new(320, 96, 203).unwrap();
+        for frame in [
+            RectDots {
+                feed: 10,
+                head: 10,
+                feed_len: -10,
+                head_len: 20,
+            },
+            RectDots {
+                feed: 10,
+                head: 10,
+                feed_len: 20,
+                head_len: -10,
+            },
+            RectDots {
+                feed: 10,
+                head: 10,
+                feed_len: 0,
+                head_len: 0,
+            },
+        ] {
+            let mut label = Label::new(320, 96, Dpmm::DPI_203);
+            label.elements = vec![ElementOrRaw::Known(Element::Line(LineEl {
+                common: Common::new(1, frame),
+                thickness_dots: 2,
+            }))];
+            let (grey, _) = rasterise(&label, &target).unwrap();
+            assert!(grey.px.iter().all(|&p| p == 255), "{frame:?}");
+        }
+        // Legitimate zero-depth horizontal and vertical rules still draw.
+        for frame in [
+            RectDots {
+                feed: 10,
+                head: 10,
+                feed_len: 20,
+                head_len: 0,
+            },
+            RectDots {
+                feed: 10,
+                head: 10,
+                feed_len: 0,
+                head_len: 20,
+            },
+        ] {
+            let mut label = Label::new(320, 96, Dpmm::DPI_203);
+            label.elements = vec![ElementOrRaw::Known(Element::Line(LineEl {
+                common: Common::new(1, frame),
+                thickness_dots: 2,
+            }))];
+            let (grey, _) = rasterise(&label, &target).unwrap();
+            assert!(grey.px.contains(&0), "{frame:?}");
         }
     }
 }

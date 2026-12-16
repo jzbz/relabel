@@ -38,6 +38,10 @@ pub const FORMAT_TAG: &str = "relabel-label";
 /// Bumped only by a change that an older build could not read correctly.
 /// Additive fields do not bump it; they get a default instead.
 pub const FORMAT_VERSION: u32 = 1;
+/// Maximum number of elements a label may contain.
+pub const MAX_ELEMENTS: usize = 4_096;
+/// Maximum valid element id: fits in a non-negative `i32` for UI row handles.
+pub const MAX_ELEMENT_ID: ElementId = i32::MAX as u32;
 
 /// A rectangle in dots, feed axis first.
 ///
@@ -821,7 +825,10 @@ impl ElementOrRaw {
             ElementOrRaw::Known(e) => Some(e.kind()),
             // Untagged enums give unhelpful errors on genuinely corrupt input,
             // so an unknown element is required to at least look like one.
-            ElementOrRaw::Raw(v) => v.get("type").and_then(Value::as_str),
+            ElementOrRaw::Raw(v) => v
+                .get("type")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty()),
         }
     }
 
@@ -1163,6 +1170,15 @@ pub enum LoadError {
     /// Two elements claiming the same id.
     #[error("element id {0} appears more than once")]
     DuplicateId(ElementId),
+    /// An element id outside the non-negative `i32` range.
+    #[error("element id {0} exceeds the maximum supported id ({MAX_ELEMENT_ID})")]
+    IdOutOfRange(ElementId),
+    /// More elements than relabel will load or save.
+    #[error("the label has {count} elements; relabel supports at most {limit}")]
+    TooManyElements { count: usize, limit: usize },
+    /// A dot pitch that `from_json` would refuse (zero or out of range).
+    #[error("dot pitch {num}/{den} is not a usable ratio")]
+    BadPitch { num: u32, den: u32 },
     /// A float that would be written as `null` and fail to load back.
     #[error("element {id} has a {what} of {value}, which cannot be saved")]
     BadFloat {
@@ -1254,6 +1270,51 @@ fn migrate(version: u32, raw: Value) -> Result<Value, LoadError> {
     }
 }
 
+/// Strip C0/C1 control and Unicode BiDi formatting characters, collapse
+/// whitespace, and cap length so untrusted file text in error messages cannot
+/// spoof terminals or GUI status lines.
+fn sanitize_error_text(s: &str) -> String {
+    const MAX_CHARS: usize = 256;
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut prev_space = true;
+    let mut truncated = false;
+    for c in s.chars() {
+        if matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        ) {
+            continue;
+        }
+        if c.is_control() || c.is_whitespace() {
+            if !prev_space && count < MAX_CHARS {
+                out.push(' ');
+                count += 1;
+                prev_space = true;
+            }
+            continue;
+        }
+        if count >= MAX_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(c);
+        count += 1;
+        prev_space = false;
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
 /// Why a binding of a kind this build does not know cannot be carried along
 /// unread, if it cannot: it is a stranger's to keep only if it is an object
 /// naming a kind this build has never heard of. Checked on the way in and on
@@ -1263,12 +1324,12 @@ fn damaged_binding(v: &Value) -> Option<String> {
     match v.get("kind").and_then(Value::as_str) {
         None if !v.is_object() => Some("it is not an object".to_string()),
         None => Some("it has no kind".to_string()),
-        Some(k) if KNOWN_BINDING_KINDS.contains(&k) => {
-            Some(match serde_json::from_value::<KnownBinding>(v.clone()) {
+        Some(k) if KNOWN_BINDING_KINDS.contains(&k) => Some(sanitize_error_text(
+            &match serde_json::from_value::<KnownBinding>(v.clone()) {
                 Ok(_) => "it parses alone but not in place".to_string(),
                 Err(e) => e.to_string(),
-            })
-        }
+            },
+        )),
         Some(_) => None,
     }
 }
@@ -1315,7 +1376,7 @@ impl Label {
 
         match raw.get("format").and_then(Value::as_str) {
             Some(FORMAT_TAG) => {}
-            Some(other) => return Err(LoadError::NotALabel(other.to_string())),
+            Some(other) => return Err(LoadError::NotALabel(sanitize_error_text(other))),
             None => return Err(LoadError::NotALabel("(absent)".into())),
         }
         let version = raw
@@ -1333,12 +1394,26 @@ impl Label {
                 supported: FORMAT_VERSION,
             });
         }
+        if let Some(els) = raw.get("elements").and_then(Value::as_array)
+            && els.len() > MAX_ELEMENTS
+        {
+            return Err(LoadError::TooManyElements {
+                count: els.len(),
+                limit: MAX_ELEMENTS,
+            });
+        }
 
         let raw = migrate(version as u32, raw)?;
         // Before deserialising, which consumes the value and drops them.
         let strangers = Strangers::of(&raw);
         let mut label: Label = serde_json::from_value(raw)?;
         label.strangers = strangers;
+        if label.elements.len() > MAX_ELEMENTS {
+            return Err(LoadError::TooManyElements {
+                count: label.elements.len(),
+                limit: MAX_ELEMENTS,
+            });
+        }
         // An untagged enum will happily accept any object as `Raw`, so a
         // corrupt element would otherwise become a silent placeholder.
         if label.elements.iter().any(|e| e.kind().is_none()) {
@@ -1356,15 +1431,16 @@ impl Label {
             if !KNOWN_KINDS.contains(&kind) {
                 continue;
             }
-            let reason = match serde_json::from_value::<Element>(v.clone()) {
+            let reason = sanitize_error_text(&match serde_json::from_value::<Element>(v.clone()) {
                 Ok(_) => "it round-trips alone but not in place".to_string(),
                 Err(e) => e.to_string(),
-            };
+            });
             return Err(LoadError::MalformedElement {
-                id: v
-                    .get("id")
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| "?".into()),
+                id: sanitize_error_text(
+                    &v.get("id")
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "?".into()),
+                ),
                 kind: kind.to_string(),
                 reason,
             });
@@ -1377,11 +1453,16 @@ impl Label {
             return Err(LoadError::MalformedBinding { reason });
         }
         // Ids are the handle everything else uses - the report names elements
-        // by id, and an editor selects by it. Duplicates are silent chaos.
+        // by id, and an editor selects by it. Duplicates and out-of-range ids
+        // are refused at the boundary.
         let mut seen = std::collections::BTreeSet::new();
         for el in label.elements.iter().filter_map(ElementOrRaw::known) {
-            if !seen.insert(el.common().id) {
-                return Err(LoadError::DuplicateId(el.common().id));
+            let id = el.common().id;
+            if id > MAX_ELEMENT_ID {
+                return Err(LoadError::IdOutOfRange(id));
+            }
+            if !seen.insert(id) {
+                return Err(LoadError::DuplicateId(id));
             }
         }
         Ok(label)
@@ -1430,6 +1511,30 @@ impl Label {
     /// it opens a save dialog, and says so when a label that will not save
     /// is opened.
     pub fn writable(&self) -> Result<(), LoadError> {
+        if self.format != FORMAT_TAG {
+            return Err(LoadError::NotALabel(sanitize_error_text(&self.format)));
+        }
+        if self.version == 0 {
+            return Err(LoadError::BadVersion);
+        }
+        if self.version > FORMAT_VERSION {
+            return Err(LoadError::TooNew {
+                found: u64::from(self.version),
+                supported: FORMAT_VERSION,
+            });
+        }
+        if !self.canvas.dpmm.is_valid() {
+            return Err(LoadError::BadPitch {
+                num: self.canvas.dpmm.num,
+                den: self.canvas.dpmm.den,
+            });
+        }
+        if self.elements.len() > MAX_ELEMENTS {
+            return Err(LoadError::TooManyElements {
+                count: self.elements.len(),
+                limit: MAX_ELEMENTS,
+            });
+        }
         // A key in an escape-hatch map that collides with a real field emits
         // that key twice, and the reload fails on the duplicate. Not reachable
         // by deserialising - serde consumes known names first - but entirely
@@ -1451,28 +1556,88 @@ impl Label {
                 }
             }
         }
-        for el in self.elements.iter().filter_map(ElementOrRaw::known) {
-            let c = el.common();
-            for k in c.unknown.keys() {
-                if RESERVED_ELEMENT_KEYS.contains(&k.as_str())
-                    || el.own_keys().contains(&k.as_str())
-                {
-                    return Err(LoadError::ReservedKey(k.clone()));
-                }
-            }
-            if let Element::Text(t) = el {
-                for (what, v) in [("size", t.size), ("line_height", t.line_height)] {
-                    if !v.is_finite() || v <= 0.0 {
-                        return Err(LoadError::BadFloat {
-                            what,
-                            id: c.id,
-                            value: v,
+        let mut seen = std::collections::BTreeSet::new();
+        for el in &self.elements {
+            match el {
+                ElementOrRaw::Raw(v) => {
+                    let Some(kind) = v
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return Err(LoadError::UntypedElement);
+                    };
+                    if KNOWN_KINDS.contains(&kind) {
+                        let reason = sanitize_error_text(&match serde_json::from_value::<Element>(
+                            v.clone(),
+                        ) {
+                            Ok(_) => "it round-trips alone but not in place".to_string(),
+                            Err(e) => e.to_string(),
                         });
+                        return Err(LoadError::MalformedElement {
+                            id: sanitize_error_text(
+                                &v.get("id")
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| "?".into()),
+                            ),
+                            kind: kind.to_string(),
+                            reason,
+                        });
+                    }
+                }
+                ElementOrRaw::Known(el) => {
+                    let c = el.common();
+                    if c.id > MAX_ELEMENT_ID {
+                        return Err(LoadError::IdOutOfRange(c.id));
+                    }
+                    if !seen.insert(c.id) {
+                        return Err(LoadError::DuplicateId(c.id));
+                    }
+                    for k in c.unknown.keys() {
+                        if RESERVED_ELEMENT_KEYS.contains(&k.as_str())
+                            || el.own_keys().contains(&k.as_str())
+                        {
+                            return Err(LoadError::ReservedKey(k.clone()));
+                        }
+                    }
+                    if let Element::Text(t) = el {
+                        for (what, v) in [("size", t.size), ("line_height", t.line_height)] {
+                            if !v.is_finite() || v <= 0.0 {
+                                return Err(LoadError::BadFloat {
+                                    what,
+                                    id: c.id,
+                                    value: v,
+                                });
+                            }
+                        }
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Approximate byte size of preserved nested unknown fields (`strangers`),
+    /// for callers budgeting snapshot memory.
+    pub fn strangers_approx_bytes(&self) -> usize {
+        use std::fmt::Write;
+        struct Count(usize);
+        impl Write for Count {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                self.0 = self.0.saturating_add(s.len());
+                Ok(())
+            }
+        }
+        let mut total = 0usize;
+        for keys in self.strangers.0.values() {
+            total = total.saturating_add(32);
+            for (k, v) in keys {
+                let mut c = Count(0);
+                let _ = write!(&mut c, "{v}");
+                total = total.saturating_add(24 + k.len()).saturating_add(c.0);
+            }
+        }
+        total
     }
 
     /// Elements this build can actually draw, in z-order, skipping hidden ones.

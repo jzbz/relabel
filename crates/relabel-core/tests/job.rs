@@ -1342,3 +1342,34 @@ async fn print_end_transport_drop_is_not_swallowed() {
         "expected transport/session error, got {err:?}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn oversized_page_frame_is_refused_before_sending_any_command() {
+    let (t, handle) = counting_printer();
+    // Narrow MTU: fits PrintStart/SetDensity/SetLabelType (<= 16 bytes), too small for a row frame.
+    let session = Session::start(Box::new(t.with_max_write(16)));
+    let pages = one_page(96, 8, 96);
+    let err = print(
+        &session,
+        PrintFlow::Base,
+        &pages,
+        &PrintOptions::default(),
+        |_| {},
+    )
+    .await
+    .expect_err("oversized row frame must be refused upfront");
+    assert!(
+        matches!(
+            err,
+            JobError::Session(SessionError::Transport(
+                relabel_core::TransportError::FrameTooLarge { max: 16, .. }
+            ))
+        ),
+        "expected FrameTooLarge, got {err:?}"
+    );
+    assert!(
+        handle.received_ids().is_empty(),
+        "no setup, PrintStart, or PrintEnd frame should be sent: {:?}",
+        handle.received_ids()
+    );
+}

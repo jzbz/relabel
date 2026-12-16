@@ -371,3 +371,94 @@ fn nested_masks_respect_isolation_depth_limit() {
     assert!(import(&nested_masks(8), (96, 96), ImageFit::Contain).is_ok());
     assert_eq!(refusal(&nested_masks(9)), SvgRefusal::TooDeep(9));
 }
+
+#[test]
+fn plain_group_use_diamond_under_clip_path_exits_early() {
+    let mut defs = String::from(r#"<g id="g0"><rect width="9" height="9"/></g>"#);
+    for i in 1..=30 {
+        let prev = i - 1;
+        defs += &format!(r##"<g id="g{i}"><use href="#g{prev}"/><use href="#g{prev}"/></g>"##);
+    }
+    let svg = format!(
+        r##"<svg {NS} width="9" height="9"><defs>{defs}<clipPath id="c"><use href="#g30"/></clipPath></defs><rect width="9" height="9" clip-path="url(#c)"/></svg>"##
+    );
+    let began = std::time::Instant::now();
+    let r = refusal(&svg);
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(1),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(
+        matches!(r, SvgRefusal::TooManyGroups(_) | SvgRefusal::TooDeep(_)),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn duplicate_id_decoy_cannot_shadow_mask_dag() {
+    // Earlier decoy <rect id="m{i}"/> shares the id of each real <mask id="m{i}"/>.
+    let mut defs = String::from(
+        r#"<rect id="m0" width="1" height="1"/><mask id="m0"><rect width="9" height="9" fill="white"/></mask>"#,
+    );
+    for i in 1..=30 {
+        let prev = i - 1;
+        defs += &format!(
+            r#"<rect id="m{i}" width="1" height="1"/><mask id="m{i}"><g mask="url(#m{prev})"><rect width="9" height="9" fill="white"/></g><g mask="url(#m{prev})"><rect width="9" height="9" fill="white"/></g></mask>"#
+        );
+    }
+    let svg = format!(
+        r#"<svg {NS} width="9" height="9"><defs>{defs}</defs><g mask="url(#m30)"><rect width="9" height="9"/></g></svg>"#
+    );
+    let began = std::time::Instant::now();
+    let r = refusal(&svg);
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(1),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(
+        matches!(r, SvgRefusal::TooManyGroups(_) | SvgRefusal::TooDeep(_)),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn css_style_mask_dag_exits_early() {
+    let mut css = String::new();
+    let mut defs =
+        String::from(r#"<mask id="m0"><rect width="9" height="9" fill="white"/></mask>"#);
+    for i in 0..=30 {
+        css += &format!(".c{i} {{ mask: url(#m{i}); }} ");
+    }
+    for i in 1..=30 {
+        let prev = i - 1;
+        defs += &format!(
+            r#"<mask id="m{i}"><g class="c{prev}"><rect width="9" height="9" fill="white"/></g><g class="c{prev}"><rect width="9" height="9" fill="white"/></g></mask>"#
+        );
+    }
+    let svg = format!(
+        r#"<svg {NS} width="9" height="9"><style>{css}</style><defs>{defs}</defs><g class="c30"><rect width="9" height="9"/></g></svg>"#
+    );
+    let began = std::time::Instant::now();
+    let r = refusal(&svg);
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(1),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(
+        matches!(r, SvgRefusal::TooManyGroups(_) | SvgRefusal::TooDeep(_)),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn deeply_nested_xml_elements_are_refused_iteratively() {
+    let svg = format!(
+        r#"<svg {NS} width="9" height="9">{}<rect width="9" height="9"/>{}</svg>"#,
+        "<g>".repeat(1025),
+        "</g>".repeat(1025)
+    );
+    assert!(matches!(refusal(&svg), SvgRefusal::Xml(_)));
+}

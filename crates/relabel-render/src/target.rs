@@ -31,8 +31,8 @@ struct DpmmRaw {
 }
 
 /// No print head is anywhere near this many dots per millimetre; the bound
-/// exists to keep the conversions' `i64` intermediates in range.
-const MAX_PITCH: u32 = 100_000;
+/// exists to keep the conversions' `i128` intermediates well within range.
+pub const MAX_PITCH: u32 = 100_000;
 
 impl TryFrom<DpmmRaw> for Dpmm {
     type Error = String;
@@ -69,11 +69,17 @@ impl Dpmm {
         }
     }
 
+    /// Whether both ratio parts are within `1..=MAX_PITCH`, as deserialising
+    /// requires.
+    pub const fn is_valid(self) -> bool {
+        self.num >= 1 && self.den >= 1 && self.num <= MAX_PITCH && self.den <= MAX_PITCH
+    }
+
     /// Tenths of a millimetre to whole dots, rounding half away from zero.
     ///
     /// Tenths rather than millimetres because label dimensions are quoted in
     /// halves and tenths, and an integer input keeps the whole path exact.
-    /// `i64` intermediates: 3000 times a length in tenths overflows `i32` at
+    /// `i128` intermediates: 3000 times a length in tenths overflows `i32` at
     /// about 71 cm, which a continuous roll can exceed.
     pub fn dots_from_tenths_mm(self, tenths: i32) -> i32 {
         let n = i128::from(tenths) * i128::from(self.num);
@@ -287,10 +293,26 @@ mod tests {
     #[test]
     fn rounding_is_half_away_from_zero_in_both_directions() {
         let d = Dpmm::DPI_203;
-        // 0.0625 mm is exactly half a dot.
-        assert_eq!(d.dots_from_tenths_mm(1), 1, "0.1 mm rounds up to 1 dot");
+        assert_eq!(d.dots_from_tenths_mm(1), 1, "0.1 mm is 0.8 dots -> 1");
         assert_eq!(d.dots_from_tenths_mm(-1), -1);
         assert_eq!(d.dots_from_tenths_mm(0), 0);
+
+        // True exact .5 ties (both even and odd quotients, positive and negative)
+        // so half-to-even or floor rounding would fail.
+        let half = Dpmm { num: 5, den: 1 };
+        assert_eq!(half.dots_from_tenths_mm(1), 1, "0.5 -> 1");
+        assert_eq!(half.dots_from_tenths_mm(-1), -1, "-0.5 -> -1");
+        assert_eq!(half.dots_from_tenths_mm(3), 2, "1.5 -> 2");
+        assert_eq!(half.dots_from_tenths_mm(-3), -2, "-1.5 -> -2");
+        assert_eq!(half.dots_from_tenths_mm(5), 3, "2.5 -> 3");
+        assert_eq!(half.dots_from_tenths_mm(-5), -3, "-2.5 -> -3");
+
+        // Exact .5 ties in tenths_mm_from_dots at 203 dpi (8 dots/mm):
+        // 2 dots = 2.5 tenths, 6 dots = 7.5 tenths.
+        assert_eq!(d.tenths_mm_from_dots(2), 3, "2.5 -> 3");
+        assert_eq!(d.tenths_mm_from_dots(-2), -3, "-2.5 -> -3");
+        assert_eq!(d.tenths_mm_from_dots(6), 8, "7.5 -> 8");
+        assert_eq!(d.tenths_mm_from_dots(-6), -8, "-7.5 -> -8");
     }
 
     /// A long continuous roll must not overflow the intermediate.

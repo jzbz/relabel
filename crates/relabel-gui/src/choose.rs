@@ -95,11 +95,11 @@ pub fn face(ask: &Ask) -> Face {
     }
 }
 
-/// Strip control and Unicode BiDi formatting characters, collapse whitespace,
-/// and cap length so an untrusted `.relabel` element name cannot spoof or
-/// garble a native file dialog title.
-fn clean_title(s: &str) -> String {
-    const MAX_CHARS: usize = 80;
+/// Strip C0/C1 control and Unicode BiDi formatting characters, collapse
+/// whitespace, and cap length so untrusted strings from files, paths, or
+/// Bluetooth peers cannot spoof or garble dialogs, status lines, or
+/// screen-reader announcements.
+pub(crate) fn clean_display(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut count = 0usize;
     let mut prev_space = true;
@@ -115,14 +115,14 @@ fn clean_title(s: &str) -> String {
             continue;
         }
         if c.is_control() || c.is_whitespace() {
-            if !prev_space && count < MAX_CHARS {
+            if !prev_space && count < max_chars {
                 out.push(' ');
                 count += 1;
                 prev_space = true;
             }
             continue;
         }
-        if count >= MAX_CHARS {
+        if count >= max_chars {
             break;
         }
         out.push(c);
@@ -133,6 +133,11 @@ fn clean_title(s: &str) -> String {
         out.pop();
     }
     out
+}
+
+/// Sanitize a native file dialog title.
+fn clean_title(s: &str) -> String {
+    clean_display(s, 80)
 }
 
 /// What a file dialog answered.

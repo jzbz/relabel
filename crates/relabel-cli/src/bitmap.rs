@@ -58,10 +58,11 @@ pub fn load(
     threshold: u8,
     invert: bool,
 ) -> Result<BitPlane> {
+    let display_path = || crate::safe_terminal(&path.to_string_lossy());
     let bytes = crate::label::read_capped(path, artwork::MAX_INPUT as u64)
-        .with_context(|| format!("reading {}", path.display()))?;
+        .with_context(|| format!("reading {}", display_path()))?;
     load_bytes(&bytes, head_px, direction, dpmm, dither, threshold, invert)
-        .with_context(|| format!("importing {}", path.display()))
+        .with_context(|| format!("importing {}", display_path()))
 }
 
 /// [`load`], from bytes already in memory. `dpmm` gives an SVG's millimetres

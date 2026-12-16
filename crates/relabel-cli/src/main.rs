@@ -191,7 +191,24 @@ enum Cmd {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> std::process::ExitCode {
+    match run_cli().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Error: {}", safe_terminal(&err.to_string()));
+            let mut chain = err.chain().skip(1).peekable();
+            if chain.peek().is_some() {
+                eprintln!("\nCaused by:");
+                for cause in chain {
+                    eprintln!("    {}", safe_terminal(&cause.to_string()));
+                }
+            }
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     let t = Timeouts::default();
 

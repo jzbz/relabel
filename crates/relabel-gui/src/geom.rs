@@ -156,60 +156,117 @@ pub const CLEAR_MAX: i32 = 32;
 /// - one off a corner limits whichever of its two sides has the wider gap, which gives
 ///   up the least.
 pub fn clearances(frames: &[(i32, i32, i32, i32)]) -> Vec<[i32; 4]> {
-    frames
+    let mut out = vec![[CLEAR_MAX; 4]; frames.len()];
+    if frames.len() < 2 {
+        return out;
+    }
+
+    #[derive(Clone, Copy)]
+    struct Entry {
+        idx: usize,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        min_x: i64,
+        max_x: i64,
+        min_y: i64,
+        max_y: i64,
+        has_area: bool,
+    }
+
+    let pad = i64::from(CLEAR_MAX);
+    let mut sorted: Vec<Entry> = frames
         .iter()
         .enumerate()
-        .map(|(i, &(x, y, w, h))| {
-            let mut clear = [CLEAR_MAX; 4];
-            let mut limit = |side: usize, gap: i64| {
-                clear[side] = gap.min(i64::from(clear[side])) as i32;
-            };
-            // A frame with no area draws nothing a press could be meant for.
-            for &(gx, gy, gw, gh) in frames[..i].iter().filter(|g| g.2 > 0 && g.3 > 0) {
-                match (span(x, w, gx, gw), span(y, h, gy, gh)) {
-                    (
-                        Span::Over {
-                            before: left,
-                            after: right,
-                        },
-                        Span::Over {
-                            before: up,
-                            after: down,
-                        },
-                    ) => {
-                        for (side, past) in [left, right, up, down].into_iter().enumerate() {
-                            if past {
-                                limit(side, 0);
-                            }
-                        }
-                    }
-                    (Span::Over { .. }, Span::Clear { after, gap }) => {
-                        limit(2 + usize::from(after), gap)
-                    }
-                    (Span::Clear { after, gap }, Span::Over { .. }) => {
-                        limit(usize::from(after), gap)
-                    }
-                    (
-                        Span::Clear {
-                            after: right,
-                            gap: across,
-                        },
-                        Span::Clear {
-                            after: down,
-                            gap: along,
-                        },
-                    ) => {
-                        if across >= along {
-                            limit(usize::from(right), across);
-                        } else {
-                            limit(2 + usize::from(down), along);
-                        }
+        .map(|(idx, &(x, y, w, h))| {
+            let x0 = i64::from(x);
+            let x1 = x0 + i64::from(w);
+            let y0 = i64::from(y);
+            let y1 = y0 + i64::from(h);
+            Entry {
+                idx,
+                x,
+                y,
+                w,
+                h,
+                min_x: x0.min(x1),
+                max_x: x0.max(x1),
+                min_y: y0.min(y1),
+                max_y: y0.max(y1),
+                has_area: w > 0 && h > 0,
+            }
+        })
+        .collect();
+    sorted.sort_unstable_by_key(|e| (e.min_x, e.idx));
+
+    let apply = |clear: &mut [i32; 4], f: Entry, g: Entry| {
+        if g.max_y + pad <= f.min_y || f.max_y + pad <= g.min_y {
+            return;
+        }
+        let mut limit = |side: usize, gap: i64| {
+            clear[side] = gap.min(i64::from(clear[side])) as i32;
+        };
+        match (span(f.x, f.w, g.x, g.w), span(f.y, f.h, g.y, g.h)) {
+            (
+                Span::Over {
+                    before: left,
+                    after: right,
+                },
+                Span::Over {
+                    before: up,
+                    after: down,
+                },
+            ) => {
+                for (side, past) in [left, right, up, down].into_iter().enumerate() {
+                    if past {
+                        limit(side, 0);
                     }
                 }
             }
-            clear
-        })
-        .collect()
+            (Span::Over { .. }, Span::Clear { after, gap }) => {
+                limit(2 + usize::from(after), gap);
+            }
+            (Span::Clear { after, gap }, Span::Over { .. }) => {
+                limit(usize::from(after), gap);
+            }
+            (
+                Span::Clear {
+                    after: right,
+                    gap: across,
+                },
+                Span::Clear {
+                    after: down,
+                    gap: along,
+                },
+            ) => {
+                if across >= along {
+                    limit(usize::from(right), across);
+                } else {
+                    limit(2 + usize::from(down), along);
+                }
+            }
+        }
+    };
+
+    // Sweep along X: any entry whose `max_x + CLEAR_MAX <= cur.min_x` is at
+    // least `CLEAR_MAX` clear of `cur` and every subsequent entry, so it can
+    // never tighten any side of `clear` and is evicted from the active set.
+    let mut active: Vec<Entry> = Vec::new();
+    for cur in sorted {
+        active.retain(|prev| prev.max_x + pad > cur.min_x);
+        for &prev in &active {
+            if prev.idx < cur.idx {
+                if prev.has_area {
+                    apply(&mut out[cur.idx], cur, prev);
+                }
+            } else if cur.has_area {
+                apply(&mut out[prev.idx], prev, cur);
+            }
+        }
+        active.push(cur);
+    }
+    out
 }
 
 /// Where another span lies against a frame's span on one axis.
@@ -1133,5 +1190,104 @@ mod tests {
             !inside_canvas(&huge_canvas, &frame(100, 0, i32::MAX, 10)),
             "overflowing feed + feed_len must not saturate equal to canvas end"
         );
+    }
+
+    #[test]
+    fn clearances_sweep_matches_bruteforce_across_edge_cases() {
+        fn brute(frames: &[(i32, i32, i32, i32)]) -> Vec<[i32; 4]> {
+            frames
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, y, w, h))| {
+                    let mut clear = [CLEAR_MAX; 4];
+                    let mut limit = |side: usize, gap: i64| {
+                        clear[side] = gap.min(i64::from(clear[side])) as i32;
+                    };
+                    for &(gx, gy, gw, gh) in frames[..i].iter().filter(|g| g.2 > 0 && g.3 > 0) {
+                        match (span(x, w, gx, gw), span(y, h, gy, gh)) {
+                            (
+                                Span::Over {
+                                    before: left,
+                                    after: right,
+                                },
+                                Span::Over {
+                                    before: up,
+                                    after: down,
+                                },
+                            ) => {
+                                for (side, past) in [left, right, up, down].into_iter().enumerate()
+                                {
+                                    if past {
+                                        limit(side, 0);
+                                    }
+                                }
+                            }
+                            (Span::Over { .. }, Span::Clear { after, gap }) => {
+                                limit(2 + usize::from(after), gap);
+                            }
+                            (Span::Clear { after, gap }, Span::Over { .. }) => {
+                                limit(usize::from(after), gap);
+                            }
+                            (
+                                Span::Clear {
+                                    after: right,
+                                    gap: across,
+                                },
+                                Span::Clear {
+                                    after: down,
+                                    gap: along,
+                                },
+                            ) => {
+                                if across >= along {
+                                    limit(usize::from(right), across);
+                                } else {
+                                    limit(2 + usize::from(down), along);
+                                }
+                            }
+                        }
+                    }
+                    clear
+                })
+                .collect()
+        }
+
+        let cases: &[&[(i32, i32, i32, i32)]] = &[
+            &[
+                (0, 0, 10, 10),
+                (42, 0, 10, 10),    // exact CLEAR_MAX gap
+                (41, 0, 10, 10),    // CLEAR_MAX - 1 gap
+                (5, 5, 0, 0),       // zero-area frame
+                (15, 20, -5, 10),   // negative width frame
+                (12, 12, 8, 8),     // corner-adjacent
+                (-20, -20, 50, 50), // overlapping earlier frames
+                (100, 100, 10, 10), // far away
+                (105, 130, 10, 10), // close on Y, overlapping on X
+            ],
+            &[
+                (i32::MAX - 5, 0, 10, 10),
+                (i32::MIN + 5, 0, 10, 10),
+                (0, i32::MAX - 5, 10, 10),
+                (0, i32::MIN + 5, 10, 10),
+            ],
+        ];
+        for frames in cases {
+            assert_eq!(clearances(frames), brute(frames), "{frames:?}");
+        }
+        // Deterministic pseudo-random layout of 120 frames with varied sizes & clusters.
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as i32
+        };
+        let random_frames: Vec<(i32, i32, i32, i32)> = (0..120)
+            .map(|_| {
+                let x = (next() % 200) - 50;
+                let y = (next() % 120) - 30;
+                let w = (next() % 40) - 2;
+                let h = (next() % 30) - 2;
+                (x, y, w, h)
+            })
+            .collect();
+        assert_eq!(clearances(&random_frames), brute(&random_frames));
     }
 }

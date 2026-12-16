@@ -83,6 +83,13 @@ impl Canvas {
         self.h
     }
 
+    /// Reset the canvas to bare paper and page zone 0 so a caller running many
+    /// passes of the same target size can reuse one allocation.
+    pub fn clear(&mut self) {
+        self.pixmap.fill(Color::WHITE);
+        self.zone.fill(0);
+    }
+
     /// The paint for anything with an edge that must land on a dot boundary:
     /// barcode bars, 2D modules, rules, rectangles, image blits.
     pub fn hard(ink: Ink) -> Paint<'static> {

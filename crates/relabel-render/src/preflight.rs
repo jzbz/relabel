@@ -19,16 +19,42 @@
 //! tenth of a second.
 
 use crate::bind::{BindError, Bindings, Table, TimesError, bind, parse_times};
+use crate::canvas::Canvas as Surface;
 use crate::datetime::CivilTime;
 use crate::document::{DmSize, Element, ElementId, ElementOrRaw, Label};
 use crate::error::RenderError;
 use crate::media::{self, GeometryFault, Keepout};
-use crate::rasterise::{Failure, rasterise_with_engine};
+use crate::rasterise::{Failure, rasterise_into_surface};
 use crate::target::Target;
 use crate::template::{is_js_space, placeholders};
 use crate::text::TextClip;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+
+/// Cap the element name copied into each [`Issue`] so a huge name on a large
+/// failing CSV cannot multiply into gigabytes of issue strings.
+const MAX_ISSUE_NAME_CHARS: usize = 256;
+
+/// Cap retained per-row issues so a massive failing CSV stays bounded in memory
+/// while still guaranteeing `Preflight::refused()` stays exact.
+const MAX_ROW_ISSUES: usize = 10_000;
+
+fn cap_name(s: &str) -> &str {
+    match s.char_indices().nth(MAX_ISSUE_NAME_CHARS) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+/// Whether any known element's template mentions `{dt}`, which is the only
+/// thing a clock-only bind can change.
+fn has_dt_placeholder(label: &Label) -> bool {
+    label
+        .elements
+        .iter()
+        .filter_map(ElementOrRaw::known)
+        .any(|el| template_of(el).is_some_and(|(t, _)| placeholders(t).any(|p| p.key == "dt")))
+}
 
 /// What a run would do: how many times each row prints, and what is wrong.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -278,10 +304,21 @@ pub fn preflight(
         .elements
         .iter()
         .filter_map(ElementOrRaw::known)
-        .map(|e| (e.common().id, e.common().name.as_str()))
+        .map(|e| (e.common().id, cap_name(e.common().name.as_str())))
         .collect();
     let mut issues: Vec<Issue> = Vec::new();
+    let mut row_issues = 0usize;
+    let mut has_refuse = false;
     let mut raise = |row: Option<usize>, element: Option<ElementId>, kind, severity| {
+        if row.is_some() {
+            if row_issues >= MAX_ROW_ISSUES && (severity != Severity::Refuse || has_refuse) {
+                return;
+            }
+            row_issues += 1;
+        }
+        if severity == Severity::Refuse {
+            has_refuse = true;
+        }
         issues.push(Issue {
             row,
             element,
@@ -514,16 +551,27 @@ pub fn preflight(
     }
 
     // 3. One render bound only to the clock, for everything no row can change.
-    // Reuse a single TextEngine across the static pass and all CSV rows so the
-    // embedded font collection is built at most once per preflight call.
+    // Reuse a single Surface and TextEngine across the static pass and all CSV
+    // rows so neither the pixmap/zone buffers nor the embedded font collection
+    // are reallocated per row.
     let mut engine = None;
-    match bind(label, &Bindings::clock_only(now)) {
-        Err(e) => {
-            raise(None, e.element(), IssueKind::Bind(e), Severity::Refuse);
-            stop = true;
+    let mut surface = Surface::new(target)?;
+    let clock_bound = if has_dt_placeholder(label) {
+        match bind(label, &Bindings::clock_only(now)) {
+            Ok(bound) => Some(bound),
+            Err(e) => {
+                raise(None, e.element(), IssueKind::Bind(e), Severity::Refuse);
+                stop = true;
+                None
+            }
         }
-        Ok(bound) => {
-            let (_, r) = rasterise_with_engine(&bound, target, &mut engine)?;
+    } else {
+        None
+    };
+    if !stop || clock_bound.is_some() || !has_dt_placeholder(label) {
+        let static_label = clock_bound.as_ref().unwrap_or(label);
+        if !has_dt_placeholder(label) || clock_bound.is_some() {
+            let r = rasterise_into_surface(static_label, target, &mut surface, &mut engine);
             for id in r.off_canvas {
                 // The canvas would clip a symbol's bars, so it is refused;
                 // anything else is drawn as far as the edge.
@@ -583,20 +631,27 @@ pub fn preflight(
     }
 
     // 4 and 5. The elements that take a column, drawn for every row that
-    // prints. Hiding the rest keeps their ids and changes none of these
-    // results: each element is drawn from its own frame and data alone.
+    // prints. Keep only the varying elements in `only` so static artwork
+    // (such as multi-MB embedded PNGs), unknown maps, and non-varying elements
+    // are never cloned per CSV row. Each element is drawn from its own frame
+    // and data alone.
     if let Some(t) = data
         && !stop
         && !varying.is_empty()
     {
-        let mut only = label.clone();
-        for el in &mut only.elements {
-            if let ElementOrRaw::Known(el) = el
-                && !varying.contains(&el.common().id)
-            {
-                set_hidden(el);
-            }
-        }
+        let mut only = Label::new(label.canvas.feed, label.canvas.head, label.canvas.dpmm);
+        only.media = label.media.clone();
+        only.canvas = label.canvas;
+        only.repeat = label.repeat.clone();
+        only.elements = label
+            .elements
+            .iter()
+            .filter(|e| {
+                e.known()
+                    .is_some_and(|el| varying.contains(&el.common().id))
+            })
+            .cloned()
+            .collect();
         for (r, &n) in times.iter().enumerate() {
             if n == 0 {
                 continue;
@@ -611,7 +666,8 @@ pub fn preflight(
                     continue;
                 }
             };
-            let (_, report) = rasterise_with_engine(&bound, target, &mut engine)?;
+            surface.clear();
+            let report = rasterise_into_surface(&bound, target, &mut surface, &mut engine);
             for (id, f) in report.failed {
                 raise(Some(r), Some(id), IssueKind::Failed(f), Severity::Refuse);
             }
@@ -631,17 +687,4 @@ pub fn preflight(
         .collect();
     issues.sort_by_key(|i| (i.row, i.element.map(|id| order.get(&id).copied())));
     Ok(Preflight { times, issues })
-}
-
-fn set_hidden(el: &mut Element) {
-    let c = match el {
-        Element::Text(e) => &mut e.common,
-        Element::Barcode(e) => &mut e.common,
-        Element::Qr(e) => &mut e.common,
-        Element::DataMatrix(e) => &mut e.common,
-        Element::Image(e) => &mut e.common,
-        Element::Rect(e) => &mut e.common,
-        Element::Line(e) => &mut e.common,
-    };
-    c.hidden = true;
 }

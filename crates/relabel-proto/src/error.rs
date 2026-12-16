@@ -68,17 +68,7 @@ pub enum ProtoError {
     InvalidValue { what: &'static str, value: u8 },
 }
 
-/// The one-byte code carried by [`ResponseId::PrintError`](crate::ResponseId::PrintError).
-///
-/// The printer can send this in place of *any* expected response, so the session
-/// layer short-circuits a pending request when one arrives.
-///
-/// [`Self::DataError`] deserves its own note: in practice it does not mean the
-/// packet was malformed. It means "refused, cannot service this now", and it
-/// typically lands on whatever command arrives after the printer considers the
-/// job over. Surfacing it by its literal name sends people hunting for an
-/// encoder bug that is not there, so [`Self::describe`] words it differently.
-/// Generates the enum alongside both directions of its byte mapping.
+/// Generates [`PrinterErrorCode`] alongside both directions of its byte mapping.
 ///
 /// Written as a macro because the `Unknown(u8)` variant makes the enum
 /// data-carrying, and a data-carrying enum cannot be cast to its discriminant
@@ -86,6 +76,16 @@ pub enum ProtoError {
 /// to stay in agreement is exactly the sort of thing that silently rots.
 macro_rules! printer_error_codes {
     ($($name:ident = $val:expr;)*) => {
+        /// The one-byte code carried by [`ResponseId::PRINT_ERROR`](crate::ResponseId::PRINT_ERROR).
+        ///
+        /// The printer can send this in place of *any* expected response, so the session
+        /// layer short-circuits a pending request when one arrives.
+        ///
+        /// [`Self::DataError`] deserves its own note: in practice it does not mean the
+        /// packet was malformed. It means "refused, cannot service this now", and it
+        /// typically lands on whatever command arrives after the printer considers the
+        /// job over. Surfacing it by its literal name sends people hunting for an
+        /// encoder bug that is not there, so [`Self::describe`] words it differently.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum PrinterErrorCode {
             $($name,)*

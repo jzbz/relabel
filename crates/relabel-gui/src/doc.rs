@@ -559,15 +559,25 @@ impl Doc {
                 );
             }
         }
-        // An undo and a redo drop whatever gesture is still open, as `step_history`
-        // always has: the snapshot it holds is older than the one about to be
-        // restored. A press closes it instead, as its release would have. A second
-        // press arrives only while a first is open - a second finger, or a button the
-        // canvas does not filter - and dropping the gesture there left the drag so far
-        // in no undo step at all, so one undo took back the edit before it too. Here,
-        // first, so the flush below is not held back for a gesture that has ended.
+        // An undo or redo during an open drag cancels the drag back to its
+        // pre-drag snapshot before stepping history, so the mid-drag label is
+        // never pushed onto `undo` or `redo`, and staged text held during the
+        // drag is dropped rather than committing mid-drag or wiping `redo`.
+        // A press closes an existing gesture instead, as its release would have.
+        let mut drag_rolled_back = Outcome::nothing();
+        let cancelled_for_history = matches!(cmd, Cmd::Undo | Cmd::Redo) && self.gesture.is_some();
         if matches!(cmd, Cmd::Undo | Cmd::Redo) {
-            self.gesture = None;
+            if let Some(g) = self.gesture.take()
+                && g.moved
+            {
+                self.label = g.before;
+                self.rev = g.before_rev;
+                self.bounds = Bounds::of(&self.label);
+                drag_rolled_back = Outcome::plain(Effect::Everything);
+            }
+            if cancelled_for_history {
+                self.staged = None;
+            }
         }
         if matches!(cmd, Cmd::BeginMove(_) | Cmd::BeginResize { .. }) {
             self.close_gesture();
@@ -591,7 +601,7 @@ impl Doc {
         // and so may land half way through a number: the text stays staged, keyed
         // to the element it was typed into, and a new image leaves the selection
         // to it.
-        let first = if held || matches!(cmd, Cmd::Import(_)) {
+        let first = if held || cancelled_for_history || matches!(cmd, Cmd::Import(_)) {
             Outcome::nothing()
         } else {
             self.commit_staged()
@@ -651,7 +661,7 @@ impl Doc {
             Cmd::StepField { field, by } => self.step_field(field, by),
             Cmd::StageField { .. } => unreachable!("staging returned above"),
         };
-        first.also(then)
+        drag_rolled_back.also(first).also(then)
     }
 
     /// What the inspector shows: the selected element as [`ins::SLOTS`] slots,
@@ -935,6 +945,9 @@ impl Doc {
             return Outcome::nothing();
         }
         let text = ins::stepped(e, field, by);
+        if !e.common().locked && text == ins::read(e, field) {
+            return Outcome::nothing();
+        }
         self.write_field(id, field, &text)
     }
 
@@ -1131,7 +1144,7 @@ impl Doc {
     /// such an id reaches, the lowest id no element of the label holds is used
     /// instead: the one fallback that can repeat an id from an undone snapshot.
     fn allocate_id(&mut self) -> Option<ElementId> {
-        let top = i32::MAX as u32;
+        let top = relabel_render::document::MAX_ELEMENT_ID;
         if let Ok(id) = u32::try_from(self.next_id)
             && id <= top
         {
@@ -1155,6 +1168,15 @@ impl Doc {
     /// A new element on top of the others, selected. One undo step, and said, with
     /// where it went: the operator may not be looking at the canvas.
     fn create(&mut self, kind: make::Kind) -> Outcome {
+        if self.label.elements.len() >= relabel_render::document::MAX_ELEMENTS {
+            return Outcome::note(
+                Effect::Nothing,
+                format!(
+                    "this label already has {} elements, the most relabel supports",
+                    relabel_render::document::MAX_ELEMENTS
+                ),
+            );
+        }
         let Some(id) = self.allocate_id() else {
             return Outcome::note(Effect::Nothing, "no element id is free".into());
         };
@@ -1197,6 +1219,12 @@ impl Doc {
     /// holds, and so what every undo step clones and every redraw decodes.
     pub fn import_check(&self, into: Option<ElementId>) -> Result<Sizing, String> {
         let Some(id) = into else {
+            if self.label.elements.len() >= relabel_render::document::MAX_ELEMENTS {
+                return Err(format!(
+                    "this label already has {} elements, the most relabel supports",
+                    relabel_render::document::MAX_ELEMENTS
+                ));
+            }
             let (w, h) = make::import_box(&self.label, &self.bounds, &self.target);
             return Ok(Sizing::Within(w, h));
         };
@@ -1269,6 +1297,16 @@ impl Doc {
     /// Selected, unless a field of the selection is being typed into: the staged
     /// text stays with its element, and the pane with the field that holds it.
     fn add_image(&mut self, crumb: String, ready: Ready) -> Outcome {
+        if self.label.elements.len() >= relabel_render::document::MAX_ELEMENTS {
+            return Outcome::note(
+                Effect::Nothing,
+                format!(
+                    "this label already has {} elements, the most relabel supports; nothing was \
+                     added",
+                    relabel_render::document::MAX_ELEMENTS
+                ),
+            );
+        }
         let Some(id) = self.allocate_id() else {
             return Outcome::note(
                 Effect::Nothing,
@@ -1297,9 +1335,10 @@ impl Doc {
             &others,
         );
         let f = element.common().frame;
+        let display_crumb = crate::choose::clean_display(&crumb, 80);
         let mut said = vec![
             format!(
-                "added {} from {crumb} at feed {}, head {}, {} by {} dots: {}",
+                "added {} from {display_crumb} at feed {}, head {}, {} by {} dots: {}",
                 ins::heading(&element),
                 f.feed,
                 f.head,
@@ -1359,9 +1398,10 @@ impl Doc {
             Some(ImageHalftone::Unknown(v)) => ins::open_note(&who, Field::Halftone, v),
             _ => None,
         };
+        let display_crumb = crate::choose::clean_display(&crumb, 80);
         let mut said = vec![
             format!(
-                "imported {crumb} into {heading}, {} by {} dots: {}",
+                "imported {display_crumb} into {heading}, {} by {} dots: {}",
                 imported.art.w,
                 imported.art.h,
                 import::source_says(&imported)
@@ -1721,10 +1761,11 @@ fn length_reach(c: &relabel_render::document::Common, field: Field) -> (i32, i32
 /// What to call an element in a message: its own name when it has one, because
 /// that is what the operator typed, and its id when it does not.
 pub(crate) fn describe(id: ElementId, name: &str) -> String {
-    if name.is_empty() {
+    let clean = crate::choose::clean_display(name, 80);
+    if clean.is_empty() {
         format!("element {id}")
     } else {
-        format!("\u{2018}{name}\u{2019}")
+        format!("\u{2018}{clean}\u{2019}")
     }
 }
 
@@ -1772,30 +1813,116 @@ fn approx_display_bytes(v: &impl std::fmt::Display) -> usize {
     c.0
 }
 
+fn approx_map_bytes<'a, V: std::fmt::Display + 'a>(
+    entries: impl IntoIterator<Item = (&'a String, &'a V)>,
+) -> usize {
+    let mut total = 0usize;
+    for (k, v) in entries {
+        total = total
+            .saturating_add(24 + k.len())
+            .saturating_add(approx_display_bytes(v));
+    }
+    total
+}
+
 fn approx_label_bytes(label: &Label) -> usize {
-    let mut total = 512usize;
+    use relabel_render::document::{
+        Axis, DataBinding, DmSize, GlyphRaster, ImageFit, ImageHalftone, KnownBinding, MediaShape,
+        Repeat, TextAlign, TextWeight,
+    };
+
+    let mut total = 512usize.saturating_add(label.format.len());
+    total = total.saturating_add(label.meta.title.len());
+    if let Some(s) = &label.meta.created {
+        total = total.saturating_add(s.len());
+    }
+    if let Some(s) = &label.meta.modified {
+        total = total.saturating_add(s.len());
+    }
+    if let Some(s) = &label.meta.app {
+        total = total.saturating_add(s.len());
+    }
+    if let Some(a) = &label.meta.authored_for
+        && let Some(m) = &a.model
+    {
+        total = total.saturating_add(m.len());
+    }
+    if let MediaShape::Unknown(v) = &label.media.shape {
+        total = total.saturating_add(approx_display_bytes(v));
+    }
+    if let Some(tail) = &label.media.tail
+        && let Axis::Unknown(v) = &tail.axis
+    {
+        total = total.saturating_add(approx_display_bytes(v));
+    }
+    if let Some(fold) = &label.media.fold
+        && let Axis::Unknown(v) = &fold.axis
+    {
+        total = total.saturating_add(approx_display_bytes(v));
+    }
+    if let Repeat::Unknown(v) = &label.repeat {
+        total = total.saturating_add(approx_display_bytes(v));
+    }
+    match &label.data {
+        Some(DataBinding::Known(KnownBinding::CsvFile(f))) => {
+            total = total
+                .saturating_add(64 + f.path.len())
+                .saturating_add(approx_map_bytes(&f.unknown));
+        }
+        Some(DataBinding::Unknown(v)) => {
+            total = total.saturating_add(64 + approx_display_bytes(v));
+        }
+        None => {}
+    }
     for el in &label.elements {
         total = total.saturating_add(match el {
             ElementOrRaw::Known(e) => {
                 let common = e.common();
                 let body = match e {
-                    Element::Text(t) => t.text.len() + t.family.len(),
+                    Element::Text(t) => {
+                        let extra = match &t.align {
+                            TextAlign::Unknown(s) => s.len(),
+                            _ => 0,
+                        } + match &t.weight {
+                            TextWeight::Unknown(s) => s.len(),
+                            _ => 0,
+                        } + match &t.raster {
+                            GlyphRaster::Unknown(s) => s.len(),
+                            _ => 0,
+                        };
+                        t.text.len() + t.family.len() + extra
+                    }
                     Element::Barcode(b) => b.data.len() + b.symbology.len(),
                     Element::Qr(q) => q.data.len(),
-                    Element::DataMatrix(d) => d.data.len(),
-                    Element::Image(i) => i.png.len() + i.path.len(),
+                    Element::DataMatrix(d) => {
+                        let extra = match &d.size {
+                            DmSize::Unknown(s) => s.len(),
+                            _ => 0,
+                        };
+                        d.data.len() + extra
+                    }
+                    Element::Image(i) => {
+                        let extra = match &i.fit {
+                            ImageFit::Unknown(s) => s.len(),
+                            _ => 0,
+                        } + match &i.halftone {
+                            Some(ImageHalftone::Unknown(s)) => s.len(),
+                            _ => 0,
+                        };
+                        i.png.len() + i.path.len() + extra
+                    }
                     Element::Rect(_) | Element::Line(_) => 0,
                 };
-                256 + common.name.len() + body
+                256usize
+                    .saturating_add(common.name.len())
+                    .saturating_add(body)
+                    .saturating_add(approx_map_bytes(&common.unknown))
             }
-            ElementOrRaw::Raw(v) => 64 + approx_display_bytes(v),
+            ElementOrRaw::Raw(v) => 64usize.saturating_add(approx_display_bytes(v)),
         });
     }
-    for (k, v) in &label.unknown {
-        total = total
-            .saturating_add(24 + k.len())
-            .saturating_add(approx_display_bytes(v));
-    }
+    total = total.saturating_add(approx_map_bytes(&label.unknown));
+    total = total.saturating_add(label.strangers_approx_bytes());
     total
 }
 
@@ -4193,5 +4320,143 @@ mod tests {
             d.undo.len()
         );
         assert!(!d.undo.is_empty(), "latest undo step must always remain");
+    }
+
+    #[test]
+    fn undo_and_redo_during_open_drag_with_staged_text_preserve_history() {
+        // Set up undo = [S0], label = S1 (feed=20), redo = [S2 (feed=30)].
+        let mut d = doc();
+        d.apply(Cmd::Select(Some(1)));
+        d.apply(Cmd::Nudge {
+            id: 1,
+            dx: 12,
+            dy: 0,
+            coarse: false,
+        });
+        assert_eq!(frame_of(&d, 1).feed, 20);
+        d.apply(Cmd::Nudge {
+            id: 1,
+            dx: 10,
+            dy: 0,
+            coarse: false,
+        });
+        assert_eq!(frame_of(&d, 1).feed, 30);
+        d.apply(Cmd::Undo);
+        assert_eq!(frame_of(&d, 1).feed, 20);
+        assert_eq!(d.redo.len(), 1);
+
+        // Start dragging (moves to 90), stage text while drag is open, then Redo.
+        d.apply(Cmd::BeginMove(1));
+        d.apply(Cmd::MoveTo { id: 1, x: 90, y: 8 });
+        assert_eq!(frame_of(&d, 1).feed, 90);
+        stage(&mut d, Field::Name, "typed-mid-drag");
+        let out = d.apply(Cmd::Redo);
+        assert_eq!(out.effect, Effect::Everything);
+        assert_eq!(frame_of(&d, 1).feed, 30, "redo must not be wiped");
+        assert_eq!(name_of(&d, 1), "box 1");
+        assert_eq!(d.staged(), None);
+        // The snapshot pushed onto undo must be S1 (feed=20), never mid-drag (feed=90).
+        d.apply(Cmd::Undo);
+        assert_eq!(frame_of(&d, 1).feed, 20);
+        assert_eq!(name_of(&d, 1), "box 1");
+
+        // Now start dragging again, stage text, then Undo.
+        d.apply(Cmd::BeginMove(1));
+        d.apply(Cmd::MoveTo {
+            id: 1,
+            x: 110,
+            y: 8,
+        });
+        stage(&mut d, Field::Name, "typed-mid-drag-2");
+        let out = d.apply(Cmd::Undo);
+        assert_eq!(out.effect, Effect::Everything);
+        assert_eq!(frame_of(&d, 1).feed, 8, "undone cleanly to S0");
+        assert_eq!(name_of(&d, 1), "box 1");
+        assert_eq!(d.staged(), None);
+        // Redo back to S1 must never restore the mid-drag position 110.
+        d.apply(Cmd::Redo);
+        assert_eq!(frame_of(&d, 1).feed, 20);
+    }
+
+    #[test]
+    fn approx_label_bytes_accounts_for_unknown_maps_data_and_strangers() {
+        let base = Label::from_json(
+            r#"{ "format": "relabel-label", "version": 1,
+                 "media": { "feed_tenths_mm": 400, "head_tenths_mm": 120 },
+                 "canvas": { "feed": 320, "head": 96, "dpmm": { "num": 8, "den": 1 } },
+                 "elements": [{ "type": "rect", "id": 1, "frame": { "feed": 8, "head": 8, "feed_len": 40, "head_len": 24 } }] }"#,
+        )
+        .unwrap();
+        let base_bytes = approx_label_bytes(&base);
+
+        // Common.unknown on an element
+        let pad_el = "x".repeat(4096);
+        let with_common_unknown = Label::from_json(&format!(
+            r#"{{ "format": "relabel-label", "version": 1,
+                 "media": {{ "feed_tenths_mm": 400, "head_tenths_mm": 120 }},
+                 "canvas": {{ "feed": 320, "head": 96, "dpmm": {{ "num": 8, "den": 1 }} }},
+                 "elements": [{{ "type": "rect", "id": 1, "blob": "{pad_el}",
+                                 "frame": {{ "feed": 8, "head": 8, "feed_len": 40, "head_len": 24 }} }}] }}"#
+        ))
+        .unwrap();
+        assert!(approx_label_bytes(&with_common_unknown) >= base_bytes + 4096);
+
+        // DataBinding::Known(CsvFile) + CsvFile.unknown
+        let pad_path = "p".repeat(1024);
+        let pad_extra = "y".repeat(2048);
+        let with_csv = Label::from_json(&format!(
+            r#"{{ "format": "relabel-label", "version": 1,
+                 "media": {{ "feed_tenths_mm": 400, "head_tenths_mm": 120 }},
+                 "canvas": {{ "feed": 320, "head": 96, "dpmm": {{ "num": 8, "den": 1 }} }},
+                 "data": {{ "kind": "csv_file", "path": "{pad_path}", "extra": "{pad_extra}" }},
+                 "elements": [] }}"#
+        ))
+        .unwrap();
+        assert!(approx_label_bytes(&with_csv) >= 3072);
+
+        // Nested strangers preserved by Label::from_json
+        let pad = "z".repeat(4096);
+        let with_stranger = Label::from_json(&format!(
+            r#"{{ "format": "relabel-label", "version": 1,
+                 "meta": {{ "future_blob": "{pad}" }},
+                 "media": {{ "feed_tenths_mm": 400, "head_tenths_mm": 120 }},
+                 "canvas": {{ "feed": 320, "head": 96, "dpmm": {{ "num": 8, "den": 1 }} }},
+                 "elements": [] }}"#
+        ))
+        .unwrap();
+        assert!(approx_label_bytes(&with_stranger) >= 4096);
+    }
+
+    #[test]
+    fn decrementing_an_out_of_range_loaded_length_never_lengthens_it() {
+        let mut l = label();
+        if let ElementOrRaw::Known(Element::Rect(r)) = &mut l.elements[0] {
+            r.common.frame = frame(-10, 8, 5, 24);
+        }
+        let mut d = Doc::open(l, PrintDirection::Left).unwrap();
+        d.apply(Cmd::Select(Some(1)));
+        let out = d.apply(Cmd::StepField {
+            field: Field::FeedLen,
+            by: -1,
+        });
+        assert_eq!(out, Outcome::nothing());
+        assert_eq!(frame_of(&d, 1).feed_len, 5);
+    }
+
+    #[test]
+    fn creating_past_max_elements_is_refused() {
+        let mut l = Label::new(320, 96, Dpmm::DPI_203);
+        l.elements = (1..=relabel_render::document::MAX_ELEMENTS as u32)
+            .map(|id| rect(id, frame(8, 8, 10, 10), false))
+            .collect();
+        let mut d = Doc::open(l, PrintDirection::Left).unwrap();
+        let out = d.apply(Cmd::Create(make::Kind::Rect));
+        assert_eq!(out.effect, Effect::Nothing);
+        assert!(out.note.is_some());
+        assert_eq!(
+            d.label().elements.len(),
+            relabel_render::document::MAX_ELEMENTS
+        );
+        assert!(d.import_check(None).is_err());
     }
 }

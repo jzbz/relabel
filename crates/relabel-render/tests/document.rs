@@ -386,13 +386,195 @@ fn a_reserved_key_in_an_escape_hatch_is_refused() {
 fn the_known_kind_list_matches_the_element_enum() {
     // These two must not drift: `from_json` uses the list to decide whether a
     // `Raw` element is a stranger or a defect.
-    let rect = Element::Rect(RectEl {
-        common: Common::new(1, RectDots::default()),
+    let all = [
+        Element::Text(TextEl {
+            common: Common::new(1, RectDots::default()),
+            text: String::new(),
+            family: String::new(),
+            size: 12.0,
+            line_height: 1.0,
+            align: TextAlign::default(),
+            weight: TextWeight::default(),
+            raster: GlyphRaster::default(),
+        }),
+        Element::Barcode(BarcodeEl {
+            common: Common::new(2, RectDots::default()),
+            symbology: "code128".into(),
+            data: String::new(),
+            module_dots: 2,
+            bar_dots: 0,
+            out_of_spec: false,
+        }),
+        Element::Qr(QrEl {
+            common: Common::new(3, RectDots::default()),
+            data: String::new(),
+            module_dots: 3,
+            ec: QrEc::default(),
+            version: None,
+            out_of_spec: false,
+        }),
+        Element::DataMatrix(DataMatrixEl {
+            common: Common::new(4, RectDots::default()),
+            data: String::new(),
+            module_dots: 3,
+            size: DmSize::default(),
+            out_of_spec: false,
+        }),
+        Element::Image(ImageEl {
+            common: Common::new(5, RectDots::default()),
+            path: String::new(),
+            png: String::new(),
+            fit: ImageFit::default(),
+            halftone: None,
+            threshold: None,
+        }),
+        Element::Rect(RectEl {
+            common: Common::new(6, RectDots::default()),
+            stroke_dots: 0,
+            radius_dots: 0,
+        }),
+        Element::Line(LineEl {
+            common: Common::new(7, RectDots::default()),
+            thickness_dots: 1,
+        }),
+    ];
+    // Exhaustive match so adding a new Element variant forces this test to update.
+    let mut kinds: Vec<&str> = all
+        .iter()
+        .map(|el| match el {
+            Element::Text(_)
+            | Element::Barcode(_)
+            | Element::Qr(_)
+            | Element::DataMatrix(_)
+            | Element::Image(_)
+            | Element::Rect(_)
+            | Element::Line(_) => el.kind(),
+        })
+        .collect();
+    kinds.sort_unstable();
+    let mut expected: Vec<&str> = KNOWN_KINDS.to_vec();
+    expected.sort_unstable();
+    assert_eq!(kinds, expected);
+
+    // Exhaustively check KnownShape variants against KNOWN_SHAPE_KINDS as well.
+    let shapes = [
+        KnownShape::Rect,
+        KnownShape::RoundedRect { radius: 4 },
+        KnownShape::Circle,
+    ];
+    let mut shape_kinds: Vec<String> = shapes
+        .iter()
+        .map(|s| match s {
+            KnownShape::Rect | KnownShape::RoundedRect { .. } | KnownShape::Circle => {
+                serde_json::to_value(s).unwrap()["kind"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            }
+        })
+        .collect();
+    shape_kinds.sort_unstable();
+    let mut expected_shapes: Vec<&str> = KNOWN_SHAPE_KINDS.to_vec();
+    expected_shapes.sort_unstable();
+    assert_eq!(shape_kinds, expected_shapes);
+}
+
+#[test]
+fn element_count_and_id_bounds_and_writable_checks_hold() {
+    // 1. Out-of-range id (> i32::MAX as u32) is rejected on load and save.
+    let mut l = label();
+    l.elements.push(ElementOrRaw::Known(Element::Rect(RectEl {
+        common: Common::new(MAX_ELEMENT_ID + 1, RectDots::default()),
         stroke_dots: 0,
         radius_dots: 0,
-    });
-    assert!(KNOWN_KINDS.contains(&rect.kind()));
-    assert_eq!(KNOWN_KINDS.len(), 7);
+    })));
+    assert!(matches!(
+        l.writable(),
+        Err(LoadError::IdOutOfRange(id)) if id == MAX_ELEMENT_ID + 1
+    ));
+    let bad_id_json = r#"{
+        "format": "relabel-label", "version": 1,
+        "media": { "feed_tenths_mm": 400, "head_tenths_mm": 120 },
+        "canvas": { "feed": 320, "head": 96, "dpmm": { "num": 8, "den": 1 } },
+        "elements": [{ "type": "rect", "id": 2147483648, "frame": { "feed": 0, "head": 0, "feed_len": 10, "head_len": 10 } }]
+    }"#;
+    assert!(matches!(
+        Label::from_json(bad_id_json),
+        Err(LoadError::IdOutOfRange(2_147_483_648))
+    ));
+
+    // 2. Too many elements rejected on load and save.
+    let mut big = label();
+    for id in 1..=(MAX_ELEMENTS as u32 + 1) {
+        big.elements.push(ElementOrRaw::Known(Element::Rect(RectEl {
+            common: Common::new(id, RectDots::default()),
+            stroke_dots: 0,
+            radius_dots: 0,
+        })));
+    }
+    assert!(matches!(
+        big.writable(),
+        Err(LoadError::TooManyElements { .. })
+    ));
+
+    // 3. Reloadability checks in writable(): format, version, pitch, duplicate ids, raw elements.
+    let mut bad_fmt = label();
+    bad_fmt.format = "other".into();
+    assert!(matches!(bad_fmt.writable(), Err(LoadError::NotALabel(_))));
+
+    let mut bad_ver = label();
+    bad_ver.version = 0;
+    assert!(matches!(bad_ver.writable(), Err(LoadError::BadVersion)));
+    bad_ver.version = FORMAT_VERSION + 1;
+    assert!(matches!(bad_ver.writable(), Err(LoadError::TooNew { .. })));
+
+    let mut bad_pitch = label();
+    bad_pitch.canvas.dpmm = Dpmm { num: 0, den: 1 };
+    assert!(matches!(
+        bad_pitch.writable(),
+        Err(LoadError::BadPitch { .. })
+    ));
+
+    let mut dup = label();
+    for _ in 0..2 {
+        dup.elements.push(ElementOrRaw::Known(Element::Rect(RectEl {
+            common: Common::new(5, RectDots::default()),
+            stroke_dots: 0,
+            radius_dots: 0,
+        })));
+    }
+    assert!(matches!(dup.writable(), Err(LoadError::DuplicateId(5))));
+
+    let mut raw_empty = label();
+    raw_empty
+        .elements
+        .push(ElementOrRaw::Raw(serde_json::json!({ "type": "" })));
+    assert!(matches!(
+        raw_empty.writable(),
+        Err(LoadError::UntypedElement)
+    ));
+
+    let mut raw_known = label();
+    raw_known.elements.push(ElementOrRaw::Raw(
+        serde_json::json!({ "type": "rect", "id": 1 }),
+    ));
+    assert!(matches!(
+        raw_known.writable(),
+        Err(LoadError::MalformedElement { .. })
+    ));
+
+    // 4. Control/BiDi chars in MalformedElement reason are sanitized.
+    let hostile = r#"{
+        "format": "relabel-label", "version": 1,
+        "media": { "feed_tenths_mm": 400, "head_tenths_mm": 120 },
+        "canvas": { "feed": 320, "head": 96, "dpmm": { "num": 8, "den": 1 } },
+        "elements": [{ "type": "rect", "id": "\u001b[31m\u202ebad", "frame": { "feed": 0, "head": 0, "feed_len": 10, "head_len": 10 } }]
+    }"#;
+    let err = Label::from_json(hostile).unwrap_err().to_string();
+    assert!(
+        !err.contains('\u{001b}') && !err.contains('\u{202e}'),
+        "{err:?}"
+    );
 }
 
 /// A DataMatrix size is written back exactly as it was read, including one this

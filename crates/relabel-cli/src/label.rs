@@ -68,10 +68,11 @@ pub fn prepare(o: &Opts<'_>) -> Result<Option<Prepared>> {
     if o.copies == 0 {
         bail!("--copies 0 would print nothing");
     }
+    let display_file = || crate::safe_terminal(&o.file.to_string_lossy());
     let raw = read_capped(o.file, MAX_LABEL_BYTES)
-        .with_context(|| format!("reading {}", o.file.display()))?;
-    let json = String::from_utf8(raw).with_context(|| format!("reading {}", o.file.display()))?;
-    let label = Label::from_json(&json).with_context(|| format!("loading {}", o.file.display()))?;
+        .with_context(|| format!("reading {}", display_file()))?;
+    let json = String::from_utf8(raw).with_context(|| format!("reading {}", display_file()))?;
+    let label = Label::from_json(&json).with_context(|| format!("loading {}", display_file()))?;
     let rows = read_rows(&label, o.file, o.csv)?;
     let columns = rows.as_ref().map_or(&[][..], |r| &r.table.columns[..]);
     let now = match o.now {
@@ -150,10 +151,11 @@ fn read_rows(label: &Label, file: &Path, csv: Option<&Path>) -> Result<Option<Ro
     let Some(path) = csv.map(Path::to_path_buf).or(named) else {
         return Ok(None);
     };
+    let display_path = || crate::safe_terminal(&path.to_string_lossy());
     let bytes =
-        read_capped(&path, MAX_CSV_BYTES).with_context(|| format!("reading {}", path.display()))?;
+        read_capped(&path, MAX_CSV_BYTES).with_context(|| format!("reading {}", display_path()))?;
     let t = read_csv(&bytes, delimiter, has_header)
-        .with_context(|| format!("reading {}", path.display()))?;
+        .with_context(|| format!("reading {}", display_path()))?;
     Ok(Some(Rows {
         table: Table {
             columns: t.columns,

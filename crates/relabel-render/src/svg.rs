@@ -46,6 +46,7 @@ use tiny_skia::{Color, Pixmap, Transform};
 
 const MAX_BYTES: usize = 2 << 20;
 const MAX_NODES: u32 = 100_000;
+const MAX_XML_DEPTH: usize = 1024;
 const MAX_ISOLATED: usize = 64;
 const MAX_ISOLATION_DEPTH: usize = 8;
 const MAX_DOTS: u64 = crate::artwork::SVG_MAX_DOTS;
@@ -96,6 +97,7 @@ pub(crate) fn rasterise(
         },
     )
     .map_err(|e| refuse(SvgRefusal::Xml(e.to_string())))?;
+    check_xml_depth(&doc)?;
     // By local name, so a prefixed element is caught too.
     let mut found: Vec<&str> = doc
         .descendants()
@@ -125,7 +127,10 @@ pub(crate) fn rasterise(
     if clips > MAX_CLIPS {
         return Err(refuse(SvgRefusal::TooManyClips(clips)));
     }
-    if clips > 0 {
+    let has_use = doc
+        .descendants()
+        .any(|n| n.is_element() && n.tag_name().name() == "use");
+    if clips > 0 || has_use {
         check_clip_mask_dag(&doc)?;
     }
 
@@ -248,25 +253,43 @@ fn options(dpmm: Dpmm) -> usvg::Options<'static> {
     }
 }
 
-/// Bound expanded `<mask>` / `<clipPath>` reference traversal before handing
-/// `doc` to `usvg::Tree::from_xmltree`, whose post-processing walks `subroots`
-/// without memoising shared DAG targets.
+/// Iteratively bound XML element nesting depth before any recursive helper or
+/// `usvg` walks the tree, so a deeply nested document cannot overflow the stack.
+fn check_xml_depth(doc: &usvg::roxmltree::Document<'_>) -> Result<(), ArtworkError> {
+    let mut stack = vec![(doc.root(), 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        for child in node.children().filter(|c| c.is_element()) {
+            let next = depth + 1;
+            if next > MAX_XML_DEPTH {
+                return Err(refuse(SvgRefusal::Xml(format!(
+                    "element nesting exceeds {MAX_XML_DEPTH} levels"
+                ))));
+            }
+            stack.push((child, next));
+        }
+    }
+    Ok(())
+}
+
+/// Bound expanded `<mask>` / `<clipPath>` / `<use>` reference traversal before
+/// handing `doc` to `usvg::Tree::from_xmltree`, whose post-processing walks
+/// `subroots` and `<use>` graphs without memoising shared DAG targets.
 fn check_clip_mask_dag(doc: &usvg::roxmltree::Document<'_>) -> Result<(), ArtworkError> {
     use std::collections::HashMap;
     // Allow headroom above MAX_ISOLATED for empty groups usvg will prune while
-    // cutting off exponential shared-mask/clip DAGs before usvg traverses them.
-    const MAX_DAG_VISITS: usize = MAX_ISOLATED * 4;
+    // cutting off exponential shared-mask/clip/<use> DAGs before usvg traverses them.
+    const MAX_CLIP_VISITS: usize = MAX_ISOLATED * 4;
+    const MAX_TOTAL_VISITS: usize = 4_096;
 
-    let mut targets: HashMap<&str, usvg::roxmltree::Node<'_, '_>> = HashMap::new();
-    let mut is_clip_or_mask: HashMap<&str, bool> = HashMap::new();
+    // Track every element carrying each `id` (covering both last-wins, which
+    // usvg's `doc.links` uses, and first-wins) so an earlier decoy element with
+    // a duplicate `id` cannot shadow a later `<mask>` or `<clipPath>`.
+    let mut targets: HashMap<&str, Vec<usvg::roxmltree::Node<'_, '_>>> = HashMap::new();
     for n in doc.descendants().filter(|n| n.is_element()) {
         if let Some(id) = n.attribute("id")
             && !id.is_empty()
         {
-            targets.entry(id).or_insert(n);
-            is_clip_or_mask
-                .entry(id)
-                .or_insert(matches!(n.tag_name().name(), "clipPath" | "mask"));
+            targets.entry(id).or_default().push(n);
         }
     }
 
@@ -290,17 +313,250 @@ fn check_clip_mask_dag(doc: &usvg::roxmltree::Document<'_>) -> Result<(), Artwor
         }
     }
 
+    struct SimpleSelector {
+        tag: Option<String>,
+        id: Option<String>,
+        classes: Vec<String>,
+    }
+
+    impl SimpleSelector {
+        fn parse_rightmost(selector: &str) -> SimpleSelector {
+            // Take the rightmost compound selector after the last combinator
+            // outside `[...]` and `(...)`.
+            let bytes = selector.as_bytes();
+            let mut bracket = 0usize;
+            let mut paren = 0usize;
+            let mut split = 0usize;
+            for (i, &b) in bytes.iter().enumerate() {
+                match b {
+                    b'[' => bracket += 1,
+                    b']' => bracket = bracket.saturating_sub(1),
+                    b'(' => paren += 1,
+                    b')' => paren = paren.saturating_sub(1),
+                    b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'+' | b'~'
+                        if bracket == 0 && paren == 0 =>
+                    {
+                        split = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            let compound = selector[split..].trim();
+            let mut tag = None;
+            let mut id = None;
+            let mut classes = Vec::new();
+            let mut i = 0;
+            let cb = compound.as_bytes();
+            // Leading type selector (if not `*`, `#`, `.`, `[`, `:`).
+            if i < cb.len() && !matches!(cb[i], b'*' | b'#' | b'.' | b'[' | b':') {
+                let start = i;
+                while i < cb.len() && !matches!(cb[i], b'#' | b'.' | b'[' | b':') {
+                    i += 1;
+                }
+                let t = &compound[start..i];
+                // Strip optional namespace prefix (`svg|g`).
+                let t = t.rsplit_once('|').map_or(t, |(_, name)| name);
+                if !t.is_empty() && t != "*" {
+                    tag = Some(t.to_string());
+                }
+            } else if i < cb.len() && cb[i] == b'*' {
+                i += 1;
+            }
+            while i < cb.len() {
+                match cb[i] {
+                    b'#' => {
+                        i += 1;
+                        let start = i;
+                        while i < cb.len() && !matches!(cb[i], b'#' | b'.' | b'[' | b':') {
+                            i += 1;
+                        }
+                        if start < i {
+                            id = Some(compound[start..i].to_string());
+                        }
+                    }
+                    b'.' => {
+                        i += 1;
+                        let start = i;
+                        while i < cb.len() && !matches!(cb[i], b'#' | b'.' | b'[' | b':') {
+                            i += 1;
+                        }
+                        if start < i {
+                            classes.push(compound[start..i].to_string());
+                        }
+                    }
+                    b'[' => {
+                        i += 1;
+                        while i < cb.len() && cb[i] != b']' {
+                            i += 1;
+                        }
+                        if i < cb.len() {
+                            i += 1;
+                        }
+                    }
+                    b':' => {
+                        i += 1;
+                        let mut p = 0usize;
+                        while i < cb.len() {
+                            if cb[i] == b'(' {
+                                p += 1;
+                            } else if cb[i] == b')' {
+                                p = p.saturating_sub(1);
+                            } else if p == 0 && matches!(cb[i], b'#' | b'.' | b'[' | b':') {
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            SimpleSelector { tag, id, classes }
+        }
+
+        fn matches(&self, node: usvg::roxmltree::Node<'_, '_>) -> bool {
+            if let Some(tag) = &self.tag
+                && !node.tag_name().name().eq_ignore_ascii_case(tag)
+            {
+                return false;
+            }
+            if let Some(want_id) = &self.id
+                && node.attribute("id") != Some(want_id.as_str())
+            {
+                return false;
+            }
+            if !self.classes.is_empty() {
+                let Some(attr) = node.attribute("class") else {
+                    return false;
+                };
+                for cls in &self.classes {
+                    if !attr.split_whitespace().any(|c| c == cls) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+    }
+
+    struct CssRule {
+        selectors: Vec<SimpleSelector>,
+        refs: Vec<String>,
+    }
+
+    fn strip_css_comments(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(start) = rest.find("/*") {
+            out.push_str(&rest[..start]);
+            rest = &rest[start + 2..];
+            match rest.find("*/") {
+                Some(end) => rest = &rest[end + 2..],
+                None => return out,
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    fn parse_css_rules(css: &str, out: &mut Vec<CssRule>) {
+        // Iteratively parse `{ ... }` blocks; unwrap `@`-rules (e.g. `@media`)
+        // to inspect nested rules without recursion.
+        let mut queue = vec![css];
+        while let Some(mut s) = queue.pop() {
+            while let Some(open) = s.find('{') {
+                let prelude = s[..open].trim();
+                let after = &s[open + 1..];
+                // Find matching `}`.
+                let mut depth = 1usize;
+                let mut close = None;
+                for (i, b) in after.bytes().enumerate() {
+                    if b == b'{' {
+                        depth += 1;
+                    } else if b == b'}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(i);
+                            break;
+                        }
+                    }
+                }
+                let Some(end) = close else {
+                    // Unclosed block: conservatively treat remaining `url(#...)`
+                    // as universal.
+                    let mut raw_refs = Vec::new();
+                    extract_url_ids(after, &mut raw_refs);
+                    if !raw_refs.is_empty() {
+                        out.push(CssRule {
+                            selectors: vec![SimpleSelector {
+                                tag: None,
+                                id: None,
+                                classes: Vec::new(),
+                            }],
+                            refs: raw_refs.into_iter().map(str::to_string).collect(),
+                        });
+                    }
+                    break;
+                };
+                let body = &after[..end];
+                s = &after[end + 1..];
+                if prelude.starts_with('@') {
+                    queue.push(body);
+                    continue;
+                }
+                let mut raw_refs = Vec::new();
+                extract_url_ids(body, &mut raw_refs);
+                if raw_refs.is_empty() {
+                    continue;
+                }
+                let selectors: Vec<SimpleSelector> = prelude
+                    .split(',')
+                    .map(SimpleSelector::parse_rightmost)
+                    .collect();
+                out.push(CssRule {
+                    selectors,
+                    refs: raw_refs.into_iter().map(str::to_string).collect(),
+                });
+            }
+        }
+    }
+
+    let mut css_rules: Vec<CssRule> = Vec::new();
+    for style_node in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "style")
+    {
+        let mut text = String::new();
+        for child in style_node.children() {
+            if let Some(t) = child.text() {
+                text.push_str(t);
+            }
+        }
+        if !text.is_empty() {
+            let cleaned = strip_css_comments(&text);
+            parse_css_rules(&cleaned, &mut css_rules);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn walk<'a, 'd>(
         node: usvg::roxmltree::Node<'a, 'd>,
-        targets: &HashMap<&'a str, usvg::roxmltree::Node<'a, 'd>>,
-        is_clip_or_mask: &HashMap<&'a str, bool>,
+        targets: &HashMap<&'a str, Vec<usvg::roxmltree::Node<'a, 'd>>>,
+        css_rules: &[CssRule],
         stack: &mut Vec<usvg::roxmltree::NodeId>,
-        visits: &mut usize,
+        clip_visits: &mut usize,
+        total_visits: &mut usize,
     ) -> Result<(), ArtworkError> {
-        let mut refs = Vec::new();
+        let mut refs: Vec<&str> = Vec::new();
         for attr in ["mask", "clip-path", "style"] {
             if let Some(v) = node.attribute(attr) {
                 extract_url_ids(v, &mut refs);
+            }
+        }
+        for rule in css_rules {
+            if rule.selectors.iter().any(|sel| sel.matches(node)) {
+                for r in &rule.refs {
+                    refs.push(r.as_str());
+                }
             }
         }
         if node.tag_name().name() == "use" {
@@ -314,39 +570,50 @@ fn check_clip_mask_dag(doc: &usvg::roxmltree::Document<'_>) -> Result<(), Artwor
             }
         }
         for id in refs {
-            let Some(&target) = targets.get(id) else {
+            let Some(nodes) = targets.get(id) else {
                 continue;
             };
-            if stack.contains(&target.id()) {
-                continue;
-            }
-            if is_clip_or_mask.get(id).copied().unwrap_or(false) {
-                *visits += 1;
-                if *visits > MAX_DAG_VISITS {
+            for &target in nodes {
+                if stack.contains(&target.id()) {
+                    continue;
+                }
+                *total_visits += 1;
+                if *total_visits > MAX_TOTAL_VISITS || stack.len() >= MAX_XML_DEPTH {
                     return Err(refuse(SvgRefusal::TooManyGroups(MAX_ISOLATED + 1)));
                 }
+                if matches!(target.tag_name().name(), "clipPath" | "mask") {
+                    *clip_visits += 1;
+                    if *clip_visits > MAX_CLIP_VISITS {
+                        return Err(refuse(SvgRefusal::TooManyGroups(MAX_ISOLATED + 1)));
+                    }
+                }
+                stack.push(target.id());
+                walk(target, targets, css_rules, stack, clip_visits, total_visits)?;
+                stack.pop();
             }
-            stack.push(target.id());
-            walk(target, targets, is_clip_or_mask, stack, visits)?;
-            stack.pop();
         }
         for child in node.children().filter(|c| c.is_element()) {
-            if matches!(child.tag_name().name(), "defs" | "clipPath" | "mask") {
+            if matches!(
+                child.tag_name().name(),
+                "defs" | "clipPath" | "mask" | "style" | "symbol"
+            ) {
                 continue;
             }
-            walk(child, targets, is_clip_or_mask, stack, visits)?;
+            walk(child, targets, css_rules, stack, clip_visits, total_visits)?;
         }
         Ok(())
     }
 
     let mut stack = Vec::new();
-    let mut visits = 0usize;
+    let mut clip_visits = 0usize;
+    let mut total_visits = 0usize;
     walk(
         doc.root_element(),
         &targets,
-        &is_clip_or_mask,
+        &css_rules,
         &mut stack,
-        &mut visits,
+        &mut clip_visits,
+        &mut total_visits,
     )
 }
 

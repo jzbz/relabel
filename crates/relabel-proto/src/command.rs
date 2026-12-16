@@ -4,11 +4,11 @@
 //!
 //! Several response ids reuse values that are also request opcodes - `0x0D`,
 //! `0x0E`, `0x0F`, `0x11`, `0x12`, `0x17` and `0x19` are all echoed back
-//! unchanged, and `0xD3` is both a command the client sends and a packet the
-//! printer sends unprompted. A single shared enum would make
-//! `id == RequestId::PageStart` true for an inbound byte that means something
-//! else entirely. [`RequestId`] and [`ResponseId`] are therefore separate
-//! types that never compare equal.
+//! unchanged, and `0x14` is both a command the client sends (`PAGE_HEIGHT`)
+//! and a response the printer sends (`SET_PAGE_SIZE`). A single shared enum
+//! would make `id == RequestId::PAGE_START` true for an inbound byte that
+//! means something else entirely. [`RequestId`] and [`ResponseId`] are
+//! therefore separate types that never compare equal.
 //!
 //! # Why newtypes and not enums with a variant each
 //!
@@ -39,7 +39,8 @@ pub enum Expect {
     /// `PrinterInfo`: the response id is `0x40 + the sub-type byte requested`.
     InfoSubtype,
     /// Nothing comes back. Bitmap rows and firmware chunks are one-way, and so
-    /// are the two deliberate sacrificial sends in the V4 print flow.
+    /// are the two deliberate sacrificial sends in the
+    /// [`PrintFlow::V5`](crate::PrintFlow::V5) print flow.
     Nothing,
 }
 

@@ -41,7 +41,7 @@ pub const MAX_FRAME: usize = MAX_PAYLOAD + STANDARD_OVERHEAD;
 /// Deliberately not split into request and response types. The same struct
 /// crosses the wire both ways and the *interpretation* of `id` differs by
 /// direction - see [`crate::command::RequestId`] and
-/// [`crate::command::ResponseId`], which are two distinct enums precisely
+/// [`crate::command::ResponseId`], which are two distinct newtypes precisely
 /// because several response ids reuse request opcode values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {

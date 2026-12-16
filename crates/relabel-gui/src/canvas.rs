@@ -383,6 +383,19 @@ pub fn wire<H: CanvasHost>(host: &H, doc: Doc) -> Rc<RefCell<Canvas<H>>> {
         }};
     }
 
+    macro_rules! on_id {
+        ($setter:ident, |$id:ident $(, $arg:ident)*| $cmd:expr) => {{
+            let (weak, canvas) = (host.as_weak(), canvas.clone());
+            host.$setter(move |$id $(, $arg)*| {
+                let Ok($id) = u32::try_from($id) else { return };
+                let Some(host) = weak.upgrade() else { return };
+                let mut c = canvas.borrow_mut();
+                let out = c.doc.apply($cmd);
+                c.refresh(&host, out);
+            });
+        }};
+    }
+
     // Not through `on!`: focus arriving on an element is a request to see it, even
     // when the element was already the selection and the outcome changes nothing.
     {
@@ -394,12 +407,8 @@ pub fn wire<H: CanvasHost>(host: &H, doc: Doc) -> Rc<RefCell<Canvas<H>>> {
             c.refresh_because(&host, out, Cause::Selection);
         });
     }
-    on!(on_begin_move, |id| Cmd::BeginMove(id as u32));
-    on!(on_move_to, |id, x, y| Cmd::MoveTo {
-        id: id as u32,
-        x,
-        y
-    });
+    on_id!(on_begin_move, |id| Cmd::BeginMove(id));
+    on_id!(on_move_to, |id, x, y| Cmd::MoveTo { id, x, y });
     {
         let (weak, canvas) = (host.as_weak(), canvas.clone());
         host.on_end_move(move |committed| {
@@ -407,14 +416,14 @@ pub fn wire<H: CanvasHost>(host: &H, doc: Doc) -> Rc<RefCell<Canvas<H>>> {
             end_move(&host, &canvas, committed);
         });
     }
-    on!(on_nudge, |id, dx, dy, coarse| Cmd::Nudge {
-        id: id as u32,
+    on_id!(on_nudge, |id, dx, dy, coarse| Cmd::Nudge {
+        id,
         dx,
         dy,
         coarse
     });
-    on!(on_set_say, |id, value| Cmd::SetPlacement {
-        id: id as u32,
+    on_id!(on_set_say, |id, value| Cmd::SetPlacement {
+        id,
         value: value.to_string()
     });
     on!(on_undo, || Cmd::Undo);
