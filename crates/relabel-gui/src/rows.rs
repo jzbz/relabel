@@ -244,6 +244,7 @@ pub trait ViewHost: CanvasHost {
     fn set_scene_w(&self, px: i32);
     fn set_scene_h(&self, px: i32);
     fn set_zoom_says(&self, says: slint::SharedString);
+    fn set_mod_key(&self, key: slint::SharedString);
     /// The port in whole device pixels, less the half pixel the dot grid's anchor
     /// can add. Read when needed rather than pushed, because the layout decides it.
     fn get_view_px_w(&self) -> i32;
@@ -291,6 +292,9 @@ macro_rules! impl_view_host {
             }
             fn set_zoom_says(&self, says: slint::SharedString) {
                 <$win>::set_zoom_says(self, says)
+            }
+            fn set_mod_key(&self, key: slint::SharedString) {
+                <$win>::set_mod_key(self, key)
             }
             fn get_view_px_w(&self) -> i32 {
                 <$win>::get_view_px_w(self)
@@ -452,6 +456,10 @@ pub trait EditHost: CanvasHost {
     /// Answers whether nothing is selected afterwards, which decides whether the
     /// keyboard moves.
     fn on_delete_element(&self, f: impl FnMut(i32) -> bool + 'static);
+    fn on_duplicate_selected(&self, f: impl FnMut() -> bool + 'static);
+    fn on_toggle_lock_selected(&self, f: impl FnMut() + 'static);
+    fn on_reorder_selected(&self, f: impl FnMut(bool) + 'static);
+    fn on_hide_selected(&self, f: impl FnMut() -> bool + 'static);
     fn on_begin_resize(&self, f: impl FnMut(i32, i32) + 'static);
     fn on_resize_to(&self, f: impl FnMut(i32, i32, i32) + 'static);
 }
@@ -523,6 +531,18 @@ macro_rules! impl_edit_host {
             fn on_delete_element(&self, f: impl FnMut(i32) -> bool + 'static) {
                 <$win>::on_delete_element(self, f)
             }
+            fn on_duplicate_selected(&self, f: impl FnMut() -> bool + 'static) {
+                <$win>::on_duplicate_selected(self, f)
+            }
+            fn on_toggle_lock_selected(&self, f: impl FnMut() + 'static) {
+                <$win>::on_toggle_lock_selected(self, f)
+            }
+            fn on_reorder_selected(&self, f: impl FnMut(bool) + 'static) {
+                <$win>::on_reorder_selected(self, f)
+            }
+            fn on_hide_selected(&self, f: impl FnMut() -> bool + 'static) {
+                <$win>::on_hide_selected(self, f)
+            }
             fn on_begin_resize(&self, f: impl FnMut(i32, i32) + 'static) {
                 <$win>::on_begin_resize(self, f)
             }
@@ -538,8 +558,14 @@ pub trait PresetRow: Clone + 'static {
     fn of(offer: &crate::fresh::Offer) -> Self;
 }
 
+/// The Label & media properties struct, whichever compiled component it belongs to.
+pub trait MediaRow: Clone + 'static {
+    fn of(form: &crate::media_pane::MediaForm) -> Self;
+    fn into_form(self) -> crate::media_pane::MediaForm;
+}
+
 /// The file half of a window: the File bar, the title, the question about unsaved
-/// work, the New label pane and the About pane.
+/// work, the New label pane, the Label & media pane and the About pane.
 ///
 /// Over the other three halves rather than beside them, because a file command
 /// replaces the document every one of them shows and ends with the keyboard on the
@@ -547,12 +573,16 @@ pub trait PresetRow: Clone + 'static {
 /// [`ToolRow::plain`].
 pub trait FileHost: InsHost + EditHost + ViewHost {
     type Preset: PresetRow;
+    type Media: MediaRow;
 
     fn set_doc_title(&self, title: slint::SharedString);
     fn set_file_tools(&self, tools: slint::ModelRc<Self::Tool>);
     fn set_new_presets(&self, presets: slint::ModelRc<Self::Preset>);
     fn set_new_note(&self, note: slint::SharedString);
     fn get_new_note(&self) -> slint::SharedString;
+    fn set_media_start(&self, form: Self::Media);
+    fn set_media_note(&self, note: slint::SharedString);
+    fn get_media_note(&self) -> slint::SharedString;
     fn invoke_show_unsaved(&self, question: slint::SharedString);
     /// The printer, the head, the two together as the field's description, the
     /// length along the feed the field starts at, and the hint below it.
@@ -564,6 +594,14 @@ pub trait FileHost: InsHost + EditHost + ViewHost {
         feed: slint::SharedString,
         hint: slint::SharedString,
     );
+    fn invoke_update_new(
+        &self,
+        printer: slint::SharedString,
+        across: slint::SharedString,
+        about: slint::SharedString,
+        hint: slint::SharedString,
+    );
+    fn invoke_show_media(&self);
     /// The version, the copyright, the licence, the repository, where the notices
     /// are, and the
     /// trademark line: `about`'s.
@@ -591,7 +629,12 @@ pub trait FileHost: InsHost + EditHost + ViewHost {
     fn on_new_check(&self, f: impl FnMut(slint::SharedString) -> bool + 'static);
     fn on_new_make(&self, f: impl FnMut(slint::SharedString) + 'static);
     fn on_new_preset(&self, f: impl FnMut(i32) + 'static);
+    fn on_new_cycle_model(&self, f: impl FnMut(i32, slint::SharedString) + 'static);
+    fn on_new_ruler(&self, f: impl FnMut() + 'static);
     fn on_new_cancel(&self, f: impl FnMut() + 'static);
+    fn on_media_apply(&self, f: impl FnMut(Self::Media) -> bool + 'static);
+    fn on_media_unhide_all(&self, f: impl FnMut() + 'static);
+    fn on_media_closed(&self, f: impl FnMut() + 'static);
     /// Artwork asked for, by [`EditHost::invoke_import_artwork`]: -1 for a new
     /// image, otherwise the element to import it into again.
     fn on_import_artwork(&self, f: impl FnMut(i32) + 'static);
@@ -599,11 +642,11 @@ pub trait FileHost: InsHost + EditHost + ViewHost {
     fn on_field_action(&self, f: impl FnMut(i32) + 'static);
 }
 
-/// Bind a compiled shell window and its preset struct to [`crate::file`]. Once for
-/// the application, once in each test file that wires the files.
+/// Bind a compiled shell window and its preset/media structs to [`crate::file`].
+/// Once for the application, once in each test file that wires the files.
 #[macro_export]
 macro_rules! impl_file_host {
-    ($win:ty, $preset:path) => {
+    ($win:ty, $preset:path, $media:path) => {
         impl $crate::rows::PresetRow for $preset {
             fn of(o: &$crate::fresh::Offer) -> $preset {
                 $preset {
@@ -615,8 +658,54 @@ macro_rules! impl_file_host {
             }
         }
 
+        impl $crate::rows::MediaRow for $media {
+            fn of(f: &$crate::media_pane::MediaForm) -> $media {
+                $media {
+                    summary: f.summary.as_str().into(),
+                    shape_kind: f.shape_kind,
+                    shape_radius: f.shape_radius.as_str().into(),
+                    tail_mode: f.tail_mode,
+                    tail_len: f.tail_len.as_str().into(),
+                    tail_axis: f.tail_axis,
+                    fold_at: f.fold_at.as_str().into(),
+                    fold_parts: f.fold_parts.as_str().into(),
+                    fold_axis: f.fold_axis,
+                    repeat_mode: f.repeat_mode,
+                    inset_feed_start: f.inset_feed_start.as_str().into(),
+                    inset_feed_end: f.inset_feed_end.as_str().into(),
+                    inset_head_start: f.inset_head_start.as_str().into(),
+                    inset_head_end: f.inset_head_end.as_str().into(),
+                    csv_path: f.csv_path.as_str().into(),
+                    hidden_summary: f.hidden_summary.as_str().into(),
+                    hidden_count: f.hidden_count,
+                }
+            }
+            fn into_form(self) -> $crate::media_pane::MediaForm {
+                $crate::media_pane::MediaForm {
+                    summary: self.summary.into(),
+                    shape_kind: self.shape_kind,
+                    shape_radius: self.shape_radius.into(),
+                    tail_mode: self.tail_mode,
+                    tail_len: self.tail_len.into(),
+                    tail_axis: self.tail_axis,
+                    fold_at: self.fold_at.into(),
+                    fold_parts: self.fold_parts.into(),
+                    fold_axis: self.fold_axis,
+                    repeat_mode: self.repeat_mode,
+                    inset_feed_start: self.inset_feed_start.into(),
+                    inset_feed_end: self.inset_feed_end.into(),
+                    inset_head_start: self.inset_head_start.into(),
+                    inset_head_end: self.inset_head_end.into(),
+                    csv_path: self.csv_path.into(),
+                    hidden_summary: self.hidden_summary.into(),
+                    hidden_count: self.hidden_count,
+                }
+            }
+        }
+
         impl $crate::rows::FileHost for $win {
             type Preset = $preset;
+            type Media = $media;
 
             fn set_doc_title(&self, title: slint::SharedString) {
                 <$win>::set_doc_title(self, title)
@@ -636,6 +725,15 @@ macro_rules! impl_file_host {
             fn get_new_note(&self) -> slint::SharedString {
                 <$win>::get_new_note(self)
             }
+            fn set_media_start(&self, form: $media) {
+                <$win>::set_media_start(self, form)
+            }
+            fn set_media_note(&self, note: slint::SharedString) {
+                <$win>::set_media_note(self, note)
+            }
+            fn get_media_note(&self) -> slint::SharedString {
+                <$win>::get_media_note(self)
+            }
             fn invoke_show_unsaved(&self, question: slint::SharedString) {
                 <$win>::invoke_show_unsaved(self, question)
             }
@@ -648,6 +746,18 @@ macro_rules! impl_file_host {
                 hint: slint::SharedString,
             ) {
                 <$win>::invoke_show_new(self, printer, across, about, feed, hint)
+            }
+            fn invoke_update_new(
+                &self,
+                printer: slint::SharedString,
+                across: slint::SharedString,
+                about: slint::SharedString,
+                hint: slint::SharedString,
+            ) {
+                <$win>::invoke_update_new(self, printer, across, about, hint)
+            }
+            fn invoke_show_media(&self) {
+                <$win>::invoke_show_media(self)
             }
             fn invoke_show_about(
                 &self,
@@ -695,8 +805,23 @@ macro_rules! impl_file_host {
             fn on_new_preset(&self, f: impl FnMut(i32) + 'static) {
                 <$win>::on_new_preset(self, f)
             }
+            fn on_new_cycle_model(&self, f: impl FnMut(i32, slint::SharedString) + 'static) {
+                <$win>::on_new_cycle_model(self, f)
+            }
+            fn on_new_ruler(&self, f: impl FnMut() + 'static) {
+                <$win>::on_new_ruler(self, f)
+            }
             fn on_new_cancel(&self, f: impl FnMut() + 'static) {
                 <$win>::on_new_cancel(self, f)
+            }
+            fn on_media_apply(&self, f: impl FnMut($media) -> bool + 'static) {
+                <$win>::on_media_apply(self, f)
+            }
+            fn on_media_unhide_all(&self, f: impl FnMut() + 'static) {
+                <$win>::on_media_unhide_all(self, f)
+            }
+            fn on_media_closed(&self, f: impl FnMut() + 'static) {
+                <$win>::on_media_closed(self, f)
             }
             fn on_import_artwork(&self, f: impl FnMut(i32) + 'static) {
                 <$win>::on_import_artwork(self, f)
@@ -782,12 +907,41 @@ pub trait PrintHost: FileHost {
     fn set_preview_density_range(&self, range: slint::SharedString);
     fn set_preview_label_types(&self, faces: slint::ModelRc<slint::SharedString>);
     fn set_preview_label_type(&self, index: i32);
+    fn set_preview_csv_shown(&self, shown: bool);
+    fn set_preview_csv_says(&self, says: slint::SharedString);
+    fn set_preview_csv_can_prev(&self, can: bool);
+    fn set_preview_csv_can_next(&self, can: bool);
+    fn set_preview_csv_can_clear(&self, can: bool);
     /// Where the keyboard goes: `printing::Focus::token`. Read by the pane when it
     /// opens, and again whenever the serial below changes.
     fn set_preview_focus_to(&self, to: i32);
     fn set_preview_focus_serial(&self, serial: i32);
     fn get_preview_focus_serial(&self) -> i32;
     fn invoke_show_preview(&self);
+    fn set_printer_pane_step(&self, step: slint::SharedString);
+    fn set_printer_pane_connected(&self, connected: bool);
+    fn set_printer_pane_scanning(&self, scanning: bool);
+    fn set_printer_pane_show_all(&self, show_all: bool);
+    fn set_printer_pane_ble_devices(&self, devices: slint::ModelRc<Self::Choice>);
+    fn set_printer_pane_saved_printers(&self, saved: slint::ModelRc<Self::Choice>);
+    fn set_printer_pane_serial_note(&self, text: slint::SharedString);
+    fn set_printer_pane_serial_ports(&self, ports: slint::ModelRc<Self::Choice>);
+    fn set_printer_pane_identity(&self, text: slint::SharedString);
+    fn set_printer_pane_state(&self, text: slint::SharedString);
+    fn set_printer_pane_rfid_note(&self, text: slint::SharedString);
+    fn set_printer_pane_rfid(&self, text: slint::SharedString);
+    fn set_printer_pane_can_remember_roll(&self, can: bool);
+    fn set_printer_pane_calibration_warning(&self, text: slint::SharedString);
+    fn set_printer_pane_candidate_models(&self, models: slint::ModelRc<Self::Choice>);
+    fn set_printer_pane_overrides_banner(&self, text: slint::SharedString);
+    fn set_printer_pane_override_flow(&self, flow: i32);
+    fn set_printer_pane_override_head(&self, head: slint::SharedString);
+    fn set_printer_pane_override_pace(&self, pace: slint::SharedString);
+    fn set_printer_pane_override_zero_counters(&self, zero: bool);
+    fn set_printer_pane_action_note(&self, text: slint::SharedString);
+    fn set_printer_pane_trace_summary(&self, text: slint::SharedString);
+    fn set_printer_pane_trace(&self, text: slint::SharedString);
+    fn invoke_show_printer(&self);
 
     /// 0 is the primary slot, 1 is Close, 2 is the job slot.
     fn on_preview_act(&self, f: impl FnMut(i32) + 'static);
@@ -801,9 +955,33 @@ pub trait PrintHost: FileHost {
     fn on_preview_density_written(&self, f: impl FnMut(slint::SharedString) + 'static);
     /// A label type, by its place in the model's list.
     fn on_preview_label_type_chosen(&self, f: impl FnMut(i32) + 'static);
+    fn on_preview_csv_step(&self, f: impl FnMut(i32) + 'static);
+    fn on_preview_csv_load(&self, f: impl FnMut() + 'static);
+    fn on_preview_csv_clear(&self, f: impl FnMut() + 'static);
     /// The height the pane leaves its image, in logical pixels: as it opens, and
     /// whenever the window, or what the pane shows besides the image, moves it.
     fn on_preview_image_room(&self, f: impl FnMut(f32) + 'static);
+    fn on_printer_scan_ble(&self, f: impl FnMut() + 'static);
+    fn on_printer_toggle_show_all(&self, f: impl FnMut() + 'static);
+    fn on_printer_stop_or_disconnect(&self, f: impl FnMut() + 'static);
+    fn on_printer_connect_ble(&self, f: impl FnMut(i32) + 'static);
+    fn on_printer_forget_saved(&self, f: impl FnMut(i32) + 'static);
+    fn on_printer_scan_serial(&self, f: impl FnMut() + 'static);
+    fn on_printer_connect_serial(&self, f: impl FnMut(i32) + 'static);
+    fn on_printer_connect_serial_path(&self, f: impl FnMut(slint::SharedString) + 'static);
+    fn on_printer_refresh_state(&self, f: impl FnMut() + 'static);
+    fn on_printer_read_rfid(&self, f: impl FnMut() + 'static);
+    fn on_printer_remember_roll(&self, f: impl FnMut() + 'static);
+    fn on_printer_run_action(&self, f: impl FnMut(i32, i32) + 'static);
+    fn on_printer_choose_candidate(&self, f: impl FnMut(i32) + 'static);
+    fn on_printer_apply_overrides(
+        &self,
+        f: impl FnMut(i32, slint::SharedString, slint::SharedString, bool) + 'static,
+    );
+    fn on_printer_reset_overrides(&self, f: impl FnMut() + 'static);
+    fn on_printer_refresh_trace(&self, f: impl FnMut() + 'static);
+    fn on_printer_copy_trace(&self, f: impl FnMut() + 'static);
+    fn on_printer_closed(&self, f: impl FnMut() + 'static);
 }
 
 /// Bind a compiled shell window and its two structs to [`crate::print`]. Once for
@@ -944,6 +1122,21 @@ macro_rules! impl_print_host {
             fn set_preview_label_type(&self, index: i32) {
                 <$win>::set_preview_label_type(self, index)
             }
+            fn set_preview_csv_shown(&self, shown: bool) {
+                <$win>::set_preview_csv_shown(self, shown)
+            }
+            fn set_preview_csv_says(&self, says: slint::SharedString) {
+                <$win>::set_preview_csv_says(self, says)
+            }
+            fn set_preview_csv_can_prev(&self, can: bool) {
+                <$win>::set_preview_csv_can_prev(self, can)
+            }
+            fn set_preview_csv_can_next(&self, can: bool) {
+                <$win>::set_preview_csv_can_next(self, can)
+            }
+            fn set_preview_csv_can_clear(&self, can: bool) {
+                <$win>::set_preview_csv_can_clear(self, can)
+            }
             fn set_preview_focus_to(&self, to: i32) {
                 <$win>::set_preview_focus_to(self, to)
             }
@@ -955,6 +1148,78 @@ macro_rules! impl_print_host {
             }
             fn invoke_show_preview(&self) {
                 <$win>::invoke_show_preview(self)
+            }
+            fn set_printer_pane_step(&self, step: slint::SharedString) {
+                <$win>::set_printer_pane_step(self, step)
+            }
+            fn set_printer_pane_connected(&self, connected: bool) {
+                <$win>::set_printer_pane_connected(self, connected)
+            }
+            fn set_printer_pane_scanning(&self, scanning: bool) {
+                <$win>::set_printer_pane_scanning(self, scanning)
+            }
+            fn set_printer_pane_show_all(&self, show_all: bool) {
+                <$win>::set_printer_pane_show_all(self, show_all)
+            }
+            fn set_printer_pane_ble_devices(&self, devices: slint::ModelRc<$choice>) {
+                <$win>::set_printer_pane_ble_devices(self, devices)
+            }
+            fn set_printer_pane_saved_printers(&self, saved: slint::ModelRc<$choice>) {
+                <$win>::set_printer_pane_saved_printers(self, saved)
+            }
+            fn set_printer_pane_serial_note(&self, text: slint::SharedString) {
+                <$win>::set_printer_pane_serial_note(self, text)
+            }
+            fn set_printer_pane_serial_ports(&self, ports: slint::ModelRc<$choice>) {
+                <$win>::set_printer_pane_serial_ports(self, ports)
+            }
+            fn set_printer_pane_identity(&self, text: slint::SharedString) {
+                <$win>::set_printer_pane_identity(self, text)
+            }
+            fn set_printer_pane_state(&self, text: slint::SharedString) {
+                <$win>::set_printer_pane_state(self, text)
+            }
+            fn set_printer_pane_rfid_note(&self, text: slint::SharedString) {
+                <$win>::set_printer_pane_rfid_note(self, text)
+            }
+            fn set_printer_pane_rfid(&self, text: slint::SharedString) {
+                <$win>::set_printer_pane_rfid(self, text)
+            }
+            fn set_printer_pane_can_remember_roll(&self, can: bool) {
+                <$win>::set_printer_pane_can_remember_roll(self, can)
+            }
+            fn set_printer_pane_calibration_warning(&self, text: slint::SharedString) {
+                <$win>::set_printer_pane_calibration_warning(self, text)
+            }
+            fn set_printer_pane_candidate_models(&self, models: slint::ModelRc<$choice>) {
+                <$win>::set_printer_pane_candidate_models(self, models)
+            }
+            fn set_printer_pane_overrides_banner(&self, text: slint::SharedString) {
+                <$win>::set_printer_pane_overrides_banner(self, text)
+            }
+            fn set_printer_pane_override_flow(&self, flow: i32) {
+                <$win>::set_printer_pane_override_flow(self, flow)
+            }
+            fn set_printer_pane_override_head(&self, head: slint::SharedString) {
+                <$win>::set_printer_pane_override_head(self, head)
+            }
+            fn set_printer_pane_override_pace(&self, pace: slint::SharedString) {
+                <$win>::set_printer_pane_override_pace(self, pace)
+            }
+            fn set_printer_pane_override_zero_counters(&self, zero: bool) {
+                <$win>::set_printer_pane_override_zero_counters(self, zero)
+            }
+            fn set_printer_pane_action_note(&self, text: slint::SharedString) {
+                <$win>::set_printer_pane_action_note(self, text)
+            }
+            fn set_printer_pane_trace_summary(&self, text: slint::SharedString) {
+                <$win>::set_printer_pane_trace_summary(self, text)
+            }
+            fn set_printer_pane_trace(&self, text: slint::SharedString) {
+                <$win>::set_printer_pane_trace(self, text)
+            }
+            fn invoke_show_printer(&self) {
+                <$win>::invoke_show_printer(self)
             }
             fn on_preview_act(&self, f: impl FnMut(i32) + 'static) {
                 <$win>::on_preview_act(self, f)
@@ -974,8 +1239,74 @@ macro_rules! impl_print_host {
             fn on_preview_label_type_chosen(&self, f: impl FnMut(i32) + 'static) {
                 <$win>::on_preview_label_type_chosen(self, f)
             }
+            fn on_preview_csv_step(&self, f: impl FnMut(i32) + 'static) {
+                <$win>::on_preview_csv_step(self, f)
+            }
+            fn on_preview_csv_load(&self, f: impl FnMut() + 'static) {
+                <$win>::on_preview_csv_load(self, f)
+            }
+            fn on_preview_csv_clear(&self, f: impl FnMut() + 'static) {
+                <$win>::on_preview_csv_clear(self, f)
+            }
             fn on_preview_image_room(&self, f: impl FnMut(f32) + 'static) {
                 <$win>::on_preview_image_room(self, f)
+            }
+            fn on_printer_scan_ble(&self, f: impl FnMut() + 'static) {
+                <$win>::on_printer_scan_ble(self, f)
+            }
+            fn on_printer_toggle_show_all(&self, f: impl FnMut() + 'static) {
+                <$win>::on_printer_toggle_show_all(self, f)
+            }
+            fn on_printer_stop_or_disconnect(&self, f: impl FnMut() + 'static) {
+                <$win>::on_printer_stop_or_disconnect(self, f)
+            }
+            fn on_printer_connect_ble(&self, f: impl FnMut(i32) + 'static) {
+                <$win>::on_printer_connect_ble(self, f)
+            }
+            fn on_printer_forget_saved(&self, f: impl FnMut(i32) + 'static) {
+                <$win>::on_printer_forget_saved(self, f)
+            }
+            fn on_printer_scan_serial(&self, f: impl FnMut() + 'static) {
+                <$win>::on_printer_scan_serial(self, f)
+            }
+            fn on_printer_connect_serial(&self, f: impl FnMut(i32) + 'static) {
+                <$win>::on_printer_connect_serial(self, f)
+            }
+            fn on_printer_connect_serial_path(&self, f: impl FnMut(slint::SharedString) + 'static) {
+                <$win>::on_printer_connect_serial_path(self, f)
+            }
+            fn on_printer_refresh_state(&self, f: impl FnMut() + 'static) {
+                <$win>::on_printer_refresh_state(self, f)
+            }
+            fn on_printer_read_rfid(&self, f: impl FnMut() + 'static) {
+                <$win>::on_printer_read_rfid(self, f)
+            }
+            fn on_printer_remember_roll(&self, f: impl FnMut() + 'static) {
+                <$win>::on_printer_remember_roll(self, f)
+            }
+            fn on_printer_run_action(&self, f: impl FnMut(i32, i32) + 'static) {
+                <$win>::on_printer_run_action(self, f)
+            }
+            fn on_printer_choose_candidate(&self, f: impl FnMut(i32) + 'static) {
+                <$win>::on_printer_choose_candidate(self, f)
+            }
+            fn on_printer_apply_overrides(
+                &self,
+                f: impl FnMut(i32, slint::SharedString, slint::SharedString, bool) + 'static,
+            ) {
+                <$win>::on_printer_apply_overrides(self, f)
+            }
+            fn on_printer_reset_overrides(&self, f: impl FnMut() + 'static) {
+                <$win>::on_printer_reset_overrides(self, f)
+            }
+            fn on_printer_refresh_trace(&self, f: impl FnMut() + 'static) {
+                <$win>::on_printer_refresh_trace(self, f)
+            }
+            fn on_printer_copy_trace(&self, f: impl FnMut() + 'static) {
+                <$win>::on_printer_copy_trace(self, f)
+            }
+            fn on_printer_closed(&self, f: impl FnMut() + 'static) {
+                <$win>::on_printer_closed(self, f)
             }
         }
     };

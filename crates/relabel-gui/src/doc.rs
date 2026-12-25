@@ -34,8 +34,8 @@ use crate::ins::{self, Field};
 use crate::make;
 use relabel_proto::PrintDirection;
 use relabel_render::document::{
-    Canvas, Common, Element, ElementId, ElementOrRaw, ImageEl, ImageFit, ImageHalftone, Label,
-    RectDots, Rot,
+    Canvas, Common, Element, ElementId, ElementOrRaw, ImageEl, ImageFit, ImageHalftone, Insets,
+    Label, Media, RectDots, Repeat, Rot,
 };
 use relabel_render::media::{Bounds, Keepout};
 use relabel_render::rasterise;
@@ -63,7 +63,7 @@ const UNDO_DEPTH: usize = 50;
 const UNDO_MAX_BYTES: usize = 64 << 20;
 
 /// One edit. Every gesture the canvas can make is one of these.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
     /// Selection follows focus, so this arrives from a click and from Tab alike.
     Select(Option<ElementId>),
@@ -130,6 +130,30 @@ pub enum Cmd {
     Delete {
         id: Option<ElementId>,
     },
+    /// Clone the selected element slightly offset, unlocked, on top of the z-order.
+    Duplicate {
+        id: Option<ElementId>,
+    },
+    /// Flip the selected element's `locked` flag.
+    ToggleLock {
+        id: Option<ElementId>,
+    },
+    /// Move the selected element one step forward (`true`) or backward (`false`)
+    /// among drawable elements in document z-order.
+    Reorder {
+        id: Option<ElementId>,
+        forward: bool,
+    },
+    /// Hide or show an element.
+    SetHidden {
+        id: Option<ElementId>,
+        hidden: bool,
+    },
+    /// Make every hidden element visible again.
+    UnhideAll,
+    /// Update media geometry (shape, tail, fold), repeat mode, canvas insets,
+    /// and optional CSV data binding.
+    SetMedia(Box<MediaPatch>),
     /// Pointer down on a grip: open one undo step for the resize that follows.
     BeginResize {
         id: ElementId,
@@ -142,6 +166,15 @@ pub enum Cmd {
         right: i32,
         bottom: i32,
     },
+}
+
+/// Replacement label-level media geometry, repeat mode, insets, and data binding.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaPatch {
+    pub media: Media,
+    pub repeat: Repeat,
+    pub inset: Insets,
+    pub data: Option<relabel_render::document::DataBinding>,
 }
 
 /// Artwork that has been read and decoded, and where it goes.
@@ -501,6 +534,16 @@ impl Doc {
             .count()
     }
 
+    /// Known elements currently marked `hidden`.
+    pub fn hidden_count(&self) -> usize {
+        self.label
+            .elements
+            .iter()
+            .filter_map(ElementOrRaw::known)
+            .filter(|e| e.common().hidden)
+            .count()
+    }
+
     fn shown_of_element(&self, e: &Element) -> Shown {
         let c = e.common();
         let drawn = geom::as_drawn(c.frame, c.rot);
@@ -559,7 +602,7 @@ impl Doc {
             } else {
                 self.redo.last()
             };
-            if top.is_some_and(|(l, _)| drawable_ids(l) != drawable_ids(&self.label)) {
+            if top.is_some_and(|(l, _)| drawable_id_order(l) != drawable_id_order(&self.label)) {
                 let word = if undo { "undo" } else { "redo" };
                 return Outcome::note(
                     Effect::Nothing,
@@ -638,11 +681,26 @@ impl Doc {
                 self.pressed = false;
                 out.also(self.commit_staged())
             }
-            Cmd::Create(_) | Cmd::Delete { .. } | Cmd::Import(_) if self.pressed => {
+            Cmd::Create(_)
+            | Cmd::Delete { .. }
+            | Cmd::Import(_)
+            | Cmd::Duplicate { .. }
+            | Cmd::ToggleLock { .. }
+            | Cmd::Reorder { .. }
+            | Cmd::SetHidden { .. }
+            | Cmd::UnhideAll
+            | Cmd::SetMedia(_)
+                if self.pressed =>
+            {
                 let doing = match &cmd {
                     Cmd::Create(_) => "adding",
                     Cmd::Import(i) if i.into.is_none() => "adding",
                     Cmd::Import(_) => "importing",
+                    Cmd::Duplicate { .. } => "duplicating",
+                    Cmd::ToggleLock { .. } => "locking",
+                    Cmd::Reorder { .. } => "reordering",
+                    Cmd::SetHidden { .. } | Cmd::UnhideAll => "hiding",
+                    Cmd::SetMedia(_) => "changing label properties",
                     _ => "deleting",
                 };
                 Outcome::note(
@@ -653,6 +711,20 @@ impl Doc {
             Cmd::Create(kind) => self.create(kind),
             Cmd::Import(i) => self.import(*i),
             Cmd::Delete { id } => self.delete(id),
+            Cmd::Duplicate { id } => self.duplicate(id),
+            Cmd::ToggleLock { id } => self.toggle_lock(id),
+            Cmd::Reorder { id, forward } => self.reorder(id, forward),
+            Cmd::SetHidden { id, hidden } => self.set_hidden(id, hidden),
+            Cmd::UnhideAll => self.unhide_all(),
+            Cmd::SetMedia(patch) => {
+                let MediaPatch {
+                    media,
+                    repeat,
+                    inset,
+                    data,
+                } = *patch;
+                self.set_media(media, repeat, inset, data)
+            }
             Cmd::BeginResize { id, grip } => self.begin_resize(id, grip),
             Cmd::ResizeTo { id, right, bottom } => self.resize_to(id, right, bottom),
             Cmd::Nudge { .. } | Cmd::SetPlacement { .. } | Cmd::StepField { .. } if held => {
@@ -1487,6 +1559,195 @@ impl Doc {
         Outcome::note(Effect::Everything, said)
     }
 
+    fn duplicate(&mut self, id: Option<ElementId>) -> Outcome {
+        let Some(id) = id else {
+            return Outcome::note(Effect::Nothing, "nothing is selected to duplicate".into());
+        };
+        let Some(orig) = self.label.drawable().find(|e| e.common().id == id).cloned() else {
+            return Outcome::nothing();
+        };
+        if self.label.elements.len() >= relabel_render::document::MAX_ELEMENTS {
+            return Outcome::note(
+                Effect::Nothing,
+                format!(
+                    "this label already has {} elements, the most relabel supports",
+                    relabel_render::document::MAX_ELEMENTS
+                ),
+            );
+        }
+        let Some(new_id) = self.allocate_id() else {
+            return Outcome::note(Effect::Nothing, "no element id is free".into());
+        };
+        let orig_heading = ins::heading(&orig);
+        let mm = geom::millimetre(self.label.canvas.dpmm);
+        let mut copy = orig;
+        let c = ins::common_of(&mut copy);
+        c.id = new_id;
+        c.locked = false;
+        c.hidden = false;
+        let drawn = geom::as_drawn(c.frame, c.rot);
+        let (feed, head) = geom::keep_reachable(
+            &self.bounds,
+            drawn,
+            c.frame.feed.saturating_add(mm),
+            c.frame.head.saturating_add(mm),
+        );
+        c.frame.feed = feed;
+        c.frame.head = head;
+        let new_heading = ins::heading(&copy);
+        self.push_new(copy);
+        Outcome::note(
+            Effect::Everything,
+            format!("duplicated {orig_heading} as {new_heading}"),
+        )
+    }
+
+    fn toggle_lock(&mut self, id: Option<ElementId>) -> Outcome {
+        let Some(id) = id else {
+            return Outcome::note(
+                Effect::Nothing,
+                "nothing is selected to lock or unlock".into(),
+            );
+        };
+        let Some(e) = self.label.drawable().find(|e| e.common().id == id) else {
+            return Outcome::nothing();
+        };
+        let next_locked = !e.common().locked;
+        let heading = ins::heading(e);
+        let before = (self.label.clone(), self.rev);
+        if let Some(c) = self.common_mut(id) {
+            c.locked = next_locked;
+        }
+        self.push_undo(before);
+        self.touch();
+        let verb = if next_locked { "locked" } else { "unlocked" };
+        Outcome::note(Effect::Row(id), format!("{verb} {heading}"))
+    }
+
+    fn reorder(&mut self, id: Option<ElementId>, forward: bool) -> Outcome {
+        let Some(id) = id else {
+            return Outcome::note(Effect::Nothing, "nothing is selected to reorder".into());
+        };
+        let Some(idx) = self.label.elements.iter().position(|e| {
+            e.known()
+                .is_some_and(|k| k.common().id == id && !k.common().hidden)
+        }) else {
+            return Outcome::nothing();
+        };
+        let heading = self
+            .label
+            .elements
+            .get(idx)
+            .and_then(ElementOrRaw::known)
+            .map(ins::heading)
+            .unwrap_or_default();
+        let target_idx = if forward {
+            ((idx + 1)..self.label.elements.len()).find(|&j| {
+                self.label.elements[j]
+                    .known()
+                    .is_some_and(|k| !k.common().hidden)
+            })
+        } else {
+            (0..idx).rev().find(|&j| {
+                self.label.elements[j]
+                    .known()
+                    .is_some_and(|k| !k.common().hidden)
+            })
+        };
+        let Some(dest) = target_idx else {
+            let end = if forward { "front" } else { "back" };
+            return Outcome::note(
+                Effect::Nothing,
+                format!("{heading} is already at the {end}"),
+            );
+        };
+        let before = (self.label.clone(), self.rev);
+        let elem = self.label.elements.remove(idx);
+        self.label.elements.insert(dest, elem);
+        self.push_undo(before);
+        self.touch();
+        let dir = if forward { "forward" } else { "backward" };
+        Outcome::note(Effect::Everything, format!("moved {heading} {dir}"))
+    }
+
+    fn set_hidden(&mut self, id: Option<ElementId>, hidden: bool) -> Outcome {
+        let Some(id) = id else {
+            return Outcome::note(Effect::Nothing, "nothing is selected to hide".into());
+        };
+        let Some(e) = self.element(id) else {
+            return Outcome::nothing();
+        };
+        if e.common().hidden == hidden {
+            return Outcome::nothing();
+        }
+        if hidden && e.common().locked {
+            let name = describe(id, &e.common().name);
+            return Outcome::note(Effect::Nothing, format!("{name} is locked"));
+        }
+        let heading = ins::heading(e);
+        let before = (self.label.clone(), self.rev);
+        if let Some(c) = self.common_mut(id) {
+            c.hidden = hidden;
+        }
+        self.push_undo(before);
+        self.touch();
+        if hidden && self.selected == Some(id) {
+            self.selected = None;
+        }
+        let note = if hidden {
+            format!("hid {heading}; use Label properties to show hidden elements")
+        } else {
+            format!("showed {heading}")
+        };
+        Outcome::note(Effect::Everything, note)
+    }
+
+    fn unhide_all(&mut self) -> Outcome {
+        let count = self.hidden_count();
+        if count == 0 {
+            return Outcome::note(Effect::Nothing, "no elements are hidden".into());
+        }
+        let before = (self.label.clone(), self.rev);
+        for item in &mut self.label.elements {
+            if let ElementOrRaw::Known(e) = item {
+                ins::common_of(e).hidden = false;
+            }
+        }
+        self.push_undo(before);
+        self.touch();
+        let note = if count == 1 {
+            "showed 1 hidden element".into()
+        } else {
+            format!("showed {count} hidden elements")
+        };
+        Outcome::note(Effect::Everything, note)
+    }
+
+    fn set_media(
+        &mut self,
+        media: Media,
+        repeat: Repeat,
+        inset: Insets,
+        data: Option<relabel_render::document::DataBinding>,
+    ) -> Outcome {
+        if self.label.media == media
+            && self.label.repeat == repeat
+            && self.label.canvas.inset == inset
+            && self.label.data == data
+        {
+            return Outcome::nothing();
+        }
+        let before = (self.label.clone(), self.rev);
+        self.label.media = media;
+        self.label.repeat = repeat;
+        self.label.canvas.inset = inset;
+        self.label.data = data;
+        self.bounds = Bounds::of(&self.label);
+        self.push_undo(before);
+        self.touch();
+        Outcome::note(Effect::Everything, "updated label properties".into())
+    }
+
     fn nudge(&mut self, id: ElementId, dx: i32, dy: i32, coarse: bool) -> Outcome {
         let step = if coarse {
             geom::millimetre(self.label.canvas.dpmm)
@@ -1736,6 +1997,11 @@ fn both(a: Option<String>, b: Option<String>) -> Option<String> {
 
 /// The ids of the elements a label draws, which are the rows the canvas holds.
 fn drawable_ids(label: &Label) -> std::collections::BTreeSet<ElementId> {
+    label.drawable().map(|e| e.common().id).collect()
+}
+
+/// The ids of the elements a label draws in z-order.
+fn drawable_id_order(label: &Label) -> Vec<ElementId> {
     label.drawable().map(|e| e.common().id).collect()
 }
 
@@ -4388,5 +4654,102 @@ mod tests {
         let a = doc();
         let b = doc();
         assert_ne!(a.doc_id(), b.doc_id());
+    }
+
+    #[test]
+    fn duplicate_lock_reorder_hide_and_media_commands_are_undoable() {
+        use relabel_render::document::{Axis, Fold, Insets, KnownShape, MediaShape, Repeat, Tail};
+
+        let mut d = doc();
+        d.apply(Cmd::Select(Some(1)));
+
+        // Duplicate creates an unlocked copy offset by 1 mm (8 dots) and selects it.
+        let out = d.apply(Cmd::Duplicate { id: Some(1) });
+        assert_eq!(out.effect, Effect::Everything);
+        let copy_id = d.selected().expect("copy selected");
+        assert_ne!(copy_id, 1);
+        assert_eq!(frame_of(&d, copy_id).feed, frame_of(&d, 1).feed + 8);
+        assert_eq!(frame_of(&d, copy_id).head, frame_of(&d, 1).head + 8);
+
+        // ToggleLock locks and unlocks; a locked element cannot be hidden or deleted.
+        let out = d.apply(Cmd::ToggleLock { id: Some(copy_id) });
+        assert_eq!(out.effect, Effect::Row(copy_id));
+        assert!(d.shown_one(copy_id).unwrap().locked);
+        let hide_locked = d.apply(Cmd::SetHidden {
+            id: Some(copy_id),
+            hidden: true,
+        });
+        assert_eq!(hide_locked.effect, Effect::Nothing);
+        assert!(hide_locked.note.unwrap().contains("locked"));
+
+        // Unlock and reorder backward/forward.
+        d.apply(Cmd::ToggleLock { id: Some(copy_id) });
+        assert!(!d.shown_one(copy_id).unwrap().locked);
+        let order_before: Vec<_> = d.shown().into_iter().map(|s| s.id).collect();
+        assert_eq!(order_before, vec![1, 2, copy_id]);
+        d.apply(Cmd::Reorder {
+            id: Some(copy_id),
+            forward: false,
+        });
+        let order_after: Vec<_> = d.shown().into_iter().map(|s| s.id).collect();
+        assert_eq!(order_after, vec![1, copy_id, 2]);
+        d.apply(Cmd::Reorder {
+            id: Some(copy_id),
+            forward: true,
+        });
+        assert_eq!(
+            d.shown().into_iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![1, 2, copy_id]
+        );
+
+        // Hide removes from shown and clears selection; UnhideAll restores it.
+        d.apply(Cmd::SetHidden {
+            id: Some(copy_id),
+            hidden: true,
+        });
+        assert_eq!(d.selected(), None);
+        assert_eq!(d.hidden_count(), 1);
+        assert!(d.shown_one(copy_id).is_none());
+        d.apply(Cmd::UnhideAll);
+        assert_eq!(d.hidden_count(), 0);
+        assert!(d.shown_one(copy_id).is_some());
+
+        // SetMedia updates media, repeat, insets and refreshes bounds; Undo restores.
+        let mut media = d.label().media.clone();
+        media.shape = MediaShape::Known(KnownShape::RoundedRect { radius: 10 });
+        media.tail = Some(Tail {
+            at_start: true,
+            len_dots: 32,
+            axis: Axis::Feed,
+        });
+        media.fold = Some(Fold {
+            at_dots: 160,
+            parts: 2,
+            axis: Axis::Feed,
+        });
+        let inset = Insets {
+            feed_start: 8,
+            feed_end: 0,
+            head_start: 0,
+            head_end: 0,
+        };
+        let out = d.apply(Cmd::SetMedia(Box::new(MediaPatch {
+            media: media.clone(),
+            repeat: Repeat::Flip,
+            inset,
+            data: None,
+        })));
+        assert_eq!(out.effect, Effect::Everything);
+        assert_eq!(d.label().media, media);
+        assert_eq!(d.label().repeat, Repeat::Flip);
+        assert_eq!(d.label().canvas.inset, inset);
+        // Element 1 at feed 8..48 now overlaps the 32-dot tail!
+        assert_eq!(
+            d.shown_one(1).unwrap().keepout,
+            Some(relabel_render::media::Keepout::Tail)
+        );
+        d.apply(Cmd::Undo);
+        assert_eq!(d.label().repeat, Repeat::None);
+        assert_eq!(d.shown_one(1).unwrap().keepout, None);
     }
 }

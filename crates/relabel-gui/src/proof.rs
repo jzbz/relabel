@@ -52,20 +52,21 @@
 //! greys, and how many of them print. It says nothing about how dark the label
 //! prints, which neither half predicts.
 
+use crate::data::{LoadedCsv, is_beside_name};
 use crate::doc::Doc;
 use crate::fresh;
 use crate::printing::{counted, label_type_says};
 use relabel_core::Settings;
 use relabel_core::link::{Facts, NotPrintable};
 use relabel_core::session::wire_len;
-use relabel_proto::image::EncodedPage;
+use relabel_proto::image::{CountsMode, EncodedPage};
 use relabel_proto::{BitPlane, HeadSpec, PrintDirection, encode_page};
-use relabel_render::bind::uses_clock;
+use relabel_render::bind::bind;
 use relabel_render::datetime::CivilTime;
 use relabel_render::document::{DataBinding, KnownBinding};
-use relabel_render::preflight::{Issue, Preflight, Severity, preflight_preview};
+use relabel_render::preflight::{Issue, Preflight, Severity, preflight, preflight_preview};
 use relabel_render::preview::{Scale, plane_stamp};
-use relabel_render::{GreyMap, Target};
+use relabel_render::{GreyMap, Target, rasterise_plane, rasterise_preview};
 
 /// How many rows the issue list shows. Past it, the last row counts the rest.
 pub const MAX_ROWS: usize = 8;
@@ -83,6 +84,7 @@ const SETTINGS_ONCE_CONNECTED: &str = " \u{b7} density, label type once connecte
 
 /// The clock a proof binds to. Never shown: a label that reads the clock is
 /// stopped before it is drawn.
+#[cfg(test)]
 fn epoch() -> CivilTime {
     CivilTime::new(1970, 1, 1, 0, 0, 0, 0, 0).expect("the epoch is a real time")
 }
@@ -118,14 +120,17 @@ impl Side {
 /// say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stop {
-    /// Bound to rows of this file, which the editor does not print from.
-    /// `beside` when the file's path names one in the label's own directory,
-    /// the only place the command line reads a label's own data file from.
-    TakesRows { file: String, beside: bool },
+    /// Bound to rows of a CSV file that could not be auto-loaded; the operator
+    /// can pick a CSV file in the print pane.
+    MissingCsv {
+        file: String,
+        beside: bool,
+        reason: Option<String>,
+    },
     /// Bound to data a later version set up.
     LaterData,
-    /// Prints the date or time with `{dt}`.
-    UsesClock,
+    /// The CSV loaded cleanly, but every row has `$times = 0` so nothing would print.
+    NothingToPrint,
     /// The connected printer's head width is not known.
     Unknown { model_id: Option<u16> },
     /// The connected printer's id names models whose heads differ.
@@ -153,30 +158,40 @@ impl Stop {
     /// The whole sentence, which is the verdict when this stop comes first.
     pub fn says(&self) -> String {
         match self {
-            Stop::TakesRows { file, beside: true } => {
+            Stop::MissingCsv {
+                file,
+                beside: true,
+                reason,
+            } => {
                 let file = crate::choose::clean_display(file, 80);
-                format!(
-                    "This label prints one label for each row of {file}, and the editor does not \
-                     print from rows: relabel-cli label prints it."
-                )
+                match reason {
+                    Some(why) => format!(
+                        "This label prints one label for each row of {file}, which could not be \
+                         loaded ({why}). Choose a CSV file below to preview and print rows."
+                    ),
+                    None => format!(
+                        "This label prints one label for each row of {file}, which was not found \
+                         beside the label. Choose a CSV file below to preview and print rows."
+                    ),
+                }
             }
-            Stop::TakesRows {
+            Stop::MissingCsv {
                 file,
                 beside: false,
+                ..
             } => {
                 let file = crate::choose::clean_display(file, 80);
                 format!(
                     "This label prints one label for each row of {file}, which is not beside the \
-                     label, and the editor does not print from rows: relabel-cli label with --csv \
-                     naming that file prints it."
+                     label. Choose a CSV file below to preview and print rows."
                 )
             }
             Stop::LaterData => "This label's data was set up by a later version of relabel, so \
                                 the editor cannot show what it would print."
                 .into(),
-            Stop::UsesClock => "This label prints the date or time with {dt}, and the editor has \
-                                no time zone to read it in: relabel-cli label --now prints it."
-                .into(),
+            Stop::NothingToPrint => {
+                "Nothing would print: every row in the CSV asks for zero copies.".into()
+            }
             Stop::Unknown { .. } => "relabel does not know this printer's print-head width, so \
                                      it cannot check or print a label for it."
                 .into(),
@@ -206,10 +221,10 @@ impl Stop {
                     (false, _) => "This label".to_string(),
                 };
                 format!(
-                    "{lead} is drawn for a {}; the {model} has a {}. Control+N makes a label for \
-                     it.",
+                    "{lead} is drawn for a {}; the {model} has a {}. {} makes a label for it.",
                     label.says(),
-                    printer.says()
+                    printer.says(),
+                    crate::chord("N"),
                 )
             }
             Stop::RenderFailed(e) => format!("The label could not be drawn: {e}"),
@@ -242,6 +257,17 @@ pub struct Greys {
     pub dot_ink: u64,
 }
 
+/// Summary of a loaded CSV batch proof for the print pane's row browser and
+/// facts line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchSummary {
+    pub csv_name: String,
+    pub rows: usize,
+    pub preview_row: usize,
+    pub total_labels: u64,
+    pub lines: Vec<u32>,
+}
+
 /// What would print, and why it would not.
 #[derive(Debug, Clone)]
 pub struct Proof {
@@ -265,18 +291,45 @@ pub struct Proof {
     pub checked: Option<Preflight>,
     /// In the order the verdict takes them.
     pub stops: Vec<Stop>,
-    /// The page a job would send: kept so that printing sends exactly this.
+    /// The page a single-label job would send, or the previewed row's page for a batch.
     pub page: Option<EncodedPage>,
+    /// Encoded pages and per-row `$times` counts when proving against a CSV table.
+    pub batch_pages: Option<Vec<(EncodedPage, u32)>>,
+    /// Row/label counts and line mapping for a loaded CSV table.
+    pub batch: Option<BatchSummary>,
+    /// Whether the label carries a `CsvFile` binding (kept here so `push_pane`
+    /// never needs to borrow the canvas during an edit-behind-the-pane push).
+    pub has_csv_binding: bool,
     /// The connected printer's name and model, when one is connected.
     pub printer: Option<(String, &'static str)>,
     /// The model the label says it was made for.
     pub made_for: Option<String>,
 }
 
-/// Prove `doc`, against the connected printer's facts when there is one.
-/// `generation` is the printer link's, recorded so the wiring can tell when the
-/// proof is stale.
+/// Prove `doc` with the local wall clock and no CSV table.
 pub fn prove(doc: &Doc, printer: Option<&Facts>, generation: u64) -> Proof {
+    prove_with(
+        doc,
+        printer,
+        generation,
+        crate::clock::local_now(),
+        None,
+        0,
+        None,
+    )
+}
+
+/// Prove `doc` against `printer`, binding `{dt}` to `now` and rows to `csv`
+/// (previewing 0-based `row` when `csv` is present).
+pub fn prove_with(
+    doc: &Doc,
+    printer: Option<&Facts>,
+    generation: u64,
+    now: CivilTime,
+    csv: Option<&LoadedCsv>,
+    row: usize,
+    csv_reason: Option<String>,
+) -> Proof {
     let label = doc.label();
     let target = *doc.target();
     let mut proof = Proof {
@@ -290,6 +343,12 @@ pub fn prove(doc: &Doc, printer: Option<&Facts>, generation: u64) -> Proof {
         checked: None,
         stops: Vec::new(),
         page: None,
+        batch_pages: None,
+        batch: None,
+        has_csv_binding: matches!(
+            label.data,
+            Some(DataBinding::Known(KnownBinding::CsvFile(_)))
+        ),
         printer: printer.map(|f| (f.name.clone(), f.model.map_or("printer", |m| m.name))),
         made_for: label
             .meta
@@ -300,25 +359,19 @@ pub fn prove(doc: &Doc, printer: Option<&Facts>, generation: u64) -> Proof {
             .filter(|m| !m.is_empty()),
     };
 
-    // 1. What the editor does not print.
-    match &label.data {
-        Some(DataBinding::Known(KnownBinding::CsvFile(f))) => {
-            let mut comps = std::path::Path::new(&f.path).components();
-            proof.stops.push(Stop::TakesRows {
-                file: f.path.clone(),
-                // relabel-cli `label.rs` `beside`, which requires a single
-                // normal file-name component in the label's own directory.
-                beside: matches!(
-                    (comps.next(), comps.next()),
-                    (Some(std::path::Component::Normal(_)), None)
-                ),
-            });
+    // 1. Data binding checks.
+    if csv.is_none() {
+        match &label.data {
+            Some(DataBinding::Known(KnownBinding::CsvFile(f))) => {
+                proof.stops.push(Stop::MissingCsv {
+                    file: f.path.clone(),
+                    beside: is_beside_name(&f.path),
+                    reason: csv_reason,
+                });
+            }
+            Some(DataBinding::Unknown(_)) => proof.stops.push(Stop::LaterData),
+            None => {}
         }
-        Some(DataBinding::Unknown(_)) => proof.stops.push(Stop::LaterData),
-        None => {}
-    }
-    if uses_clock(label, &[]) {
-        proof.stops.push(Stop::UsesClock);
     }
     let unprintable_data = !proof.stops.is_empty();
 
@@ -357,10 +410,113 @@ pub fn prove(doc: &Doc, printer: Option<&Facts>, generation: u64) -> Proof {
         return proof;
     }
 
-    // 3 & 4. Preflight bound to the clock alone, keeping the folded grey map
-    // and 1-bit plane from the static pass rather than rasterising twice. A
-    // bind that fails is already one of preflight's refusals and draws nothing.
-    let (checked, preview) = match preflight_preview(label, &target, epoch()) {
+    let mut head_spec = HeadSpec::new(target.head_axis(), target.direction);
+    if printer.is_some_and(|f| f.details.overrides.zero_counters) {
+        head_spec.counts = CountsMode::ForceZero;
+    }
+
+    // 3 & 4. CSV batch path vs single-label path.
+    if let Some(loaded) = csv {
+        let checked = match preflight(label, Some(&loaded.table), &target, now) {
+            Ok(c) => c,
+            Err(e) => {
+                proof.stops.push(Stop::RenderFailed(e.to_string()));
+                return proof;
+            }
+        };
+        let row_count = loaded.table.rows.len();
+        let preview_row = row.min(row_count.saturating_sub(1));
+        let total_labels = checked.pages();
+        proof.batch = Some(BatchSummary {
+            csv_name: loaded.name.clone(),
+            rows: row_count,
+            preview_row,
+            total_labels,
+            lines: loaded.lines.clone(),
+        });
+        let refused = checked.refused();
+        let times = checked.times.clone();
+        proof.checked = Some(checked);
+
+        if row_count == 0 {
+            return proof;
+        }
+        if !refused && total_labels == 0 {
+            proof.stops.push(Stop::NothingToPrint);
+        }
+
+        // Draw the selected preview row (if it binds cleanly).
+        if let Some(bindings) = loaded.table.bindings(preview_row, now)
+            && let Ok(bound) = bind(label, &bindings)
+            && let Ok((grey, plane, _)) = rasterise_preview(&bound, &target)
+        {
+            proof.stamp = Some(plane_stamp(&plane, Scale::ONE));
+            proof.grey = greys(grey, &plane);
+            match encode_page(&plane, &head_spec) {
+                Ok(page) => proof.page = Some(page),
+                Err(e) => proof.stops.push(Stop::NotEncoded(e.to_string())),
+            }
+            proof.plane = Some(plane);
+        }
+
+        // Encode every printable row when preflight did not refuse anything.
+        if !refused && total_labels > 0 {
+            let mut batch_pages = Vec::new();
+            let mut max_frame = 0usize;
+            for (idx, &count) in times.iter().enumerate() {
+                if count == 0 {
+                    continue;
+                }
+                let encoded = if idx == preview_row
+                    && let Some(p) = &proof.page
+                {
+                    p.clone()
+                } else {
+                    let Some(bindings) = loaded.table.bindings(idx, now) else {
+                        continue;
+                    };
+                    let bound = match bind(label, &bindings) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            proof.stops.push(Stop::RenderFailed(e.to_string()));
+                            return proof;
+                        }
+                    };
+                    let plane = match rasterise_plane(&bound, &target) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            proof.stops.push(Stop::RenderFailed(e.to_string()));
+                            return proof;
+                        }
+                    };
+                    match encode_page(&plane, &head_spec) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            proof.stops.push(Stop::NotEncoded(e.to_string()));
+                            return proof;
+                        }
+                    }
+                };
+                max_frame = max_frame.max(encoded.frames.iter().map(wire_len).max().unwrap_or(0));
+                batch_pages.push((encoded, count));
+            }
+            if let Some(f) = printer
+                && max_frame > f.max_write
+            {
+                proof.stops.push(Stop::LinkTooNarrow {
+                    max: f.max_write,
+                    frame: max_frame,
+                });
+            }
+            if !batch_pages.is_empty() {
+                proof.batch_pages = Some(batch_pages);
+            }
+        }
+        return proof;
+    }
+
+    // Single-label path (bound to local wall clock `now`).
+    let (checked, preview) = match preflight_preview(label, &target, now) {
         Ok(res) => res,
         Err(e) => {
             proof.stops.push(Stop::RenderFailed(e.to_string()));
@@ -375,7 +531,7 @@ pub fn prove(doc: &Doc, printer: Option<&Facts>, generation: u64) -> Proof {
     proof.grey = greys(grey, &plane);
 
     // 5. The page, for the target's own head.
-    match encode_page(&plane, &HeadSpec::new(target.head_axis(), target.direction)) {
+    match encode_page(&plane, &head_spec) {
         Ok(page) => proof.page = Some(page),
         Err(e) => proof.stops.push(Stop::NotEncoded(e.to_string())),
     }
@@ -432,11 +588,14 @@ fn percent(part: u64, whole: u64) -> String {
 }
 
 impl Proof {
-    /// Nothing stops it, preflight refuses nothing, and there is a page to send.
+    /// Nothing stops it, preflight refuses nothing, and there is a page or batch to send.
     pub fn printable(&self) -> bool {
-        self.stops.is_empty()
-            && self.checked.as_ref().is_some_and(|c| !c.refused())
-            && self.page.is_some()
+        let has_payload = if self.batch.is_some() {
+            self.batch_pages.as_ref().is_some_and(|b| !b.is_empty())
+        } else {
+            self.page.is_some()
+        };
+        self.stops.is_empty() && self.checked.as_ref().is_some_and(|c| !c.refused()) && has_payload
     }
 
     fn count(&self, severity: Severity) -> usize {
@@ -514,7 +673,24 @@ impl Proof {
     pub fn facts_line(&self, settings: Option<Settings>) -> String {
         let (_, (feed, head)) = self.sizes();
         let mut line = format!("{} \u{b7} {feed} \u{d7} {head} dots", self.size_says());
-        if let Some(page) = &self.page {
+        if let (Some(b), Some(pages)) = (&self.batch, &self.batch_pages) {
+            let frames: u64 = pages
+                .iter()
+                .map(|(p, c)| (p.frames.len() as u64).saturating_mul(u64::from(*c)))
+                .sum();
+            let bytes: u64 = pages
+                .iter()
+                .map(|(p, c)| (p.wire_bytes() as u64).saturating_mul(u64::from(*c)))
+                .sum();
+            let secs = frames as f64 * MS_PER_FRAME / 1000.0;
+            line = format!(
+                "{} ({}) \u{b7} {line} \u{b7} {}, {}, about {secs:.1} s to send",
+                counted(b.rows as u64, "row", "rows"),
+                counted(b.total_labels, "label", "labels"),
+                counted(frames, "frame", "frames"),
+                counted(bytes, "byte", "bytes"),
+            );
+        } else if let Some(page) = &self.page {
             let frames = page.frames.len();
             let secs = frames as f64 * MS_PER_FRAME / 1000.0;
             line.push_str(&format!(
@@ -625,13 +801,18 @@ impl Proof {
             .map(|s| (format!("Cannot print here: {}", s.says()), true))
             .collect();
         if let Some(c) = &self.checked {
+            let lines = self
+                .batch
+                .as_ref()
+                .map(|b| b.lines.as_slice())
+                .unwrap_or(&[]);
             let mut issues: Vec<&Issue> = c.issues.iter().collect();
             // Stable, so preflight's order holds within each severity.
             issues.sort_by_key(|i| std::cmp::Reverse(i.severity));
             rows.extend(
                 issues
                     .into_iter()
-                    .map(|i| (issue_row(i), i.severity == Severity::Refuse)),
+                    .map(|i| (issue_row(i, lines), i.severity == Severity::Refuse)),
             );
         }
         if rows.len() > MAX_ROWS {
@@ -648,13 +829,19 @@ impl Proof {
     }
 }
 
-/// One of preflight's issues, severity first, as a list item says it. The
-/// editor binds no rows, so no issue has a row to name.
-fn issue_row(i: &Issue) -> String {
+/// One of preflight's issues, severity first, as a list item says it.
+fn issue_row(i: &Issue, lines: &[u32]) -> String {
     let severity = match i.severity {
         Severity::Refuse => "Refused",
         Severity::Warn => "Warning",
         Severity::Note => "Note",
+    };
+    let row_prefix = match i.row {
+        Some(r) => match lines.get(r) {
+            Some(&line) => format!("row {} (line {line}): ", r + 1),
+            None => format!("row {}: ", r + 1),
+        },
+        None => String::new(),
     };
     let clean_name = crate::choose::clean_display(&i.name, 80);
     let place = match (i.element, clean_name.is_empty()) {
@@ -663,7 +850,7 @@ fn issue_row(i: &Issue) -> String {
         (None, _) => String::new(),
     };
     let detail = crate::choose::clean_display(&i.kind.to_string(), 256);
-    format!("{severity}: {place}{detail}")
+    format!("{severity}: {row_prefix}{place}{detail}")
 }
 
 #[cfg(test)]
@@ -1097,12 +1284,10 @@ mod tests {
             has_header: true,
             unknown: serde_json::Map::new(),
         })));
-        for label in [with(Kind::Text, 4, "{dt}"), rows] {
-            let proof = prove(&open(label), None, 0);
-            assert!(proof.plane.is_none());
-            assert!(proof.grey.is_none());
-            assert_eq!(proof.grey_says(None), "");
-        }
+        let proof = prove(&open(rows), None, 0);
+        assert!(proof.plane.is_none());
+        assert!(proof.grey.is_none());
+        assert_eq!(proof.grey_says(None), "");
     }
 
     /// The numbers `relabel-cli label --dry-run` prints for the same label: one
@@ -1150,25 +1335,24 @@ mod tests {
     }
 
     #[test]
-    fn a_clock_label_is_stopped_with_the_cli_route() {
-        let proof = prove(&open(with(Kind::Text, 4, "{dt}")), None, 0);
-        assert_eq!(proof.stops, [Stop::UsesClock]);
-        assert!(proof.plane.is_none() && proof.page.is_none() && proof.checked.is_none());
-        assert!(!proof.printable());
-        assert!(
-            proof.verdict().contains("relabel-cli label --now"),
-            "{}",
-            proof.verdict()
+    fn a_clock_label_binds_and_proves_with_local_time() {
+        let fixed = CivilTime::new(2026, 6, 15, 14, 30, 0, 0, -240).unwrap();
+        let proof = prove_with(
+            &open(with(Kind::Text, 4, "{dt}")),
+            None,
+            0,
+            fixed,
+            None,
+            0,
+            None,
         );
-        assert_eq!(proof.plane_says(None), "");
-        assert_eq!(
-            proof.facts_line(None),
-            "40 \u{d7} 12 mm \u{b7} 320 \u{d7} 96 dots"
-        );
+        assert!(proof.stops.is_empty(), "{:?}", proof.stops);
+        assert!(proof.plane.is_some() && proof.page.is_some() && proof.checked.is_some());
+        assert!(proof.printable());
     }
 
     #[test]
-    fn a_label_with_rows_is_stopped_naming_its_file() {
+    fn a_label_with_rows_without_a_loaded_csv_is_stopped_naming_its_file() {
         let mut label = reference_label();
         label.data = Some(DataBinding::Known(KnownBinding::CsvFile(CsvFile {
             path: "items.csv".into(),
@@ -1179,14 +1363,15 @@ mod tests {
         let proof = prove(&open(label), None, 0);
         assert_eq!(
             proof.stops,
-            [Stop::TakesRows {
+            [Stop::MissingCsv {
                 file: "items.csv".into(),
-                beside: true
+                beside: true,
+                reason: None,
             }]
         );
         let verdict = proof.verdict();
         assert!(
-            verdict.contains("items.csv") && verdict.contains("relabel-cli label"),
+            verdict.contains("items.csv") && verdict.contains("Choose a CSV file"),
             "{verdict}"
         );
         assert_eq!(
@@ -1195,10 +1380,9 @@ mod tests {
         );
     }
 
-    /// The command line reads a label's own data file only from beside the
-    /// label, so a path that climbs out or is absolute needs `--csv`.
+    /// A label's own data file that climbs out or is absolute is marked not beside.
     #[test]
-    fn a_data_file_not_beside_the_label_names_csv() {
+    fn a_data_file_not_beside_the_label_says_not_beside() {
         for (path, beside) in [
             ("items.csv", true),
             ("sub/items.csv", false),
@@ -1213,10 +1397,68 @@ mod tests {
                 has_header: true,
                 unknown: serde_json::Map::new(),
             })));
-            let verdict = prove(&open(label), None, 0).verdict();
+            let proof = prove(&open(label), None, 0);
+            assert!(
+                matches!(
+                    proof.stops.as_slice(),
+                    [Stop::MissingCsv { beside: b, .. }] if *b == beside
+                ),
+                "{path}: {:?}",
+                proof.stops
+            );
+            let verdict = proof.verdict();
             assert!(verdict.contains(path), "{verdict}");
-            assert_eq!(verdict.contains("--csv"), !beside, "{verdict}");
+            assert_eq!(
+                verdict.contains("not beside the label"),
+                !beside,
+                "{verdict}"
+            );
         }
+    }
+
+    #[test]
+    fn a_loaded_csv_proves_every_row_and_builds_batch_pages() {
+        use relabel_render::bind::Table;
+        let label = with(Kind::Text, 4, "{name}");
+        let loaded = LoadedCsv {
+            path: std::path::PathBuf::from("items.csv"),
+            name: "items.csv".into(),
+            table: Table {
+                columns: vec!["name".into(), "$times".into()],
+                rows: vec![
+                    vec!["Alpha".into(), "2".into()],
+                    vec!["Skip".into(), "0".into()],
+                    vec!["Beta".into(), "1".into()],
+                ],
+            },
+            lines: vec![2, 3, 4],
+            delimiter: ',',
+            has_header: true,
+        };
+        let fixed = CivilTime::new(2026, 6, 15, 14, 30, 0, 0, 0).unwrap();
+        let proof = prove_with(
+            &open(label),
+            Some(&d110_m()),
+            1,
+            fixed,
+            Some(&loaded),
+            2,
+            None,
+        );
+        assert!(proof.printable(), "{:?}", proof.stops);
+        let summary = proof.batch.as_ref().expect("batch summary");
+        assert_eq!(summary.rows, 3);
+        assert_eq!(summary.preview_row, 2);
+        assert_eq!(summary.total_labels, 3);
+        let pages = proof.batch_pages.as_ref().expect("batch pages");
+        assert_eq!(pages.len(), 2, "skipped row excluded");
+        assert_eq!(pages[0].1, 2);
+        assert_eq!(pages[1].1, 1);
+        assert!(
+            proof
+                .facts_line(Some(D3_GAP))
+                .starts_with("3 rows (3 labels)")
+        );
     }
 
     #[test]
@@ -1336,7 +1578,9 @@ mod tests {
         );
 
         // Not printable, it says no settings: nothing would be sent.
-        let proof = prove(&open(with(Kind::Text, 4, "{dt}")), Some(&d110_m()), 1);
+        let mut later = reference_label();
+        later.data = Some(DataBinding::Unknown(serde_json::json!({"kind": "sheet"})));
+        let proof = prove(&open(later), Some(&d110_m()), 1);
         assert!(!proof.facts_line(Some(D3_GAP)).contains("density"));
         let proof = prove(&open(with(Kind::Barcode, 4, "{sku}")), Some(&d110_m()), 1);
         assert!(!proof.printable());
@@ -1367,15 +1611,18 @@ mod tests {
             proof.stops
         );
         let verdict = proof.verdict();
+        let chord_n = crate::chord("N");
         assert!(
-            verdict.contains("Control+N") && !verdict.contains("re-fitted"),
+            verdict.contains(&chord_n) && !verdict.contains("re-fitted"),
             "{verdict}"
         );
         assert_eq!(
             verdict,
-            "This label is drawn for a 96-dot head at 203 dpi with the feed across the canvas; \
-             the D110_M has a 120-dot head at 203 dpi with the feed across the canvas. \
-             Control+N makes a label for it."
+            format!(
+                "This label is drawn for a 96-dot head at 203 dpi with the feed across the canvas; \
+                 the D110_M has a 120-dot head at 203 dpi with the feed across the canvas. \
+                 {chord_n} makes a label for it."
+            )
         );
         assert!(!proof.printable());
         // Drawn as the label is, and said not to be what the printer would print.
@@ -1485,11 +1732,13 @@ mod tests {
     #[test]
     fn several_stops_are_counted_in_the_verdict_and_listed() {
         let facts = mock::facts(9999, "X");
-        let proof = prove(&open(with(Kind::Text, 4, "{dt}")), Some(&facts), 1);
+        let mut later = reference_label();
+        later.data = Some(DataBinding::Unknown(serde_json::json!({"kind": "sheet"})));
+        let proof = prove(&open(later), Some(&facts), 1);
         assert_eq!(
             proof.stops,
             [
-                Stop::UsesClock,
+                Stop::LaterData,
                 Stop::Unknown {
                     model_id: Some(9999)
                 }
@@ -1578,9 +1827,10 @@ mod tests {
         let proof = prove(&open(label.clone()), None, 0);
         assert_eq!(
             proof.stops,
-            vec![Stop::TakesRows {
+            vec![Stop::MissingCsv {
                 file: String::new(),
                 beside: false,
+                reason: None,
             }]
         );
 
@@ -1593,9 +1843,10 @@ mod tests {
         let proof = prove(&open(label), None, 0);
         assert_eq!(
             proof.stops,
-            vec![Stop::TakesRows {
+            vec![Stop::MissingCsv {
                 file: "rows.csv".into(),
                 beside: true,
+                reason: None,
             }]
         );
     }

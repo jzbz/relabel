@@ -127,15 +127,25 @@ export component NewLabelPane inherits PopupWindow {
     callback check(text: string) -> bool;
     callback make(text: string);
     callback preset(token: int);
+    callback cycle-model(by: int, feed: string);
+    callback make-ruler();
     callback cancel();
 
+    // True whenever keyboard navigation moved focus away from `feed` so returning
+    // via Tab/Shift+Tab selects all on macOS too (where TextInput does not select
+    // on Tab focus arrival), without re-selecting when the window merely regains
+    // activation.
+    private property <bool> feed-left: false;
+
     close-policy: PopupClosePolicy.no-auto-close;
-    width: 460px;
+    width: 480px;
     height: layout.preferred-height;
 
-    // A TextInput selects itself on focus only when Tab brought the keyboard, so
-    // the selection is made here, and a typed length replaces the one offered.
+    // A TextInput selects itself on focus only when Tab brought the keyboard (and
+    // not at all on macOS), so the selection is made here and on arrival after
+    // leaving `feed`, and a typed length replaces the one offered.
     init => {
+        root.feed-left = false;
         feed.text = root.feed-start;
         feed.focus();
         feed.select-all();
@@ -174,6 +184,12 @@ export component NewLabelPane inherits PopupWindow {
         FocusScope {
             focus-on-tab-navigation: false;
             focus-on-click: false;
+            capture-key-pressed(event) => {
+                if (event.text == Key.Tab || event.text == Key.Backtab) {
+                    root.feed-left = true;
+                }
+                return EventResult.reject;
+            }
             key-pressed(event) => {
                 if (event.text == Key.Escape) {
                     root.close();
@@ -192,12 +208,35 @@ export component NewLabelPane inherits PopupWindow {
                     // The group box already announces it.
                     accessible-role: AccessibleRole.none;
                 }
-                Text {
-                    text: root.printer;
-                    wrap: word-wrap;
-                    accessible-role: AccessibleRole.text;
-                    accessible-label: "Printer";
-                    accessible-value: root.printer;
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: root.printer;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        accessible-role: AccessibleRole.text;
+                        accessible-label: "Printer";
+                        accessible-value: root.printer;
+                    }
+                    Button {
+                        text: "\u{2039}";
+                        accessible-label: "Previous model";
+                        accessible-description: "selects the previous printer model in the registry";
+                        clicked => {
+                            root.feed-left = true;
+                            root.cycle-model(-1, feed.text);
+                        }
+                    }
+                    Button {
+                        text: "\u{203a}";
+                        accessible-label: "Next model";
+                        accessible-description: "selects the next printer model in the registry";
+                        clicked => {
+                            root.feed-left = true;
+                            root.cycle-model(1, feed.text);
+                        }
+                    }
                 }
                 // Read-only, for the reason at the top of this component.
                 Text {
@@ -225,6 +264,12 @@ export component NewLabelPane inherits PopupWindow {
                         }
                         accepted(text) => {
                             root.create();
+                        }
+                        changed has-focus => {
+                            if (self.has-focus && root.feed-left) {
+                                root.feed-left = false;
+                                self.select-all();
+                            }
                         }
                     }
                 }
@@ -257,6 +302,14 @@ export component NewLabelPane inherits PopupWindow {
                 HorizontalLayout {
                     spacing: 8px;
                     alignment: end;
+                    Button {
+                        text: "Make ruler";
+                        accessible-description: "creates a millimetre calibration ruler for this printer";
+                        clicked => {
+                            root.close();
+                            root.make-ruler();
+                        }
+                    }
                     Button {
                         text: "Create";
                         primary: true;

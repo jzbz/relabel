@@ -46,6 +46,7 @@ export component ZoomButton inherits Rectangle {
 
 export component ZoomBar {
     in property <string> says;
+    in property <string> mod-key: "Control";
     callback fit();
     callback one();
     callback step(by: int);
@@ -55,25 +56,25 @@ export component ZoomBar {
         ZoomButton {
             text: "Fit";
             name: "Zoom to fit";
-            keys: "Control+0";
+            keys: root.mod-key + "+0";
             clicked => { root.fit(); }
         }
         ZoomButton {
             text: "1:1";
             name: "Zoom to one device pixel per dot";
-            keys: "Control+1";
+            keys: root.mod-key + "+1";
             clicked => { root.one(); }
         }
         ZoomButton {
             text: "\u{2212}";
             name: "Zoom out";
-            keys: "Control+Minus";
+            keys: root.mod-key + "+Minus";
             clicked => { root.step(-1); }
         }
         ZoomButton {
             text: "+";
             name: "Zoom in";
-            keys: "Control+Plus";
+            keys: root.mod-key + "+Plus";
             clicked => { root.step(1); }
         }
         Text {

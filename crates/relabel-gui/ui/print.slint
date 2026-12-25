@@ -374,6 +374,12 @@ export component PreviewPane inherits PopupWindow {
     in property <string> density-range;
     in property <[string]> label-types;
     in property <int> label-type;
+    // CSV data binding bar: hidden (zero height) for plain static labels.
+    in property <bool> csv-shown;
+    in property <string> csv-says;
+    in property <bool> csv-can-prev;
+    in property <bool> csv-can-next;
+    in property <bool> csv-can-clear;
     // Where the keyboard goes: 0 the primary slot, 1 Close, 2 the first choice
     // (`printing::Focus::token`). Read as the pane opens, and again whenever Rust
     // moves the serial, which it does only while the pane is open.
@@ -392,8 +398,16 @@ export component PreviewPane inherits PopupWindow {
     callback density-stepped(by: int);
     callback density-written(text: string);
     callback label-type-chosen(index: int);
+    callback csv-step(by: int);
+    callback csv-load();
+    callback csv-clear();
     // The height the image may take, as the pane opens and whenever it changes.
     callback image-room-changed(room: length);
+
+    // True whenever focus is outside `copies` so arriving via Tab/Shift+Tab or
+    // clicking selects the count on macOS too (where TextInput does not select
+    // on Tab arrival), without clobbering text on window activation changes.
+    private property <bool> copies-left: true;
 
     close-policy: PopupClosePolicy.no-auto-close;
     height: Math.min(layout.preferred-height, root.room);
@@ -422,6 +436,7 @@ export component PreviewPane inherits PopupWindow {
     }
 
     function land() {
+        root.copies-left = true;
         if (root.focus-to == 0) {
             primary-button.focus();
         } else if (root.focus-to == 2) {
@@ -442,6 +457,12 @@ export component PreviewPane inherits PopupWindow {
         FocusScope {
             focus-on-tab-navigation: false;
             focus-on-click: false;
+            capture-key-pressed(event) => {
+                if (event.text == Key.Tab || event.text == Key.Backtab) {
+                    root.copies-left = true;
+                }
+                return EventResult.reject;
+            }
             key-pressed(event) => {
                 if (event.text == Key.Escape) {
                     root.close();
@@ -638,6 +659,44 @@ export component PreviewPane inherits PopupWindow {
                         clicked => { root.choose(3); }
                     }
                 }
+                // CSV row browser and loader, shown only when the label has a CSV
+                // binding, a loaded CSV, or row placeholders like `{sku}`.
+                if root.csv-shown: HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: root.csv-says;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                        accessible-role: AccessibleRole.text;
+                        accessible-label: "CSV data";
+                        accessible-value: root.csv-says;
+                    }
+                    if root.csv-can-prev: Button {
+                        text: "\u{2039} Row";
+                        accessible-label: "Previous row";
+                        accessible-description: "previews the previous CSV row";
+                        clicked => { root.csv-step(-1); }
+                    }
+                    if root.csv-can-next: Button {
+                        text: "Row \u{203a}";
+                        accessible-label: "Next row";
+                        accessible-description: "previews the next CSV row";
+                        clicked => { root.csv-step(1); }
+                    }
+                    Button {
+                        text: "Load CSV\u{2026}";
+                        accessible-label: "Load CSV";
+                        accessible-description: "chooses a CSV file to preview and print rows from";
+                        clicked => { root.csv-load(); }
+                    }
+                    if root.csv-can-clear: Button {
+                        text: "Clear CSV";
+                        accessible-label: "Clear CSV";
+                        accessible-description: "unloads the chosen CSV file";
+                        clicked => { root.csv-clear(); }
+                    }
+                }
                 // The density and the label type, shown with Print and gone otherwise:
                 // before a printer is connected, while found printers are offered,
                 // while closing and during a job, when the facts line says what
@@ -747,6 +806,12 @@ export component PreviewPane inherits PopupWindow {
                                 // arrives (fluent/lineedit.slint:16).
                                 edited(text) => {
                                     root.copies-edited(text);
+                                }
+                                changed has-focus => {
+                                    if (self.has-focus && root.copies-left) {
+                                        root.copies-left = false;
+                                        self.select-all();
+                                    }
                                 }
                             }
                         }

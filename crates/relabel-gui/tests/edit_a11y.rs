@@ -34,15 +34,15 @@ relabel_gui::impl_edit_host!(InsProbe, Tool, Grips);
 
 type Wired = Rc<RefCell<Canvas<InsProbe>>>;
 
-/// The six add buttons, by the name each announces, the chord it describes and the
-/// kind it adds.
+/// The six add buttons, by the name each announces, the chord suffix after
+/// `MOD_KEY+` it describes and the kind it adds.
 const ADDS: [(&str, &str, &str); 6] = [
-    ("Add text", "Control+Shift+T", "text"),
-    ("Add barcode", "Control+Shift+B", "barcode"),
-    ("Add QR code", "Control+Shift+R", "qr"),
-    ("Add DataMatrix", "Control+Shift+M", "data_matrix"),
-    ("Add rectangle", "Control+Shift+O", "rect"),
-    ("Add line", "Control+Shift+L", "line"),
+    ("Add text", "Shift+T", "text"),
+    ("Add barcode", "Shift+B", "barcode"),
+    ("Add QR code", "Shift+R", "qr"),
+    ("Add DataMatrix", "Shift+M", "data_matrix"),
+    ("Add rectangle", "Shift+O", "rect"),
+    ("Add line", "Shift+L", "line"),
 ];
 
 fn probe_at(scale: f32, opening: Opening) -> (InsProbe, Wired) {
@@ -80,10 +80,11 @@ fn said(ui: &InsProbe) -> String {
 #[test]
 fn the_toolbar_buttons_are_named_and_described_and_none_is_a_tab_stop() {
     let (ui, canvas) = probe();
-    for (name, keys, _) in ADDS {
+    for (name, suffix, _) in ADDS {
+        let want = relabel_gui::chord(suffix);
         assert_eq!(
             button_of(&ui, name).accessible_description().as_deref(),
-            Some(keys),
+            Some(want.as_str()),
             "{name} says its chord"
         );
     }
@@ -92,7 +93,7 @@ fn the_toolbar_buttons_are_named_and_described_and_none_is_a_tab_stop() {
         button_of(&ui, "Add image")
             .accessible_description()
             .as_deref(),
-        Some("Control+Shift+I")
+        Some(relabel_gui::chord("Shift+I").as_str())
     );
     assert_eq!(
         button_of(&ui, "Delete element")
@@ -253,7 +254,7 @@ fn the_toolbar_row_leaves_the_view_and_the_pane_in_the_window() {
         let image = button_of(&ui, "Add image");
         assert_eq!(
             image.accessible_description().as_deref(),
-            Some("Control+Shift+I")
+            Some(relabel_gui::chord("Shift+I").as_str())
         );
         for b in [&add, &image] {
             assert_eq!(

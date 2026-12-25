@@ -1,8 +1,8 @@
 import { Designer, DefaultWindow } from "shell.slint";
-import { ElRow, InsSlot, Tool, Grips, SizePreset, IssueRow, ChoiceRow } from "types.slint";
+import { ElRow, InsSlot, Tool, Grips, SizePreset, IssueRow, ChoiceRow, MediaForm } from "types.slint";
 
 // Only what the compiled root exports becomes a Rust type.
-export { ElRow, InsSlot, Tool, Grips, SizePreset, IssueRow, ChoiceRow, DefaultWindow }
+export { ElRow, InsSlot, Tool, Grips, SizePreset, IssueRow, ChoiceRow, MediaForm, DefaultWindow }
 
 // The application window: the designer shell and nothing else. Every property
 // and callback is the shell's, forwarded, so the window the operator uses and the
@@ -30,6 +30,7 @@ export component AppWindow inherits Window {
     in property <int> scene-w <=> shell.scene-w;
     in property <int> scene-h <=> shell.scene-h;
     in property <string> zoom-says <=> shell.zoom-says;
+    in property <string> mod-key <=> shell.mod-key;
     out property <int> view-px-w <=> shell.view-px-w;
     out property <int> view-px-h <=> shell.view-px-h;
     out property <int> grip-reach-px <=> shell.grip-reach-px;
@@ -38,6 +39,8 @@ export component AppWindow inherits Window {
     in property <[Tool]> file-tools <=> shell.file-tools;
     in property <[SizePreset]> new-presets <=> shell.new-presets;
     in property <string> new-note <=> shell.new-note;
+    in property <MediaForm> media-start <=> shell.media-start;
+    in property <string> media-note <=> shell.media-note;
     in property <string> printer-line <=> shell.printer-line;
     in property <string> preview-verdict <=> shell.preview-verdict;
     in property <string> preview-step <=> shell.preview-step;
@@ -75,8 +78,36 @@ export component AppWindow inherits Window {
     in property <string> preview-density-range <=> shell.preview-density-range;
     in property <[string]> preview-label-types <=> shell.preview-label-types;
     in property <int> preview-label-type <=> shell.preview-label-type;
+    in property <bool> preview-csv-shown <=> shell.preview-csv-shown;
+    in property <string> preview-csv-says <=> shell.preview-csv-says;
+    in property <bool> preview-csv-can-prev <=> shell.preview-csv-can-prev;
+    in property <bool> preview-csv-can-next <=> shell.preview-csv-can-next;
+    in property <bool> preview-csv-can-clear <=> shell.preview-csv-can-clear;
     in property <int> preview-focus-to <=> shell.preview-focus-to;
     in property <int> preview-focus-serial <=> shell.preview-focus-serial;
+    in property <string> printer-pane-step <=> shell.printer-pane-step;
+    in property <bool> printer-pane-connected <=> shell.printer-pane-connected;
+    in property <bool> printer-pane-scanning <=> shell.printer-pane-scanning;
+    in property <bool> printer-pane-show-all <=> shell.printer-pane-show-all;
+    in property <[ChoiceRow]> printer-pane-ble-devices <=> shell.printer-pane-ble-devices;
+    in property <[ChoiceRow]> printer-pane-saved-printers <=> shell.printer-pane-saved-printers;
+    in property <string> printer-pane-serial-note <=> shell.printer-pane-serial-note;
+    in property <[ChoiceRow]> printer-pane-serial-ports <=> shell.printer-pane-serial-ports;
+    in property <string> printer-pane-identity <=> shell.printer-pane-identity;
+    in property <string> printer-pane-state <=> shell.printer-pane-state;
+    in property <string> printer-pane-rfid-note <=> shell.printer-pane-rfid-note;
+    in property <string> printer-pane-rfid <=> shell.printer-pane-rfid;
+    in property <bool> printer-pane-can-remember-roll <=> shell.printer-pane-can-remember-roll;
+    in property <string> printer-pane-calibration-warning <=> shell.printer-pane-calibration-warning;
+    in property <[ChoiceRow]> printer-pane-candidate-models <=> shell.printer-pane-candidate-models;
+    in property <string> printer-pane-overrides-banner <=> shell.printer-pane-overrides-banner;
+    in property <int> printer-pane-override-flow <=> shell.printer-pane-override-flow;
+    in property <string> printer-pane-override-head <=> shell.printer-pane-override-head;
+    in property <string> printer-pane-override-pace <=> shell.printer-pane-override-pace;
+    in property <bool> printer-pane-override-zero-counters <=> shell.printer-pane-override-zero-counters;
+    in property <string> printer-pane-action-note <=> shell.printer-pane-action-note;
+    in property <string> printer-pane-trace-summary <=> shell.printer-pane-trace-summary;
+    in property <string> printer-pane-trace <=> shell.printer-pane-trace;
 
     callback select(id: int);
     callback begin-move(id: int);
@@ -91,6 +122,10 @@ export component AppWindow inherits Window {
     callback add(kind: int) -> bool;
     callback kind-of-key(text: string) -> int;
     callback delete-element(id: int) -> bool;
+    callback duplicate-selected() -> bool;
+    callback toggle-lock-selected();
+    callback reorder-selected(forward: bool);
+    callback hide-selected() -> bool;
     callback field-edited(field: int, value: string);
     callback field-commit();
     callback field-stepped(field: int, by: int);
@@ -120,14 +155,40 @@ export component AppWindow inherits Window {
     callback new-check(text: string) -> bool;
     callback new-make(text: string);
     callback new-preset(token: int);
+    callback new-cycle-model(by: int, feed: string);
+    callback new-ruler();
     callback new-cancel();
+    callback media-apply(form: MediaForm) -> bool;
+    callback media-unhide-all();
+    callback media-closed();
     callback preview-act(what: int);
     callback preview-choose(index: int);
     callback preview-copies-edited(text: string);
     callback preview-density-stepped(by: int);
     callback preview-density-written(text: string);
     callback preview-label-type-chosen(index: int);
+    callback preview-csv-step(by: int);
+    callback preview-csv-load();
+    callback preview-csv-clear();
     callback preview-image-room(room: length);
+    callback printer-scan-ble();
+    callback printer-toggle-show-all();
+    callback printer-stop-or-disconnect();
+    callback printer-connect-ble(index: int);
+    callback printer-forget-saved(index: int);
+    callback printer-scan-serial();
+    callback printer-connect-serial(index: int);
+    callback printer-connect-serial-path(path: string);
+    callback printer-refresh-state();
+    callback printer-read-rfid();
+    callback printer-remember-roll();
+    callback printer-run-action(kind: int, arg: int);
+    callback printer-choose-candidate(index: int);
+    callback printer-apply-overrides(flow: int, head: string, pace: string, zero-counters: bool);
+    callback printer-reset-overrides();
+    callback printer-refresh-trace();
+    callback printer-copy-trace();
+    callback printer-closed();
     callback about-closed();
 
     public function show-fields() {
@@ -146,12 +207,24 @@ export component AppWindow inherits Window {
         shell.show-new(printer, across, about, feed, hint);
     }
 
+    public function update-new(printer: string, across: string, about: string, hint: string) {
+        shell.update-new(printer, across, about, hint);
+    }
+
+    public function show-media() {
+        shell.show-media();
+    }
+
     public function close-file-popups() {
         shell.close-file-popups();
     }
 
     public function show-preview() {
         shell.show-preview();
+    }
+
+    public function show-printer() {
+        shell.show-printer();
     }
 
     public function show-about(version: string, copyright: string, licence: string, repository: string, notices: string, trademark: string) {
@@ -184,6 +257,10 @@ export component AppWindow inherits Window {
         add(k) => { return root.add(k); }
         kind-of-key(t) => { return root.kind-of-key(t); }
         delete-element(id) => { return root.delete-element(id); }
+        duplicate-selected() => { return root.duplicate-selected(); }
+        toggle-lock-selected() => { root.toggle-lock-selected(); }
+        reorder-selected(f) => { root.reorder-selected(f); }
+        hide-selected() => { return root.hide-selected(); }
         field-edited(f, v) => { root.field-edited(f, v); }
         field-commit() => { root.field-commit(); }
         field-stepped(f, b) => { root.field-stepped(f, b); }
@@ -202,14 +279,40 @@ export component AppWindow inherits Window {
         new-check(t) => { return root.new-check(t); }
         new-make(t) => { root.new-make(t); }
         new-preset(t) => { root.new-preset(t); }
+        new-cycle-model(by, f) => { root.new-cycle-model(by, f); }
+        new-ruler() => { root.new-ruler(); }
         new-cancel() => { root.new-cancel(); }
+        media-apply(form) => { return root.media-apply(form); }
+        media-unhide-all() => { root.media-unhide-all(); }
+        media-closed() => { root.media-closed(); }
         preview-act(w) => { root.preview-act(w); }
         preview-choose(i) => { root.preview-choose(i); }
         preview-copies-edited(t) => { root.preview-copies-edited(t); }
         preview-density-stepped(b) => { root.preview-density-stepped(b); }
         preview-density-written(t) => { root.preview-density-written(t); }
         preview-label-type-chosen(i) => { root.preview-label-type-chosen(i); }
+        preview-csv-step(by) => { root.preview-csv-step(by); }
+        preview-csv-load() => { root.preview-csv-load(); }
+        preview-csv-clear() => { root.preview-csv-clear(); }
         preview-image-room(r) => { root.preview-image-room(r); }
+        printer-scan-ble() => { root.printer-scan-ble(); }
+        printer-toggle-show-all() => { root.printer-toggle-show-all(); }
+        printer-stop-or-disconnect() => { root.printer-stop-or-disconnect(); }
+        printer-connect-ble(i) => { root.printer-connect-ble(i); }
+        printer-forget-saved(i) => { root.printer-forget-saved(i); }
+        printer-scan-serial() => { root.printer-scan-serial(); }
+        printer-connect-serial(i) => { root.printer-connect-serial(i); }
+        printer-connect-serial-path(p) => { root.printer-connect-serial-path(p); }
+        printer-refresh-state() => { root.printer-refresh-state(); }
+        printer-read-rfid() => { root.printer-read-rfid(); }
+        printer-remember-roll() => { root.printer-remember-roll(); }
+        printer-run-action(k, a) => { root.printer-run-action(k, a); }
+        printer-choose-candidate(i) => { root.printer-choose-candidate(i); }
+        printer-apply-overrides(f, h, p, z) => { root.printer-apply-overrides(f, h, p, z); }
+        printer-reset-overrides() => { root.printer-reset-overrides(); }
+        printer-refresh-trace() => { root.printer-refresh-trace(); }
+        printer-copy-trace() => { root.printer-copy-trace(); }
+        printer-closed() => { root.printer-closed(); }
         about-closed() => { root.about-closed(); }
     }
 }

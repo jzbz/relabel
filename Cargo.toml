@@ -9,6 +9,7 @@ members = [
     "crates/relabel-cli",
     "crates/relabel-gui",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

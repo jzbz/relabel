@@ -74,17 +74,22 @@
 
 use crate::error::{JobError, SessionError, TransportError};
 use crate::job::{
-    BadSetting, Chosen, PrintOptions, Reached, RunEnd, RunNews, RunReport, Timeouts, print_labels,
+    BadSetting, Chosen, PrintOptions, Reached, RunEnd, RunNews, RunReport, Timeouts, print_batch,
 };
-use crate::printer::{HandshakeStep, Identity, handshake_with};
-use crate::session::{Closer, Session};
+use crate::printer::{HandshakeStep, Identity, handshake_with, parse_heartbeat_frame};
+use crate::session::{Closer, PrinterEvent, Session, TraceEntry};
 use crate::transport::ble::{self, BleTransport};
+use crate::transport::serial::{self, SerialPortInfo, SerialTransport};
 use async_trait::async_trait;
 use btleplug::api::{Central as _, Peripheral as _};
 use btleplug::platform::{Adapter, PeripheralId};
 use futures_util::future::BoxFuture;
-use relabel_proto::payload::HeartbeatKind;
-use relabel_proto::{EncodedPage, LabelType, ModelSpec, PrintDirection};
+use relabel_proto::models;
+use relabel_proto::parse::{self, Heartbeat, RfidTag, TagRead};
+use relabel_proto::payload::{self, HeartbeatKind, InfoField};
+use relabel_proto::{
+    EncodedPage, LabelType, ModelSpec, PrintDirection, PrintFlow, PrinterErrorCode,
+};
 use std::collections::HashMap;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -110,6 +115,8 @@ pub const CLOSE_WITHIN: Duration = Duration::from_secs(2);
 pub const STOP_FINDING_WITHIN: Duration = Duration::from_secs(1);
 /// The most labels one [`Order::Print`] may ask for.
 pub const MAX_LABELS: u16 = 99;
+/// The most total labels one [`Order::PrintBatch`] may ask for.
+pub const MAX_BATCH_LABELS: u16 = 500;
 
 /// Names a device the last [`Order::Find`] reported. Only meaningful to the
 /// opener that issued it.
@@ -124,6 +131,65 @@ pub struct Seen {
     /// Whether the scan heard it just now, as far as the platform says. Used
     /// for ordering and wording only, never to decide whether to connect.
     pub heard: bool,
+    /// Signal strength in dBm when reported by the platform.
+    pub rssi: Option<i16>,
+}
+
+/// What a read-only RFID query came back with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RfidResult {
+    Tag(Box<RfidTag>),
+    /// The printer answered and reported no tag present.
+    NoTag,
+    /// The printer did not answer and its firmware is known to have broken RFID reads.
+    BrokenFirmware {
+        firmware: String,
+    },
+    /// The printer did not answer (normal on models without RFID or with third-party rolls).
+    NoAnswer,
+    /// A parse or link failure.
+    Failed(String),
+}
+
+/// One maintenance or device-setting action sent to the connected printer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrinterAction {
+    TestPage,
+    Calibrate,
+    ResetSettings,
+    SetAutoShutdown(u8),
+    /// `kind`: 1 = Bluetooth sound, 2 = Power sound.
+    SetSound {
+        kind: u8,
+        on: bool,
+    },
+    SetSpeed(u8),
+    SetPrintMode(u8),
+}
+
+/// Explicit user overrides for untested, unknown or ambiguous printers (M5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Overrides {
+    /// Override the print flow instead of using `select_flow(model_id, protocol)`.
+    pub flow: Option<PrintFlow>,
+    /// Override printhead width in dots (unblocks unknown or disputed models).
+    pub printhead_px: Option<u16>,
+    /// Override inter-write pacing delay in milliseconds (`Some(0)` disables pacing).
+    pub pace_ms: Option<u64>,
+    /// Send zeroed row counter bytes (for testing whether firmware checks them).
+    pub zero_counters: bool,
+    /// Disambiguate an ambiguous wire ID by choosing a specific candidate model name.
+    pub model_choice: Option<String>,
+}
+
+impl Overrides {
+    pub fn is_default(&self) -> bool {
+        self.flow.is_none()
+            && self.printhead_px.is_none()
+            && self.pace_ms.is_none()
+            && !self.zero_counters
+            && self.model_choice.is_none()
+    }
 }
 
 /// What the editor asks of the link. Each is sent with a ticket, and every
@@ -132,8 +198,20 @@ pub struct Seen {
 pub enum Order {
     /// Scan for this many seconds and report the printers found.
     Find { secs: u64 },
+    /// Scan for this many seconds and report every Bluetooth device found,
+    /// including devices whose names do not match known printer prefixes.
+    FindAll { secs: u64 },
     /// Connect to a printer the last scan found, and identify it.
     Open { key: DeviceKey },
+    /// Enumerate serial ports (USB CDC/serial and paired Classic Bluetooth SPP).
+    /// Answered with [`Heard::SerialPorts`].
+    ListSerial,
+    /// Connect directly to a serial port path and run the handshake.
+    /// Answered with [`Heard::Step`], then [`Heard::Ready`] or [`Heard::Failed`].
+    OpenSerial { path: String },
+    /// Apply M5 protocol/head/pacing/model overrides. When connected, updates
+    /// the live session immediately and answers with [`Heard::Refreshed`].
+    SetOverrides(Overrides),
     /// Stop a scan or a connect in progress, or close a link silently. Has no
     /// answer.
     StopWaiting,
@@ -151,12 +229,30 @@ pub enum Order {
         labels: u16,
         chosen: Chosen,
     },
+    /// Print a batch of `(page, copies)` items (such as rows from a CSV file),
+    /// each label as its own one-copy job. Answered with [`Heard::JobEnded`] or
+    /// [`Heard::PrintRefused`].
+    PrintBatch {
+        items: Vec<(EncodedPage, u16)>,
+        chosen: Chosen,
+    },
     /// Start no more labels once the one in hand has printed. Ignored, with no
     /// answer, when no job is running.
     StopAfterLabel,
     /// Abort the running print job immediately and close the link. Ignored,
     /// with no answer, when no job is running.
     AbortJob,
+    /// Read the label RFID tag (read-only). Answered with [`Heard::Rfid`].
+    ReadRfid,
+    /// Re-read live printer state (battery, auto-shutdown, heartbeat).
+    /// Answered with [`Heard::Refreshed`].
+    RefreshState,
+    /// Run a maintenance or device-setting command on the connected printer.
+    /// Answered with [`Heard::ActionDone`].
+    PrinterAction(PrinterAction),
+    /// Return the protocol trace of the live session, or the most recent
+    /// closed session if disconnected. Answered with [`Heard::Trace`].
+    GetTrace,
 }
 
 /// Why a [`Order::Print`] was refused, with nothing sent.
@@ -227,6 +323,32 @@ pub enum Heard {
         ticket: u64,
         why: PrintRefusal,
     },
+    /// Answer to [`Order::ReadRfid`].
+    Rfid {
+        ticket: u64,
+        result: RfidResult,
+    },
+    /// Answer to [`Order::RefreshState`].
+    Refreshed {
+        ticket: u64,
+        facts: Facts,
+    },
+    /// Answer to [`Order::PrinterAction`].
+    ActionDone {
+        ticket: u64,
+        action: PrinterAction,
+        result: Result<String, String>,
+    },
+    /// Answer to [`Order::GetTrace`].
+    Trace {
+        ticket: u64,
+        entries: Vec<TraceEntry>,
+    },
+    /// Answer to [`Order::ListSerial`].
+    SerialPorts {
+        ticket: u64,
+        ports: Vec<SerialPortInfo>,
+    },
 }
 
 impl Heard {
@@ -240,9 +362,26 @@ impl Heard {
             | Heard::Closed { ticket }
             | Heard::Job { ticket, .. }
             | Heard::JobEnded { ticket, .. }
-            | Heard::PrintRefused { ticket, .. } => *ticket,
+            | Heard::PrintRefused { ticket, .. }
+            | Heard::Rfid { ticket, .. }
+            | Heard::Refreshed { ticket, .. }
+            | Heard::ActionDone { ticket, .. }
+            | Heard::Trace { ticket, .. }
+            | Heard::SerialPorts { ticket, .. } => *ticket,
         }
     }
+}
+
+/// Extended printer identity, heartbeat state and overrides carried behind a
+/// `Box` on [`Facts`] so `Heard` messages stay compact on the event channel.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FactDetails {
+    pub serial: Option<String>,
+    pub hardware: Option<String>,
+    pub auto_shutdown: Option<u8>,
+    pub missing: Vec<&'static str>,
+    pub heartbeat: Option<Heartbeat>,
+    pub overrides: Overrides,
 }
 
 /// What the editor needs to know about a connected printer, taken from its
@@ -258,6 +397,9 @@ pub struct Facts {
     pub protocol_assumed: bool,
     pub firmware: Option<String>,
     pub battery_percent: Option<u8>,
+    pub flow: PrintFlow,
+    /// Extended identity, heartbeat and M5 overrides (boxed to keep `Heard` small).
+    pub details: Box<FactDetails>,
     /// Zero, with `dpi` zero and `direction` Top, when there is no model.
     pub head: u16,
     pub dpi: u16,
@@ -297,6 +439,15 @@ impl Facts {
             protocol_assumed: id.protocol_assumed,
             firmware: id.software.clone(),
             battery_percent: id.battery_percent,
+            flow: id.flow(),
+            details: Box::new(FactDetails {
+                serial: id.serial.clone(),
+                hardware: id.hardware.clone(),
+                auto_shutdown: id.auto_shutdown,
+                missing: id.missing.clone(),
+                heartbeat: id.heartbeat,
+                overrides: Overrides::default(),
+            }),
             head,
             dpi,
             direction,
@@ -343,6 +494,8 @@ impl PartialEq for Facts {
             && self.protocol_assumed == other.protocol_assumed
             && self.firmware == other.firmware
             && self.battery_percent == other.battery_percent
+            && self.flow == other.flow
+            && self.details == other.details
             && self.head == other.head
             && self.dpi == other.dpi
             && self.direction == other.direction
@@ -400,6 +553,11 @@ pub enum Failure {
 pub trait Opener: Send {
     /// Scan for `secs` seconds. The actor lists heard devices first.
     async fn find(&mut self, secs: u64) -> Result<Vec<Seen>, Failure>;
+    /// Scan for `secs` seconds without filtering out devices whose names do not
+    /// match known printer prefixes.
+    async fn find_all(&mut self, secs: u64) -> Result<Vec<Seen>, Failure> {
+        self.find(secs).await
+    }
     /// Stop a scan that `find` started and the actor abandoned.
     async fn stop_finding(&mut self);
     /// Connect to a device the last `find` reported and start a session on it.
@@ -477,6 +635,8 @@ fn assemble(
         heard: heard_tx,
         names: HashMap::new(),
         link: None,
+        overrides: Overrides::default(),
+        last_trace: Vec::new(),
         last_opened: Arc::clone(&last_opened),
     };
     (
@@ -611,11 +771,54 @@ impl Events {
 /// A printer that is connected and identified.
 struct Live {
     session: Session,
+    name: String,
     gone: BoxFuture<'static, ()>,
     /// The ticket of the open, for [`Heard::Dropped`].
     ticket: u64,
     /// What the handshake read, for printing.
     identity: Identity,
+    /// Transport's default pace before any M5 override.
+    base_pace: Duration,
+}
+
+impl Live {
+    /// Effective identity after applying any candidate model disambiguation.
+    fn effective_identity(&self, overrides: &Overrides) -> Identity {
+        let mut id = self.identity.clone();
+        if let Some(ref choice) = overrides.model_choice {
+            let chosen = id
+                .candidates
+                .iter()
+                .copied()
+                .find(|m| m.name.eq_ignore_ascii_case(choice))
+                .or_else(|| models::by_name(choice));
+            if let Some(spec) = chosen {
+                id.model = Some(spec);
+                id.candidates = vec![spec];
+            }
+        }
+        id
+    }
+
+    /// Effective facts with M5 overrides applied (model choice, printhead width, flow).
+    fn effective_facts(&self, overrides: &Overrides) -> Facts {
+        let id = self.effective_identity(overrides);
+        let mut facts = Facts::of(&id, &self.name, self.session.max_write());
+        if let Some(px) = overrides.printhead_px
+            && px > 0
+        {
+            facts.head = px;
+            if facts.dpi == 0 {
+                facts.dpi = 203;
+            }
+            facts.printable = Ok(());
+        }
+        if let Some(flow) = overrides.flow {
+            facts.flow = flow;
+        }
+        facts.details.overrides = overrides.clone();
+        facts
+    }
 }
 
 struct Actor {
@@ -625,6 +828,11 @@ struct Actor {
     /// Names from the last scan, for failures the opener cannot name.
     names: HashMap<DeviceKey, String>,
     link: Option<Live>,
+    /// Active M5 overrides applied to current and subsequent connections.
+    overrides: Overrides,
+    /// Snapshot of the most recent session's trace so the protocol log remains
+    /// readable after a disconnect or handshake failure.
+    last_trace: Vec<TraceEntry>,
     /// A closer for the last session opened, for [`Link::start`] to close it
     /// with if the actor panics. Overwritten by every open and never cleared:
     /// a closer for a session already closed does nothing.
@@ -743,12 +951,22 @@ impl Actor {
             match order {
                 Order::Find { secs } => {
                     self.close_link().await;
-                    next = self.find(ticket, secs).await;
+                    next = self.find(ticket, secs, false).await;
+                }
+                Order::FindAll { secs } => {
+                    self.close_link().await;
+                    next = self.find(ticket, secs, true).await;
                 }
                 Order::Open { key } => {
                     self.close_link().await;
                     next = self.open(ticket, key).await;
                 }
+                Order::ListSerial => self.list_serial(ticket).await,
+                Order::OpenSerial { path } => {
+                    self.close_link().await;
+                    next = self.open_serial(ticket, path).await;
+                }
+                Order::SetOverrides(overrides) => self.set_overrides(ticket, overrides),
                 // Anything in progress was already stopped by this order
                 // arriving; a link that is up goes quietly, because the editor
                 // never thought it connected.
@@ -766,8 +984,19 @@ impl Actor {
                     labels,
                     chosen,
                 } => {
-                    next = self.print(ticket, page, labels, chosen).await;
+                    next = self
+                        .print_items(ticket, vec![(page, labels)], MAX_LABELS, chosen)
+                        .await;
                 }
+                Order::PrintBatch { items, chosen } => {
+                    next = self
+                        .print_items(ticket, items, MAX_BATCH_LABELS, chosen)
+                        .await;
+                }
+                Order::ReadRfid => self.read_rfid(ticket).await,
+                Order::RefreshState => self.refresh_state(ticket).await,
+                Order::PrinterAction(action) => self.printer_action(ticket, action).await,
+                Order::GetTrace => self.get_trace(ticket).await,
                 // Nothing is running, so there is nothing to stop or abort.
                 Order::StopAfterLabel | Order::AbortJob => {}
             }
@@ -789,14 +1018,21 @@ impl Actor {
         Wake::Order(or_shutdown(order))
     }
 
-    async fn find(&mut self, ticket: u64, secs: u64) -> Option<(u64, Order)> {
+    async fn find(&mut self, ticket: u64, secs: u64, all: bool) -> Option<(u64, Order)> {
+        let scan = async {
+            if all {
+                self.opener.find_all(secs).await
+            } else {
+                self.opener.find(secs).await
+            }
+        };
         let found = tokio::select! {
             biased;
             order = self.orders.recv() => {
                 let _ = timeout(STOP_FINDING_WITHIN, self.opener.stop_finding()).await;
                 return Some(or_shutdown(order));
             }
-            found = self.opener.find(secs) => found,
+            found = scan => found,
         };
         match found {
             Ok(mut seen) => {
@@ -822,7 +1058,7 @@ impl Actor {
         let Opened {
             session,
             name,
-            mut gone,
+            gone,
         } = match opened {
             Ok(Ok(opened)) => {
                 if let Ok(mut slot) = self.last_opened.lock() {
@@ -848,6 +1084,21 @@ impl Actor {
             }
         };
 
+        self.finish_open(ticket, session, name, gone).await
+    }
+
+    async fn finish_open(
+        &mut self,
+        ticket: u64,
+        session: Session,
+        name: String,
+        mut gone: BoxFuture<'static, ()>,
+    ) -> Option<(u64, Order)> {
+        let base_pace = session.pace();
+        if let Some(ms) = self.overrides.pace_ms {
+            session.set_pace(Duration::from_millis(ms));
+        }
+
         let mut last = None;
         let shake = {
             let heard = &self.heard;
@@ -865,18 +1116,22 @@ impl Actor {
         };
         match shake {
             Shake::Done(Ok(identity)) => {
-                let facts = Facts::of(&identity, &name, session.max_write());
-                self.link = Some(Live {
+                let live = Live {
                     session,
+                    name,
                     gone,
                     ticket,
                     identity,
-                });
+                    base_pace,
+                };
+                let facts = live.effective_facts(&self.overrides);
+                self.link = Some(live);
                 self.say(Heard::Ready { ticket, facts });
                 None
             }
             Shake::Done(Err(_)) => {
                 drop(gone);
+                self.snapshot_trace(&session).await;
                 close(session).await;
                 let step = last.unwrap_or(HandshakeStep::Connect);
                 self.say(Heard::Failed {
@@ -886,6 +1141,7 @@ impl Actor {
                 None
             }
             Shake::Gone => {
+                self.snapshot_trace(&session).await;
                 close(session).await;
                 self.say(Heard::Failed {
                     ticket,
@@ -895,23 +1151,92 @@ impl Actor {
             }
             Shake::Interrupted(order) => {
                 drop(gone);
+                self.snapshot_trace(&session).await;
                 close(session).await;
                 Some(order)
             }
         }
     }
 
-    /// Print `page` as `labels` one-copy jobs on the connected printer, at the
+    async fn list_serial(&mut self, ticket: u64) {
+        let ports = tokio::task::spawn_blocking(serial::list_ports)
+            .await
+            .unwrap_or_default();
+        self.say(Heard::SerialPorts { ticket, ports });
+    }
+
+    async fn open_serial(&mut self, ticket: u64, path: String) -> Option<(u64, Order)> {
+        let name = path.clone();
+        let opened = tokio::select! {
+            biased;
+            order = self.orders.recv() => return Some(or_shutdown(order)),
+            res = tokio::task::spawn_blocking(move || SerialTransport::open(&path)) => res,
+        };
+        let transport = match opened {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => {
+                self.say(Heard::Failed {
+                    ticket,
+                    failure: Failure::ConnectFailed {
+                        name,
+                        detail: detail(e),
+                    },
+                });
+                return None;
+            }
+            Err(e) => {
+                self.say(Heard::Failed {
+                    ticket,
+                    failure: Failure::ConnectFailed {
+                        name,
+                        detail: e.to_string(),
+                    },
+                });
+                return None;
+            }
+        };
+        let session = Session::start(Box::new(transport));
+        if let Ok(mut slot) = self.last_opened.lock() {
+            *slot = Some(session.closer());
+        }
+        let mut ev = session.events();
+        let gone: BoxFuture<'static, ()> = Box::pin(async move {
+            loop {
+                match ev.recv().await {
+                    Ok(PrinterEvent::Disconnected)
+                    | Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                }
+            }
+        });
+        self.finish_open(ticket, session, name, gone).await
+    }
+
+    fn set_overrides(&mut self, ticket: u64, overrides: Overrides) {
+        self.overrides = overrides;
+        if let Some(live) = self.link.as_mut() {
+            let pace = self
+                .overrides
+                .pace_ms
+                .map(Duration::from_millis)
+                .unwrap_or(live.base_pace);
+            live.session.set_pace(pace);
+            let facts = live.effective_facts(&self.overrides);
+            self.say(Heard::Refreshed { ticket, facts });
+        }
+    }
+
+    /// Print `items` as one-copy jobs on the connected printer, at the
     /// settings `chosen` names. See the module note.
     ///
     /// Returns the order to carry out next: the last one that arrived
-    /// mid-job other than Print and StopAfterLabel, except that a Shutdown,
-    /// once kept, stays.
-    async fn print(
+    /// mid-job other than Print/PrintBatch and StopAfterLabel, except that a
+    /// Shutdown, once kept, stays.
+    async fn print_items(
         &mut self,
         ticket: u64,
-        page: EncodedPage,
-        labels: u16,
+        items: Vec<(EncodedPage, u16)>,
+        max_labels: u16,
         chosen: Chosen,
     ) -> Option<(u64, Order)> {
         let refuse = |why| Heard::PrintRefused { ticket, why };
@@ -919,41 +1244,54 @@ impl Actor {
             self.say(refuse(PrintRefusal::NotConnected));
             return None;
         };
-        if !(1..=MAX_LABELS).contains(&labels) {
+        let mut total: u32 = 0;
+        for (_, count) in &items {
+            total = total.saturating_add(u32::from(*count));
+        }
+        if total == 0 || total > u32::from(max_labels) {
             self.say(refuse(PrintRefusal::BadCount));
             return None;
         }
-        let head = live.identity.printhead_px();
-        if head == 0
-            || printable(&live.identity).is_err()
-            || page.rows == 0
-            || page.cols == 0
-            || page.frames.is_empty()
-            || page.cols > head
-        {
+        let labels = total as u16;
+        let eff_id = live.effective_identity(&self.overrides);
+        let eff_facts = live.effective_facts(&self.overrides);
+        let head = eff_facts.head;
+        if head == 0 || eff_facts.printable.is_err() {
             self.say(refuse(PrintRefusal::WrongHead));
             return None;
         }
         let max = live.session.max_write();
-        if let Some(frame) = page
-            .frames
-            .iter()
-            .map(crate::session::wire_len)
-            .find(|&n| n > max)
-        {
-            self.say(refuse(PrintRefusal::FrameTooLarge { frame, max }));
-            return None;
+        for (page, count) in &items {
+            if *count == 0 {
+                continue;
+            }
+            if page.rows == 0 || page.cols == 0 || page.frames.is_empty() || page.cols > head {
+                self.say(refuse(PrintRefusal::WrongHead));
+                return None;
+            }
+            if let Some(frame) = page
+                .frames
+                .iter()
+                .map(crate::session::wire_len)
+                .find(|&n| n > max)
+            {
+                self.say(refuse(PrintRefusal::FrameTooLarge { frame, max }));
+                return None;
+            }
         }
 
-        let opts = match PrintOptions::chosen(&live.identity, chosen) {
+        let opts = match PrintOptions::chosen(&eff_id, chosen) {
             Ok(opts) => opts,
+            Err(BadSetting::NoModel) if self.overrides.printhead_px.is_some() => {
+                PrintOptions::for_identity(&eff_id, chosen.density)
+            }
             Err(bad) => {
                 self.say(refuse(PrintRefusal::BadSetting(bad)));
                 return None;
             }
         };
-        let flow = live.identity.flow();
-        let check = HeartbeatKind::for_protocol(live.identity.protocol);
+        let flow = eff_facts.flow;
+        let check = HeartbeatKind::for_protocol(eff_id.protocol);
         let stop = AtomicBool::new(false);
         let mut next: Option<(u64, Order)> = None;
         let mut orders_open = true;
@@ -964,22 +1302,14 @@ impl Actor {
             in_flight: false,
         };
 
+        let Live { session, gone, .. } = live;
         let over = {
             let heard = &self.heard;
             let so_far = &mut so_far;
-            let job = print_labels(
-                &live.session,
-                flow,
-                &page,
-                &opts,
-                labels,
-                check,
-                &stop,
-                |news| {
-                    so_far.heard(news);
-                    let _ = heard.send(Heard::Job { ticket, news });
-                },
-            );
+            let job = print_batch(session, flow, &items, &opts, check, &stop, |news| {
+                so_far.heard(news);
+                let _ = heard.send(Heard::Job { ticket, news });
+            });
             tokio::pin!(job);
             loop {
                 tokio::select! {
@@ -989,11 +1319,40 @@ impl Actor {
                     order = self.orders.recv(), if orders_open => match order {
                         Some((_, Order::StopAfterLabel)) => stop.store(true, Ordering::SeqCst),
                         Some((_, Order::AbortJob)) => break JobOver::Gone,
-                        Some((busy, Order::Print { .. })) => {
+                        Some((busy, Order::Print { .. } | Order::PrintBatch { .. })) => {
                             let _ = heard.send(Heard::PrintRefused {
                                 ticket: busy,
                                 why: PrintRefusal::Busy,
                             });
+                        }
+                        Some((t, Order::GetTrace)) => {
+                            let entries = session.trace().await;
+                            let _ = heard.send(Heard::Trace { ticket: t, entries });
+                        }
+                        Some((t, Order::ReadRfid)) => {
+                            let _ = heard.send(Heard::Rfid {
+                                ticket: t,
+                                result: RfidResult::Failed("a print job is running".into()),
+                            });
+                        }
+                        Some((t, Order::RefreshState)) => {
+                            let _ = heard.send(Heard::Refreshed {
+                                ticket: t,
+                                facts: eff_facts.clone(),
+                            });
+                        }
+                        Some((t, Order::PrinterAction(action))) => {
+                            let _ = heard.send(Heard::ActionDone {
+                                ticket: t,
+                                action,
+                                result: Err("a print job is running".into()),
+                            });
+                        }
+                        Some((t, Order::ListSerial)) => {
+                            let ports = tokio::task::spawn_blocking(serial::list_ports)
+                                .await
+                                .unwrap_or_default();
+                            let _ = heard.send(Heard::SerialPorts { ticket: t, ports });
                         }
                         Some(order) => {
                             stop.store(true, Ordering::SeqCst);
@@ -1009,7 +1368,7 @@ impl Actor {
                             next = Some((0, Order::Shutdown));
                         }
                     },
-                    () = &mut live.gone => break JobOver::Gone,
+                    () = &mut *gone => break JobOver::Gone,
                     report = &mut job => break JobOver::Report(report),
                 }
             }
@@ -1037,12 +1396,179 @@ impl Actor {
         next
     }
 
+    async fn read_rfid(&mut self, ticket: u64) {
+        let Some(Live {
+            session, identity, ..
+        }) = self.link.as_mut()
+        else {
+            self.say(Heard::Rfid {
+                ticket,
+                result: RfidResult::Failed("no printer is connected".into()),
+            });
+            return;
+        };
+        let result = match session
+            .request(payload::rfid_info(), Duration::from_millis(600))
+            .await
+        {
+            Ok(f) => match RfidTag::parse(&f.data) {
+                Ok(TagRead::Tag(tag)) => RfidResult::Tag(tag),
+                Ok(TagRead::NoTag) => RfidResult::NoTag,
+                Err(e) => RfidResult::Failed(e.to_string()),
+            },
+            Err(_) if identity.rfid_broken() => RfidResult::BrokenFirmware {
+                firmware: identity
+                    .software
+                    .clone()
+                    .unwrap_or_else(|| "unknown".into()),
+            },
+            Err(SessionError::Timeout { .. } | SessionError::NotSupported(_)) => {
+                RfidResult::NoAnswer
+            }
+            Err(e) => RfidResult::Failed(e.to_string()),
+        };
+        self.say(Heard::Rfid { ticket, result });
+    }
+
+    async fn refresh_state(&mut self, ticket: u64) {
+        let Some(live) = self.link.as_mut() else {
+            return;
+        };
+        let t = Timeouts::default();
+        if let Ok(f) = live
+            .session
+            .request(
+                payload::printer_info(InfoField::BatteryChargeLevel),
+                t.settings,
+            )
+            .await
+            && let Some(b) = parse::battery_percent(&f.data)
+        {
+            live.identity.battery_percent = Some(b);
+        }
+        if let Ok(f) = live
+            .session
+            .request(
+                payload::printer_info(InfoField::AutoShutdownTime),
+                t.settings,
+            )
+            .await
+            && let Some(&v) = f.data.first()
+        {
+            live.identity.auto_shutdown = Some(v);
+        }
+        let kind = HeartbeatKind::for_protocol(live.identity.protocol);
+        if let Ok(f) = live
+            .session
+            .request(payload::heartbeat(kind), t.default)
+            .await
+            && let Some(hb) = parse_heartbeat_frame(&f, live.identity.model_id)
+        {
+            live.identity.heartbeat = Some(hb);
+        }
+        let facts = live.effective_facts(&self.overrides);
+        self.say(Heard::Refreshed { ticket, facts });
+    }
+
+    async fn printer_action(&mut self, ticket: u64, action: PrinterAction) {
+        let Some(live) = self.link.as_mut() else {
+            self.say(Heard::ActionDone {
+                ticket,
+                action,
+                result: Err("no printer is connected".into()),
+            });
+            return;
+        };
+        let (frame, ok_msg) = match action {
+            PrinterAction::TestPage => (payload::print_test_page(), "Test page requested.".into()),
+            PrinterAction::Calibrate => (
+                payload::calibrate(),
+                "Positioning calibration requested.".into(),
+            ),
+            PrinterAction::ResetSettings => (
+                payload::printer_reset(),
+                "Printer settings reset requested.".into(),
+            ),
+            PrinterAction::SetAutoShutdown(level) => (
+                payload::set_auto_shutdown(level),
+                format!("Auto-shutdown set to level {level}."),
+            ),
+            PrinterAction::SetSound { kind, on } => (
+                payload::set_sound(kind, on),
+                format!(
+                    "{} sound turned {}.",
+                    if kind == 1 { "Bluetooth" } else { "Power" },
+                    if on { "on" } else { "off" }
+                ),
+            ),
+            PrinterAction::SetSpeed(speed) => (
+                payload::set_print_speed(speed),
+                format!("Print speed set to {speed}."),
+            ),
+            PrinterAction::SetPrintMode(mode) => (
+                payload::set_print_mode(mode),
+                format!("Print mode set to {mode}."),
+            ),
+        };
+        let t = Timeouts::default();
+        let result = match live.session.request(frame, t.default).await {
+            Ok(reply) => {
+                if !reply.data.is_empty() && !parse::accepted(&reply.data) {
+                    Err("the printer refused that command".into())
+                } else {
+                    if let PrinterAction::SetAutoShutdown(level) = action {
+                        live.identity.auto_shutdown = Some(level);
+                    }
+                    Ok(ok_msg)
+                }
+            }
+            Err(
+                SessionError::NotSupported(_)
+                | SessionError::Printer(
+                    PrinterErrorCode::SetPrintDensityNoSupport
+                    | PrinterErrorCode::SetPrintModeNoSupport
+                    | PrinterErrorCode::SetPrintLabelMaterialNoSupport,
+                ),
+            ) => Err("this printer does not support that value".into()),
+            Err(SessionError::Printer(code)) => Err(format!("printer error: {code}")),
+            Err(SessionError::Timeout { .. }) => Err("the printer did not answer".into()),
+            Err(e) => Err(e.to_string()),
+        };
+        self.say(Heard::ActionDone {
+            ticket,
+            action,
+            result,
+        });
+    }
+
+    async fn get_trace(&mut self, ticket: u64) {
+        let entries = if let Some(Live { session, .. }) = self.link.as_mut() {
+            let entries = session.trace().await;
+            if !entries.is_empty() {
+                self.last_trace = entries.clone();
+            }
+            entries
+        } else {
+            self.last_trace.clone()
+        };
+        self.say(Heard::Trace { ticket, entries });
+    }
+
+    async fn snapshot_trace(&mut self, session: &Session) {
+        if let Ok(entries) = timeout(Duration::from_millis(200), session.trace()).await
+            && !entries.is_empty()
+        {
+            self.last_trace = entries;
+        }
+    }
+
     /// The platform said the link went.
     async fn dropped(&mut self) {
         if let Some(Live {
             session, ticket, ..
         }) = self.link.take()
         {
+            self.snapshot_trace(&session).await;
             close(session).await;
             self.say(Heard::Dropped { ticket });
         }
@@ -1053,6 +1579,7 @@ impl Actor {
     async fn close_link(&mut self) {
         if let Some(Live { session, gone, .. }) = self.link.take() {
             drop(gone);
+            self.snapshot_trace(&session).await;
             close(session).await;
         }
     }
@@ -1084,6 +1611,42 @@ pub struct BleOpener {
 impl BleOpener {
     pub fn new() -> BleOpener {
         BleOpener::default()
+    }
+
+    async fn scan_ble(&mut self, secs: u64, all: bool) -> Result<Vec<Seen>, Failure> {
+        let adapter = self.adapter().await?;
+        ble::powered(&adapter).await.map_err(scan_failure)?;
+        let mut found: Vec<ble::Discovered> = ble::scan(&adapter, Duration::from_secs(secs))
+            .await
+            .map_err(scan_failure)?
+            .into_iter()
+            .filter(|d| all || d.likely_printer)
+            .collect();
+        found.sort_by(|a, b| {
+            b.likely_printer
+                .cmp(&a.likely_printer)
+                .then(b.heard.cmp(&a.heard))
+                .then(b.rssi.cmp(&a.rssi))
+                .then(a.name.cmp(&b.name))
+        });
+        self.table.clear();
+        let mut seen = Vec::with_capacity(found.len());
+        for d in found {
+            let key = DeviceKey(self.next_key);
+            self.next_key = self.next_key.wrapping_add(1);
+            let name = d
+                .name
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| format!("(unnamed {:?})", d.id));
+            self.table.insert(key, (d.id, name.clone()));
+            seen.push(Seen {
+                key,
+                name,
+                heard: d.heard,
+                rssi: d.rssi,
+            });
+        }
+        Ok(seen)
     }
 
     async fn adapter(&mut self) -> Result<Adapter, Failure> {
@@ -1129,35 +1692,11 @@ fn detail(e: TransportError) -> String {
 #[async_trait]
 impl Opener for BleOpener {
     async fn find(&mut self, secs: u64) -> Result<Vec<Seen>, Failure> {
-        let adapter = self.adapter().await?;
-        ble::powered(&adapter).await.map_err(scan_failure)?;
-        let mut found: Vec<ble::Discovered> = ble::scan(&adapter, Duration::from_secs(secs))
-            .await
-            .map_err(scan_failure)?
-            .into_iter()
-            .filter(|d| d.likely_printer)
-            .collect();
-        found.sort_by(|a, b| {
-            b.heard
-                .cmp(&a.heard)
-                .then(b.rssi.cmp(&a.rssi))
-                .then(a.name.cmp(&b.name))
-        });
-        self.table.clear();
-        let mut seen = Vec::with_capacity(found.len());
-        for d in found {
-            let key = DeviceKey(self.next_key);
-            self.next_key = self.next_key.wrapping_add(1);
-            // A likely printer always has a name: that is how it was judged.
-            let name = d.name.unwrap_or_default();
-            self.table.insert(key, (d.id, name.clone()));
-            seen.push(Seen {
-                key,
-                name,
-                heard: d.heard,
-            });
-        }
-        Ok(seen)
+        self.scan_ble(secs, false).await
+    }
+
+    async fn find_all(&mut self, secs: u64) -> Result<Vec<Seen>, Failure> {
+        self.scan_ble(secs, true).await
     }
 
     async fn stop_finding(&mut self) {

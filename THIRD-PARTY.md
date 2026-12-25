@@ -338,23 +338,27 @@ Font License 1.1.
   and 3), which is what the repository does; no binary carries it, so the
   notice file does not list it.
 
-## Watch list: weak copyleft
+## Watch list: weak copyleft (avoided)
 
-Neither is in the graph. Both are named in the design documents, so both are
-recorded before they arrive rather than discovered after.
+Neither crate is in the dependency graph, and both were deliberately avoided:
 
-- **`serialport` 4 (MPL-2.0)**, for the USB and serial transport.
-- **`option-ext` 0.2 (MPL-2.0)**, which `dirs` brings in through `dirs-sys`,
-  planned for the GUI's config and recent-files paths.
+- **USB / Classic Bluetooth serial** is implemented directly in
+  `crates/relabel-core/src/transport/serial.rs` (POSIX `termios` via `libc` on
+  Linux/macOS and Win32 `kernel32` FFI on Windows) instead of `serialport`
+  (MPL-2.0).
+- **Local preference paths** are implemented directly in
+  `crates/relabel-gui/src/prefs.rs` with `std::env` instead of `dirs` /
+  `option-ext` (MPL-2.0).
 
-MPL-2.0 is file-level copyleft. relabel's own code stays MIT and the program as
-a whole can ship under MIT, but for every MPL-covered crate in a binary the
-release must include the MPL-2.0 text and tell recipients where that crate's
-source can be obtained (section 3.2(a)); a modified MPL file would have to be
-published under MPL. `serialport`'s package carries only the two-line MPL
-notice, not the licence text, so the text has to come from elsewhere.
-`deny.toml` rejects MPL-2.0, so admitting either crate is a deliberate change to
-that file.
+`deny.toml` continues to reject MPL-2.0, so admitting any weak-copyleft crate
+remains a deliberate, reviewed edit.
+
+## Release bundling
+
+`.github/workflows/release.yml` generates `THIRD-PARTY-NOTICES.txt` from
+`crates/relabel-gui/Cargo.toml` via `packaging/third-party-notices.sh` and
+ships it beside the executable in every Linux tarball, Windows zip, and macOS
+app bundle (`Contents/Resources/licenses/THIRD-PARTY-NOTICES.txt`).
 
 ## System libraries
 

@@ -24,6 +24,8 @@ use relabel_proto::{
     command::UNIVERSAL_ERRORS, frame::STANDARD_OVERHEAD, parse,
 };
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -102,7 +104,7 @@ pub struct Session {
     /// Serialises the request path. See the module note.
     gate: Mutex<()>,
     events: broadcast::Sender<PrinterEvent>,
-    pace: Duration,
+    pace_ns: Arc<AtomicU64>,
     max_write: usize,
     /// Whether to pack several whole frames into one transport write.
     ///
@@ -119,17 +121,27 @@ impl Session {
             .take_reader()
             .expect("a transport hands over its reader exactly once");
         let pace = transport.default_pace();
+        let pace_ns = Arc::new(AtomicU64::new(
+            u64::try_from(pace.as_nanos()).unwrap_or(u64::MAX),
+        ));
         let max_write = transport.max_write();
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (closing_tx, closing_rx) = watch::channel(false);
         let (ev_tx, _) = broadcast::channel(256);
-        tokio::spawn(run(transport, reader, cmd_rx, closing_rx, ev_tx.clone()));
+        tokio::spawn(run(
+            transport,
+            reader,
+            cmd_rx,
+            closing_rx,
+            ev_tx.clone(),
+            Arc::clone(&pace_ns),
+        ));
         Session {
             cmd: cmd_tx,
             closing: closing_tx,
             gate: Mutex::new(()),
             events: ev_tx,
-            pace,
+            pace_ns,
             max_write,
             bundle: false,
         }
@@ -145,7 +157,15 @@ impl Session {
     }
 
     pub fn pace(&self) -> Duration {
-        self.pace
+        Duration::from_nanos(self.pace_ns.load(Ordering::Relaxed))
+    }
+
+    /// Override the inter-write pacing delay on this live session.
+    pub fn set_pace(&self, pace: Duration) {
+        self.pace_ns.store(
+            u64::try_from(pace.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
     }
 
     pub fn set_bundling(&mut self, on: bool) {
@@ -402,9 +422,9 @@ async fn run(
     mut cmd: mpsc::Receiver<Command>,
     mut closing: watch::Receiver<bool>,
     events: broadcast::Sender<PrinterEvent>,
+    pace_ns: Arc<AtomicU64>,
 ) {
     let started = Instant::now();
-    let pace = transport.default_pace();
     let mut acc = Accumulator::new();
     let mut pending: Option<Pending> = None;
     let mut trace: VecDeque<TraceEntry> = VecDeque::with_capacity(TRACE_CAPACITY);
@@ -566,6 +586,7 @@ async fn run(
                                 res = Err(e);
                                 break;
                             }
+                            let pace = Duration::from_nanos(pace_ns.load(Ordering::Relaxed));
                             if !pace.is_zero() && i + 1 < writes.len() {
                                 let sleep = tokio::time::sleep_until(deadline_after(pace));
                                 tokio::pin!(sleep);
@@ -637,6 +658,7 @@ async fn run(
                             let _ = reply.send(Err(e));
                             continue;
                         }
+                        let pace = Duration::from_nanos(pace_ns.load(Ordering::Relaxed));
                         if !pace.is_zero() && sleep_or_close(pace, &mut closing).await {
                             let _ = reply.send(Err(SessionError::Ended));
                             continue;

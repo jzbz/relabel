@@ -701,6 +701,7 @@ fn settle<H: ViewHost>(host: &H, c: &mut Canvas<H>, s: &mut Seen) {
 /// canvas and has to start the view afresh on it; a caller that never does can
 /// drop it.
 pub fn wire<H: ViewHost>(host: &H, canvas: &Rc<RefCell<Canvas<H>>>, opening: Opening) -> Viewer<H> {
+    host.set_mod_key(crate::MOD_KEY.into());
     let seen = Rc::new(RefCell::new(Seen::fresh(
         canvas.borrow().doc(),
         canvas.borrow().zoom(),

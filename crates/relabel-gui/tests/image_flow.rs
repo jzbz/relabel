@@ -36,7 +36,7 @@ relabel_gui::impl_canvas_host!(InsProbe, ElRow);
 relabel_gui::impl_ins_host!(InsProbe, InsSlot);
 relabel_gui::impl_view_host!(InsProbe);
 relabel_gui::impl_edit_host!(InsProbe, Tool, Grips);
-relabel_gui::impl_file_host!(InsProbe, SizePreset);
+relabel_gui::impl_file_host!(InsProbe, SizePreset, MediaForm);
 relabel_gui::impl_print_host!(InsProbe, IssueRow, ChoiceRow);
 
 type Wired = relabel_gui::Wired<InsProbe>;
@@ -230,7 +230,7 @@ fn the_image_button_is_the_same_route_for_an_assistive_technology() {
     let button = button_of(&ui, "Add image");
     assert_eq!(
         button.accessible_description().as_deref(),
-        Some("Control+Shift+I")
+        Some(relabel_gui::chord("Shift+I").as_str())
     );
     button.invoke_accessible_default_action();
     assert_eq!(

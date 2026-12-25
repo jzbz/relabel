@@ -19,9 +19,10 @@ use relabel_core::job::{
 };
 use relabel_core::printer::Identity;
 use relabel_core::transport::ble::{self, BleTransport};
-use relabel_core::{Session, handshake};
+use relabel_core::transport::serial::{self, SerialTransport};
+use relabel_core::{Session, Transport, handshake};
 use relabel_proto::{
-    Frame, HeadSpec, PrintDirection, encode_page,
+    Frame, HeadSpec, PrintDirection, PrintFlow, encode_page,
     image::CountsMode,
     parse::{self, TagRead},
     payload,
@@ -49,8 +50,43 @@ struct Cli {
     #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(0..=10_000))]
     pace_ms: Option<u64>,
 
+    /// Connect directly to a USB serial or paired Classic Bluetooth serial port
+    /// (e.g. /dev/ttyUSB0, /dev/cu.usbserial-10, COM4) instead of scanning BLE.
+    #[arg(long, global = true)]
+    serial: Option<String>,
+
+    /// Override the negotiated print flow (M5 escape hatch for untested models).
+    #[arg(long, global = true, value_enum)]
+    flow: Option<FlowArg>,
+
+    /// Override the printer's printhead width in dots (M5 escape hatch for
+    /// unknown or disputed models).
+    #[arg(long, global = true, value_parser = clap::value_parser!(u16).range(8..=2048))]
+    head_override: Option<u16>,
+
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum FlowArg {
+    Base,
+    Mid,
+    High,
+    V4,
+    V5,
+}
+
+impl From<FlowArg> for PrintFlow {
+    fn from(f: FlowArg) -> PrintFlow {
+        match f {
+            FlowArg::Base => PrintFlow::Base,
+            FlowArg::Mid => PrintFlow::Mid,
+            FlowArg::High => PrintFlow::High,
+            FlowArg::V4 => PrintFlow::V4,
+            FlowArg::V5 => PrintFlow::V5,
+        }
+    }
 }
 
 /// Mirrors [`PrintDirection`] so it can be a command-line value.
@@ -77,6 +113,8 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
+    /// List detected USB serial and Classic Bluetooth serial ports.
+    Ports,
     /// Connect and report what the printer says about itself.
     Info,
     /// Read the label tag.
@@ -212,6 +250,26 @@ async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     let t = Timeouts::default();
 
+    if matches!(cli.cmd, Cmd::Ports) {
+        let ports = serial::list_ports();
+        if ports.is_empty() {
+            println!(
+                "No USB serial or Bluetooth serial ports found. On Linux check dialout/uucp \
+                 group membership; on Windows/macOS pair a Classic Bluetooth printer in OS \
+                 settings first."
+            );
+        } else {
+            for p in ports {
+                println!(
+                    "  {:<28} {}",
+                    safe_terminal(&p.path),
+                    safe_terminal(&p.label)
+                );
+            }
+        }
+        return Ok(());
+    }
+
     // The one command that needs no printer at all.
     if let Cmd::Print {
         dry_run: true,
@@ -301,72 +359,88 @@ async fn run_cli() -> Result<()> {
         bail!("--copies 0 would print nothing");
     }
 
-    let adapter = ble::adapter().await?;
+    let (session, link_info) = if let Some(path) = cli.serial.as_deref() {
+        println!("Opening serial port {}...", safe_terminal(path));
+        let mut transport = SerialTransport::open(path)?;
+        if let Some(ms) = cli.pace_ms {
+            transport.set_pace(Duration::from_millis(ms));
+        }
+        let max_write = transport.max_write();
+        (
+            Session::start(Box::new(transport)),
+            format!("serial (max write {max_write} bytes)"),
+        )
+    } else {
+        let adapter = ble::adapter().await?;
 
-    if let Cmd::Scan { all } = cli.cmd {
-        let found = ble::scan(&adapter, Duration::from_secs(cli.scan_secs)).await?;
-        if found.is_empty() {
-            println!("Nothing found. Is the printer switched on and not already connected?");
+        if let Cmd::Scan { all } = cli.cmd {
+            let found = ble::scan(&adapter, Duration::from_secs(cli.scan_secs)).await?;
+            if found.is_empty() {
+                println!("Nothing found. Is the printer switched on and not already connected?");
+                return Ok(());
+            }
+            for d in &found {
+                if !all && !d.likely_printer {
+                    continue;
+                }
+                let rssi = d.rssi.map(|r| format!("{r} dBm")).unwrap_or_default();
+                let mark = if d.likely_printer { "*" } else { " " };
+                let name = d
+                    .name
+                    .as_deref()
+                    .map(safe_terminal)
+                    .unwrap_or_else(|| "(no name)".into());
+                println!("{mark} {name:<28} {rssi:<10} {:?}", d.id);
+            }
+            if !all && !found.iter().any(|d| d.likely_printer) {
+                println!("(no device looked like a printer; try --all)");
+            }
             return Ok(());
         }
-        for d in &found {
-            if !all && !d.likely_printer {
-                continue;
-            }
-            let rssi = d.rssi.map(|r| format!("{r} dBm")).unwrap_or_default();
-            let mark = if d.likely_printer { "*" } else { " " };
-            let name = d
+
+        // Everything else needs a connection.
+        let found = ble::scan(&adapter, Duration::from_secs(cli.scan_secs)).await?;
+        let want = cli.device.as_deref();
+        let chosen = found
+            .iter()
+            .find(|d| match want {
+                Some(w) => {
+                    let hay = format!("{} {:?}", d.name.as_deref().unwrap_or(""), d.id);
+                    hay.to_lowercase().contains(&w.to_lowercase())
+                }
+                None => d.likely_printer,
+            })
+            .ok_or_else(|| match want {
+                Some(w) => anyhow::anyhow!("no device matched {w:?}. Try `relabel-cli scan --all`"),
+                None => anyhow::anyhow!("no printer found. Try `relabel-cli scan --all`"),
+            })?;
+
+        println!(
+            "Connecting to {}...",
+            chosen
                 .name
                 .as_deref()
                 .map(safe_terminal)
-                .unwrap_or_else(|| "(no name)".into());
-            println!("{mark} {name:<28} {rssi:<10} {:?}", d.id);
+                .unwrap_or_else(|| "(no name)".into())
+        );
+        let peripheral = ble::find(&adapter, &chosen.id).await?;
+        let mut transport = BleTransport::connect(peripheral).await?;
+        if let Some(ms) = cli.pace_ms {
+            transport.set_pace(Duration::from_millis(ms));
         }
-        if !all && !found.iter().any(|d| d.likely_printer) {
-            println!("(no device looked like a printer; try --all)");
-        }
-        return Ok(());
-    }
+        let mtu = transport.mtu();
+        (Session::start(Box::new(transport)), format!("mtu {mtu}"))
+    };
 
-    // Everything else needs a connection.
-    let found = ble::scan(&adapter, Duration::from_secs(cli.scan_secs)).await?;
-    let want = cli.device.as_deref();
-    let chosen = found
-        .iter()
-        .find(|d| match want {
-            Some(w) => {
-                let hay = format!("{} {:?}", d.name.as_deref().unwrap_or(""), d.id);
-                hay.to_lowercase().contains(&w.to_lowercase())
-            }
-            None => d.likely_printer,
-        })
-        .ok_or_else(|| match want {
-            Some(w) => anyhow::anyhow!("no device matched {w:?}. Try `relabel-cli scan --all`"),
-            None => anyhow::anyhow!("no printer found. Try `relabel-cli scan --all`"),
-        })?;
-
-    println!(
-        "Connecting to {}...",
-        chosen
-            .name
-            .as_deref()
-            .map(safe_terminal)
-            .unwrap_or_else(|| "(no name)".into())
-    );
-    let peripheral = ble::find(&adapter, &chosen.id).await?;
-    let mut transport = BleTransport::connect(peripheral).await?;
-    if let Some(ms) = cli.pace_ms {
-        transport.set_pace(Duration::from_millis(ms));
-    }
-    let mtu = transport.mtu();
-    let session = Session::start(Box::new(transport));
+    let flow_override = cli.flow.map(PrintFlow::from);
+    let head_override = cli.head_override;
 
     let result = match handshake(&session, &t).await {
         Ok(id) => {
-            report_identity(&id, mtu);
+            report_identity(&id, &link_info, flow_override, head_override);
             match prepared {
-                Some(p) => p.print(&session, &id).await,
-                None => run(&cli, &session, &id, &t).await,
+                Some(p) => p.print(&session, &id, flow_override, head_override).await,
+                None => run(&cli, &session, &id, &t, flow_override, head_override).await,
             }
         }
         Err(e) => Err(e.into()),
@@ -384,9 +458,18 @@ async fn run_cli() -> Result<()> {
     result
 }
 
-async fn run(cli: &Cli, session: &Session, id: &Identity, t: &Timeouts) -> Result<()> {
+async fn run(
+    cli: &Cli,
+    session: &Session,
+    id: &Identity,
+    t: &Timeouts,
+    flow_override: Option<PrintFlow>,
+    head_override: Option<u16>,
+) -> Result<()> {
+    let eff_flow = flow_override.unwrap_or_else(|| id.flow());
     match &cli.cmd {
         Cmd::Scan { .. }
+        | Cmd::Ports
         | Cmd::Label { .. }
         | Cmd::Print { dry_run: true, .. }
         | Cmd::Ruler { dry_run: true, .. } => {
@@ -397,9 +480,9 @@ async fn run(cli: &Cli, session: &Session, id: &Identity, t: &Timeouts) -> Resul
             length_mm, preview, ..
         } => {
             let model = id.model;
-            let head = id.printhead_px();
+            let head = head_override.unwrap_or_else(|| id.printhead_px());
             if head == 0 {
-                bail!("this printer's head width is unknown, so a ruler cannot be sized for it");
+                bail!("this printer's head width is unknown; pass --head-override <dots>");
             }
             let dir = model.map(|m| m.direction).unwrap_or(PrintDirection::Top);
             let dpi = model.map(|m| m.dpi).unwrap_or(203);
@@ -416,7 +499,7 @@ async fn run(cli: &Cli, session: &Session, id: &Identity, t: &Timeouts) -> Resul
             );
             println!("Read off where the paper runs out - that is the label length.");
             let opts = checked_options(id, None)?;
-            print(session, id.flow(), &[page], &opts, |_| {}).await?;
+            print(session, eff_flow, &[page], &opts, |_| {}).await?;
             println!("Done.");
             Ok(())
         }
@@ -509,7 +592,7 @@ async fn run(cli: &Cli, session: &Session, id: &Identity, t: &Timeouts) -> Resul
                 println!("{says}");
             }
             let model = id.model;
-            let head = id.printhead_px();
+            let head = head_override.unwrap_or_else(|| id.printhead_px());
             let direction = model.map(|m| m.direction).unwrap_or(PrintDirection::Top);
             let dpmm = relabel_render::Dpmm::for_dpi(model.map(|m| m.dpi).unwrap_or(203));
             let plane = bitmap::load(file, head, direction, dpmm, *dither, *threshold, *invert)?;
@@ -540,14 +623,14 @@ async fn run(cli: &Cli, session: &Session, id: &Identity, t: &Timeouts) -> Resul
                 "Printing at density {} on {}, flow {:?}.",
                 opts.density,
                 opts.label_type.label(),
-                id.flow()
+                eff_flow
             );
 
             let mut last = 0;
             let mut skipped = false;
             print_saying(
                 session,
-                id.flow(),
+                eff_flow,
                 &[page],
                 &opts,
                 |p| {
@@ -682,7 +765,12 @@ fn dry_run(file: &std::path::Path, o: &ImageOpts) -> Result<()> {
     Ok(())
 }
 
-fn report_identity(id: &Identity, mtu: usize) {
+fn report_identity(
+    id: &Identity,
+    link_info: &str,
+    flow_override: Option<PrintFlow>,
+    head_override: Option<u16>,
+) {
     println!("  model      {}", safe_terminal(id.name()));
     if id.candidates.len() > 1 {
         let others: Vec<&str> = id.candidates.iter().skip(1).map(|m| m.name).collect();
@@ -700,8 +788,13 @@ fn report_identity(id: &Identity, mtu: usize) {
             ""
         }
     );
-    println!("  flow       {:?}", id.flow());
-    if let Some(m) = id.model {
+    match flow_override {
+        Some(f) => println!("  flow       {f:?} (override; default {:?})", id.flow()),
+        None => println!("  flow       {:?}", id.flow()),
+    }
+    if let Some(px) = head_override {
+        println!("  head       {px} dots (override)");
+    } else if let Some(m) = id.model {
         println!("  head       {} dots at {} dpi", m.printhead_px, m.dpi);
         println!(
             "  density    {}..{}, default {}",
@@ -720,7 +813,7 @@ fn report_identity(id: &Identity, mtu: usize) {
     if let Some(b) = id.battery_percent {
         println!("  battery    about {b}%");
     }
-    println!("  mtu        {mtu}");
+    println!("  link       {link_info}");
     if let Some(st) = &id.status {
         // Surfaced rather than acted on: the exact meaning of these is not
         // confirmed, and clamping writes to a field we have guessed at would

@@ -109,7 +109,8 @@ async fn one_heard_printer_is_found_and_identified() {
         vec![Seen {
             key: DeviceKey(0),
             name: D110_M_NAME.into(),
-            heard: true
+            heard: true,
+            rssi: None,
         }]
     );
 
@@ -1355,6 +1356,7 @@ impl Opener for PanicsWhileConnected {
             key: DeviceKey(0),
             name: D110_M_NAME.into(),
             heard: true,
+            rssi: None,
         }])
     }
 
@@ -1455,4 +1457,205 @@ fn the_threaded_link_prints() {
     let t = mock.transport().unwrap();
     assert!(t.is_closed());
     assert_eq!(count(&t.received(), 0x01), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn print_batch_prints_each_item_and_stops_between_labels() {
+    let (link, mut events, _actor, mock) = connected(vec![MockDevice::d110_m()]).await;
+    let p1 = page(96);
+    let p2 = page(96);
+    link.send(
+        1,
+        Order::PrintBatch {
+            items: vec![(p1, 2), (p2, 1)],
+            chosen: Chosen::default(),
+        },
+    )
+    .unwrap();
+    let mut started = Vec::new();
+    let mut ended = None;
+    while ended.is_none() {
+        match next(&mut events, "batch news or end").await {
+            Heard::Job {
+                ticket: 1,
+                news: RunNews::Starting { n, of },
+            } => started.push((n, of)),
+            Heard::JobEnded {
+                ticket: 1,
+                report,
+                link: link_after,
+            } => ended = Some((report, link_after)),
+            _ => {}
+        }
+    }
+    assert_eq!(started, [(1, 3), (2, 3), (3, 3)]);
+    assert_eq!(ended, Some((done(3), LinkAfter::Up)));
+    let t = mock.transport().unwrap();
+    assert_eq!(count(&t.received(), 0x01), 3);
+
+    // Over MAX_BATCH_LABELS is refused before sending anything.
+    link.send(
+        1,
+        Order::PrintBatch {
+            items: vec![(page(96), link::MAX_BATCH_LABELS + 1)],
+            chosen: Chosen::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        next(&mut events, "refusal").await,
+        Heard::PrintRefused {
+            ticket: 1,
+            why: PrintRefusal::BadCount
+        }
+    );
+}
+
+fn d110_m_with_rfid_and_hb() -> Responder {
+    let mut inner = mock::d110_m();
+    Box::new(move |req: &relabel_proto::Frame| match req.id {
+        0x1A => {
+            let mut payload = vec![0xAA, 0xBB, 0xCC, 0xDD, 1, 2, 3, 4];
+            payload.push(4);
+            payload.extend_from_slice(b"SKU1");
+            payload.push(3);
+            payload.extend_from_slice(b"SN9");
+            payload.extend_from_slice(&200u16.to_be_bytes());
+            payload.extend_from_slice(&25u16.to_be_bytes());
+            payload.push(1);
+            vec![relabel_proto::Frame::new(0x1B, payload)]
+        }
+        0xDC => vec![relabel_proto::Frame::new(
+            0xD9,
+            [0, 0, 80, 31, 0, 0, 1, 0, 0],
+        )],
+        0x22 => vec![relabel_proto::Frame::new(0xDB, [0x1F])],
+        _ => inner(req),
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn rfid_refresh_actions_and_trace_work_and_trace_survives_close() {
+    let dev = MockDevice::new(
+        D110_M_NAME,
+        true,
+        Behaviour::Answers(d110_m_with_rfid_and_hb),
+    );
+    let (link, mut events, _actor, _mock) = connected(vec![dev]).await;
+
+    link.send(1, Order::ReadRfid).unwrap();
+    match next(&mut events, "rfid").await {
+        Heard::Rfid {
+            ticket: 1,
+            result: link::RfidResult::Tag(tag),
+        } => {
+            assert_eq!(tag.barcode, "SKU1");
+            assert_eq!(tag.serial, "SN9");
+            assert_eq!(tag.used, 25);
+            assert_eq!(tag.total, 200);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    link.send(1, Order::RefreshState).unwrap();
+    match next(&mut events, "refreshed").await {
+        Heard::Refreshed { ticket: 1, facts } => {
+            let hb = facts.details.heartbeat.expect("parsed heartbeat");
+            assert_eq!(hb.charge, Some(80));
+            assert_eq!(hb.paper_inserted, Some(true));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    link.send(
+        1,
+        Order::PrinterAction(link::PrinterAction::SetAutoShutdown(2)),
+    )
+    .unwrap();
+    match next(&mut events, "action ok").await {
+        Heard::ActionDone {
+            ticket: 1,
+            action: link::PrinterAction::SetAutoShutdown(2),
+            result: Ok(_),
+        } => {}
+        other => panic!("{other:?}"),
+    }
+
+    // Unsupported value (0xDB 0x1F) maps to plain words.
+    link.send(1, Order::PrinterAction(link::PrinterAction::SetSpeed(5)))
+        .unwrap();
+    match next(&mut events, "action unsupported").await {
+        Heard::ActionDone {
+            ticket: 1,
+            action: link::PrinterAction::SetSpeed(5),
+            result: Err(msg),
+        } => assert_eq!(msg, "this printer does not support that value"),
+        other => panic!("{other:?}"),
+    }
+
+    // Close the link, then ask for the protocol trace: it must still be available.
+    link.send(1, Order::Close).unwrap();
+    assert_eq!(
+        next(&mut events, "closed").await,
+        Heard::Closed { ticket: 1 }
+    );
+    link.send(2, Order::GetTrace).unwrap();
+    match next(&mut events, "trace after close").await {
+        Heard::Trace { ticket: 2, entries } => {
+            assert!(!entries.is_empty(), "cached trace survives disconnect");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn overrides_resolve_ambiguous_model_and_override_flow_and_head() {
+    let dev = MockDevice::new("D110-AMB", true, Behaviour::Answers(ambiguous));
+    let (link, mut events, _actor, _mock) = connected(vec![dev]).await;
+
+    // Before overrides, printing is refused as WrongHead because wire id 2305 is ambiguous.
+    link.send(
+        1,
+        Order::Print {
+            page: page(96),
+            labels: 1,
+            chosen: Chosen::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        next(&mut events, "refused").await,
+        Heard::PrintRefused {
+            ticket: 1,
+            why: PrintRefusal::WrongHead
+        }
+    );
+
+    // Choose D110 explicitly and override flow to V4 -> Facts becomes printable!
+    link.send(
+        1,
+        Order::SetOverrides(link::Overrides {
+            model_choice: Some("D110".into()),
+            flow: Some(relabel_proto::PrintFlow::V4),
+            pace_ms: Some(0),
+            ..link::Overrides::default()
+        }),
+    )
+    .unwrap();
+    match next(&mut events, "refreshed").await {
+        Heard::Refreshed { ticket: 1, facts } => {
+            assert_eq!(facts.printable, Ok(()));
+            assert_eq!(facts.model.map(|m| m.name), Some("D110"));
+            assert_eq!(facts.flow, relabel_proto::PrintFlow::V4);
+            assert_eq!(facts.head, 96);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // ListSerial returns a SerialPorts response cleanly without disconnecting.
+    link.send(1, Order::ListSerial).unwrap();
+    assert!(matches!(
+        next(&mut events, "serial ports").await,
+        Heard::SerialPorts { ticket: 1, .. }
+    ));
 }

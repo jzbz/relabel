@@ -1,0 +1,41 @@
+[package]
+name = "relabel-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+relabel-proto = { path = "../crates/relabel-proto" }
+relabel-render = { path = "../crates/relabel-render" }
+
+[[bin]]
+name = "frame_decode"
+path = "fuzz_targets/frame_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_payloads"
+path = "fuzz_targets/parse_payloads.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "document_json"
+path = "fuzz_targets/document_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "svg_import"
+path = "fuzz_targets/svg_import.rs"
+test = false
+doc = false
+bench = false

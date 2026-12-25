@@ -3967,6 +3967,7 @@ dependencies = [
  "async-trait",
  "btleplug",
  "futures-util",
+ "libc",
  "relabel-proto",
  "thiserror 2.0.21",
  "tokio",
@@ -3977,11 +3978,14 @@ dependencies = [
 name = "relabel-gui"
 version = "0.1.0"
 dependencies = [
+ "arboard",
+ "chrono",
  "i-slint-backend-testing",
  "relabel-core",
  "relabel-proto",
  "relabel-render",
  "rfd",
+ "serde",
  "serde_json",
  "slint",
  "slint-build",

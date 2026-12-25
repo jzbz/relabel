@@ -22,8 +22,10 @@
 //! out loud.
 
 use relabel_proto::ModelSpec;
-use relabel_proto::models::by_name;
-use relabel_render::document::{AuthoredFor, Label};
+use relabel_proto::models::{MODELS, by_name};
+use relabel_render::document::{
+    AuthoredFor, Common, Element, ElementOrRaw, Label, RectDots, RectEl,
+};
 use relabel_render::target::Dpmm;
 
 /// The printer a new label is for when nothing says otherwise: the D110_M is the
@@ -47,6 +49,8 @@ pub struct Printer {
     /// True when relabel is connected to a printer it cannot make a label for,
     /// so this is another one.
     pub connected_elsewhere: bool,
+    /// True when the operator picked this model explicitly in the New label pane.
+    pub chosen: bool,
 }
 
 /// The printer relabel is connected to, as a new label sees it.
@@ -58,8 +62,8 @@ pub struct Connected {
 }
 
 /// What the New label pane hands back: the printer, the length along the feed in
-/// tenths of a millimetre, and why the printer was assumed when it was, so the
-/// status line says what the pane said.
+/// tenths of a millimetre, why the printer was assumed when it was, and whether
+/// to populate the label with a millimetre calibration ruler.
 ///
 /// `PartialEq` by hand: [`ModelSpec`] has none, and the registry's names are
 /// unique, so the name is the model.
@@ -69,6 +73,8 @@ pub struct NewSpec {
     pub feed_tenths: i32,
     /// [`assumed_why`] for the printer the pane was opened for.
     pub assumed: Option<&'static str>,
+    /// True when making a calibration ruler label to measure an unknown roll.
+    pub ruler: bool,
 }
 
 impl PartialEq for NewSpec {
@@ -76,6 +82,7 @@ impl PartialEq for NewSpec {
         self.spec.name == other.spec.name
             && self.feed_tenths == other.feed_tenths
             && self.assumed == other.assumed
+            && self.ruler == other.ruler
     }
 }
 
@@ -88,6 +95,7 @@ impl NewSpec {
             spec,
             feed_tenths: stock(spec).0,
             assumed: None,
+            ruler: false,
         }
     }
 
@@ -97,6 +105,19 @@ impl NewSpec {
             spec: p.spec,
             feed_tenths,
             assumed: assumed_why(p),
+            ruler: false,
+        }
+    }
+
+    /// A calibration ruler label for the printer the New label pane was opened for,
+    /// up to 100 mm long (or the model's longest label if shorter).
+    pub fn ruler(p: &Printer) -> NewSpec {
+        let len_mm = i32::from(p.spec.max_label_mm.min(100)).max(1);
+        NewSpec {
+            spec: p.spec,
+            feed_tenths: len_mm * 10,
+            assumed: assumed_why(p),
+            ruler: true,
         }
     }
 }
@@ -137,6 +158,7 @@ pub fn printer_for(label: &Label, connected: Option<Connected>) -> Printer {
             assumed: false,
             connected: true,
             connected_elsewhere: false,
+            chosen: false,
         };
     }
     let connected_elsewhere = connected.is_some();
@@ -153,22 +175,64 @@ pub fn printer_for(label: &Label, connected: Option<Connected>) -> Printer {
             assumed: false,
             connected: false,
             connected_elsewhere,
+            chosen: false,
         },
         None => Printer {
             spec: default_printer(),
             assumed: true,
             connected: false,
             connected_elsewhere,
+            chosen: false,
         },
     }
 }
 
-/// Whether this build can make a correct canvas for the model: a head of whole
-/// bytes, because rows are packed eight dots to a byte and the canvas must equal
-/// the head exactly, and a label length the registry actually gives. 22 of the
-/// 300-dpi heads are not whole bytes (the D11_H's is 142 dots).
+/// Whether this build can make a correct canvas for the model: a positive print
+/// head width and a positive label length. Non-byte-multiple 300-dpi heads
+/// (such as the D11_H's 142 dots) are supported by `encode_page` padding the
+/// last byte with clear dots.
 pub fn usable(spec: &ModelSpec) -> bool {
-    spec.printhead_px > 0 && spec.printhead_px.is_multiple_of(8) && spec.max_label_mm > 0
+    spec.printhead_px > 0 && spec.max_label_mm > 0
+}
+
+/// Every usable printer model in the registry, sorted alphabetically by name
+/// for the offline model picker in the New label pane.
+pub fn usable_models() -> Vec<&'static ModelSpec> {
+    let mut out: Vec<&'static ModelSpec> = MODELS.iter().filter(|m| usable(m)).collect();
+    out.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.name.cmp(b.name))
+    });
+    out
+}
+
+/// Step to the previous (`by < 0`) or next (`by > 0`) usable model from
+/// `current`, wrapping at the ends.
+pub fn cycle_model(current: &'static ModelSpec, by: i32, connected: Option<Connected>) -> Printer {
+    let list = usable_models();
+    let spec = if list.is_empty() {
+        current
+    } else {
+        let idx = list
+            .iter()
+            .position(|m| m.name == current.name)
+            .unwrap_or(0);
+        let len = list.len() as isize;
+        let next = (idx as isize + by as isize).rem_euclid(len) as usize;
+        list[next]
+    };
+    let is_connected = connected
+        .and_then(|c| c.model)
+        .is_some_and(|m| m.name == spec.name);
+    Printer {
+        spec,
+        assumed: false,
+        connected: is_connected,
+        connected_elsewhere: false,
+        chosen: !is_connected,
+    }
 }
 
 /// The registry's default label as (feed, head), in tenths of a millimetre.
@@ -322,6 +386,8 @@ pub fn about_says(p: &Printer) -> String {
 pub fn printer_says(p: &Printer) -> String {
     if p.connected {
         format!("For the {} relabel is connected to", p.spec.name)
+    } else if p.chosen {
+        format!("For a {} (chosen here)", p.spec.name)
     } else if let Some(why) = assumed_why(p) {
         format!("For a {} (assumed: {why})", p.spec.name)
     } else {
@@ -335,8 +401,13 @@ pub fn printer_says(p: &Printer) -> String {
 /// What the status line calls a label [`build`] has just made, saying the printer
 /// was assumed, and why, when the New label pane said so.
 pub fn made_says(n: &NewSpec) -> String {
+    let kind = if n.ruler {
+        "calibration ruler"
+    } else {
+        "label"
+    };
     let mut says = format!(
-        "new {} \u{d7} {} mm label for a {}",
+        "new {} \u{d7} {} mm {kind} for a {}",
         mm(n.feed_tenths),
         mm(stock(n.spec).1),
         n.spec.name
@@ -347,7 +418,8 @@ pub fn made_says(n: &NewSpec) -> String {
     says
 }
 
-/// A blank label for a printer and a length along the feed.
+/// A blank label (or a calibration ruler when `n.ruler` is true) for a printer
+/// and a length along the feed.
 ///
 /// The canvas is the whole head and the length in dots. The stock is recorded in
 /// millimetres rather than derived back from the dots, which at 300 dpi would
@@ -368,7 +440,91 @@ pub fn build(n: &NewSpec) -> Label {
         head_px: spec.printhead_px,
         dpi: spec.dpi,
     });
+    if n.ruler {
+        populate_ruler(&mut label);
+    }
     label
+}
+
+/// Populate `label` with vector `RectEl` ticks matching
+/// `relabel_render::calibration::ruler`: a leading bar across the full head,
+/// 1/5/10 mm ticks along the feed, and centimetre counter squares above each
+/// 10 mm tick.
+fn populate_ruler(label: &mut Label) {
+    const TICK_MM: i32 = 6;
+    const TICK_5MM: i32 = 12;
+    const TICK_10MM: i32 = 20;
+    const COUNTER_GAP: i32 = 4;
+    const COUNTER_DOT: i32 = 3;
+    const LEAD_BAR: i32 = 3;
+
+    let length = label.canvas.feed;
+    let across = label.canvas.head;
+    let dpmm = label.canvas.dpmm;
+    let mut next_id = 1u32;
+    let mut push_rect = |feed: i32, head: i32, feed_len: i32, head_len: i32, name: String| {
+        let mut common = Common::new(
+            next_id,
+            RectDots {
+                feed,
+                head,
+                feed_len,
+                head_len,
+            },
+        );
+        common.name = name;
+        next_id += 1;
+        label
+            .elements
+            .push(ElementOrRaw::Known(Element::Rect(RectEl {
+                common,
+                stroke_dots: 0,
+                radius_dots: 0,
+            })));
+    };
+
+    if length >= LEAD_BAR && across > 0 {
+        push_rect(0, 0, LEAD_BAR, across, "leading bar".into());
+    }
+    let mut mm_step = 1i32;
+    loop {
+        let at = dpmm.dots_from_tenths_mm(mm_step * 10);
+        if at >= length {
+            break;
+        }
+        if at < LEAD_BAR {
+            mm_step += 1;
+            continue;
+        }
+        let (h, thick) = if mm_step % 10 == 0 {
+            (TICK_10MM, 2)
+        } else if mm_step % 5 == 0 {
+            (TICK_5MM, 1)
+        } else {
+            (TICK_MM, 1)
+        };
+        let h = h.min(across);
+        push_rect(at, across - h, thick, h, format!("{mm_step} mm"));
+        if mm_step % 10 == 0 {
+            let n = mm_step / 10;
+            let base = across - TICK_10MM - COUNTER_GAP - COUNTER_DOT;
+            for i in 0..n {
+                let y = base - i * (COUNTER_DOT + 2);
+                if y < 0 {
+                    break;
+                }
+                push_rect(
+                    at,
+                    y,
+                    COUNTER_DOT,
+                    COUNTER_DOT,
+                    format!("{n} cm dot {}", i + 1),
+                );
+            }
+        }
+        mm_step += 1;
+    }
+    label.meta.title = "Calibration ruler".into();
 }
 
 /// Tenths of a millimetre as the pane writes them: `40`, or `40.5`.
@@ -413,6 +569,7 @@ mod tests {
             spec: d110(),
             feed_tenths: 400,
             assumed: None,
+            ruler: false,
         });
         assert_eq!((l.canvas.feed, l.canvas.head), (320, 96));
         assert_eq!(l.canvas.dpmm, Dpmm::DPI_203);
@@ -440,6 +597,7 @@ mod tests {
             spec: d110(),
             feed_tenths: 400,
             assumed: None,
+            ruler: false,
         });
         let text = l.to_json().expect("a new label saves");
         let back = Label::from_json(&text).expect("and loads");
@@ -461,8 +619,8 @@ mod tests {
         for (named, want, assumed) in [
             ("B18", "B18", false),
             ("D110", "D110", false),
-            // 142 dots is not a whole number of bytes.
-            ("D11_H", "D110_M", true),
+            // 142-dot 300-dpi head is now supported.
+            ("D11_H", "D11_H", false),
             ("nonesuch", "D110_M", true),
         ] {
             l.meta.authored_for = Some(AuthoredFor {
@@ -512,26 +670,23 @@ mod tests {
              whole print head"
         );
 
-        // 142 dots is not a whole number of bytes, so the label's own model is
-        // used, and then the default.
+        // Non-byte-multiple 300-dpi models like D11_H are now usable too.
         let p = printer_for(&l, Some(on(model("D11_H"))));
+        assert_eq!(
+            (p.spec.name, p.assumed, p.connected),
+            ("D11_H", false, true)
+        );
+        // An id the registry does not know falls back to the label's model or default.
+        let p = printer_for(&l, Some(Connected { model: None }));
         assert_eq!((p.spec.name, p.assumed, p.connected), ("B18", false, false));
         assert_eq!(
             printer_says(&p),
             "For a B18, the printer the open label was made for"
         );
         let blank = Label::new(320, 96, Dpmm::DPI_203);
-        let p = printer_for(&blank, Some(on(model("D11_H"))));
-        assert_eq!(
-            (p.spec.name, p.assumed, p.connected),
-            ("D110_M", true, false)
-        );
-        // Connected, so the pane does not say that nothing is.
+        let p = printer_for(&blank, Some(Connected { model: None }));
         let unusable = "For a D110_M (assumed: relabel cannot make a label for the printer it \
                         is connected to)";
-        assert_eq!(printer_says(&p), unusable);
-        // An id the registry does not know is the same.
-        let p = printer_for(&blank, Some(Connected { model: None }));
         assert_eq!((p.spec.name, p.assumed), ("D110_M", true));
         assert_eq!(printer_says(&p), unusable);
     }
@@ -661,6 +816,7 @@ mod tests {
             assumed: false,
             connected: false,
             connected_elsewhere: false,
+            chosen: false,
         };
         assert_eq!(
             printer_says(&known),
@@ -671,6 +827,7 @@ mod tests {
                 spec: d110(),
                 feed_tenths: 405,
                 assumed: None,
+                ruler: false,
             }),
             "new 40.5 \u{d7} 12 mm label for a D110"
         );
@@ -703,9 +860,31 @@ mod tests {
                 spec: d110(),
                 feed_tenths: feed,
                 assumed: None,
+                ruler: false,
             });
             assert_eq!(untitled_name(&l), name);
         }
         assert_eq!(mm(-5), "-0.5");
+    }
+
+    #[test]
+    fn ruler_builds_vector_ticks_and_cycles_usable_models() {
+        let models = usable_models();
+        assert!(models.iter().any(|m| m.name == "D11_H"));
+        assert!(models.iter().any(|m| m.name == "D110_M"));
+        let next = cycle_model(default_printer(), 1, None);
+        assert_ne!(next.spec.name, default_printer().name);
+        assert!(next.chosen);
+        let back = cycle_model(next.spec, -1, None);
+        assert_eq!(back.spec.name, default_printer().name);
+
+        let p = printer_for(&Label::new(320, 96, Dpmm::DPI_203), None);
+        let ruler = build(&NewSpec::ruler(&p));
+        assert_eq!(ruler.canvas.feed, 800);
+        assert_eq!(ruler.canvas.head, 96);
+        assert!(!ruler.elements.is_empty());
+        assert_eq!(ruler.meta.title, "Calibration ruler");
+        let doc = Doc::open(ruler, PrintDirection::Left).expect("ruler opens");
+        assert!(doc.shown().len() > 100);
     }
 }

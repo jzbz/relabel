@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=relabel
+GenericName=Thermal Label Designer
+Comment=Design and print labels on NIIMBOT thermal label printers
+Exec=relabel %f
+Icon=bz.jz.relabel
+Terminal=false
+Categories=Utility;Office;
+Keywords=label;printer;thermal;barcode;QR;Bluetooth;NIIMBOT;
+StartupWMClass=bz.jz.relabel

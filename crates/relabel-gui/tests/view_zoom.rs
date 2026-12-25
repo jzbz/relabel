@@ -239,15 +239,16 @@ fn clicking_zoom_in_zooms_and_leaves_the_keyboard_where_it_was() {
 #[test]
 fn the_zoom_buttons_are_named_buttons_an_assistive_technology_can_press() {
     let (ui, canvas) = probe(reference_label(), 1.0, Opening::At(DEFAULT_ZOOM));
-    for (name, keys) in [
-        ("Zoom to fit", "Control+0"),
-        ("Zoom to one device pixel per dot", "Control+1"),
-        ("Zoom out", "Control+Minus"),
-        ("Zoom in", "Control+Plus"),
+    for (name, suffix) in [
+        ("Zoom to fit", "0"),
+        ("Zoom to one device pixel per dot", "1"),
+        ("Zoom out", "Minus"),
+        ("Zoom in", "Plus"),
     ] {
+        let want = relabel_gui::chord(suffix);
         assert_eq!(
             button_of(&ui, name).accessible_description().as_deref(),
-            Some(keys),
+            Some(want.as_str()),
             "{name} says its chord"
         );
     }

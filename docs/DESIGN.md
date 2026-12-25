@@ -722,9 +722,11 @@ Ordered, smallest useful thing first. Each one is testable.
 
 **M2 — `SerialTransport`.** Same session, same task, different byte pipe. Gives a permission-free CI path and a fallback for uncommon-UUID models. Exit criterion: the same PNG over USB.
 
+**As built.** Implemented in `crates/relabel-core/src/transport/serial.rs` (pure MIT POSIX `termios` + Win32 `kernel32` FFI, zero MPL-2.0 crates), verified end-to-end over a real Unix PTY handshake and print job, and wired into `relabel-cli ports` / `--serial` and the GUI Devices tab.
+
 **M3 — GUI shell: Devices + Printer.** Slint app, scan, connect, identity, state, settings, RFID read, Protocol Log. No designer yet — printing is still a file path from the CLI. Exit criterion: connect, read everything, change density, disconnect, reconnect from saved.
 
-**As built.** Of M3's exit criterion, connect and disconnect are built in the print pane by 12f-1, and change density by 12j, in the same pane rather than a Printer pane, as a print setting sent with every label; reading everything, the Devices and Printer panes, the RFID read, the Protocol Log and reconnecting from saved are not.
+**As built.** Completed in code: the Printer, Devices & Protocol Log pane (`Ctrl+Shift+D` / `Cmd+Shift+D`) provides BLE scanning with "Show all devices", serial port enumeration and manual serial path connect, saved printers, full identity and live display-only heartbeat state with Refresh, read-only RFID inspection with local roll-size learning, auto-shutdown/sound/test-page/calibrate/reset actions (with the B1 paper-ejection warning), and a copyable TX/RX Protocol Log that survives disconnects. Per-model print settings, saved printers, recent files, learned rolls and M5 overrides persist atomically via `prefs.rs`.
 
 **M4 — `relabel-render` + Designer + Preview + Job.** Text, barcode, QR, image, rect, line; dithering; the split preview; the job pane. This is the first release anyone else would want. Exit criterion: compose and print a label without touching a file.
 
@@ -732,9 +734,15 @@ Ordered, smallest useful thing first. Each one is testable.
 
 **M5 — Model and task breadth.** D110, D11_V1 and D110M_V4 tasks; the copies/pages fallback for D110-class printers; the print-task override; the `printhead_px` override. Exit criterion: at least one printer from each of the four task families prints.
 
+**As built.** All 300-dpi non-byte-multiple models are unlocked in the GUI offline model picker, and M5 overrides (candidate model disambiguation, print flow override, printhead width override, write pace override, zero-counters toggle) are implemented across `relabel-core::link::Overrides`, `relabel-cli` (`--flow`, `--head-override`, `--pace-ms`, `--zero-counters`), and the GUI Printer pane with a visible non-default banner. Hardware verification across all four flow families remains owed on physical printers.
+
 **M6 — Packaging and release.** Flatpak, macOS bundle with `NSBluetoothAlwaysUsageDescription` and hardened-runtime signing, Windows `.exe` with `winresource` — and, learning from Azzurro's `0xC0000135`, an actual run of the published binary on a clean Windows VM before anyone is told it works. `SHA256SUMS` plus a detached signature, verified as a stranger would.
 
+**As built.** Packaging and release automation are complete in `crates/relabel-gui/desktop/` (MIT SVG/PNG/ICO icons, `.desktop`, AppStream `.metainfo.xml`), `packaging/` (`bz.jz.relabel.yml`, `cargo-sources.py`, `icons.sh`, `macos-sign.sh`, `homebrew/relabel.rb`, `winget/manifest/`), `.github/workflows/release.yml` (Linux tarball, Windows CRT-checked zip, macOS universal bundle with `NSBluetoothAlwaysUsageDescription`, bundled `THIRD-PARTY-NOTICES.txt`, draft-only upload), and `.github/workflows/checksums.yml`.
+
 **M7 — Batch/CSV, B21_V1, B21_L2B, H1S, two-colour.** Everything the earlier milestones deliberately left out.
+
+**As built.** GUI CSV batch printing (auto-loading beside the label, Load CSV picker, row-by-row preview stepping, `$times` × Copies batch jobs via `Order::PrintBatch`), live local wall-clock `{dt}` templates, element editing chords (duplicate, lock, z-reorder, hide), calibration ruler creation and the Label & media properties pane are implemented and tested. Hardware-dependent B21/H1S/two-colour refinements wait on physical devices.
 
 Not on the list at all: firmware upgrade, RFID writing, compression, WiFi.
 

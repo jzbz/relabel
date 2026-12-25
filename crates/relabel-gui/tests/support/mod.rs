@@ -773,18 +773,6 @@ pub fn typed_after_tab(held: &str, typed: &str) -> String {
     }
 }
 
-/// On Apple, select everything in the field that has the keyboard, with Command+A,
-/// as an operator there does before typing over it; elsewhere nothing, so the
-/// test still relies on the selection Tab makes itself. Only print_flow's Copies
-/// tests use it, because the print pane does not select Copies on arrival; it goes
-/// once the pane does, with the Apple ignore on
-/// `print_flow::a_count_typed_after_tab_replaces_copies`.
-pub fn select_all_on_apple(w: &slint::Window) {
-    if APPLE {
-        press(w, "a", false, true);
-    }
-}
-
 /// The caret to the start of a single-line field, by the platform's own key:
 /// Home, or Command+Left on Apple, where Home moves no caret.
 pub fn line_start(w: &slint::Window) {

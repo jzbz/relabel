@@ -34,7 +34,7 @@ relabel_gui::impl_canvas_host!(InsProbe, ElRow);
 relabel_gui::impl_ins_host!(InsProbe, InsSlot);
 relabel_gui::impl_view_host!(InsProbe);
 relabel_gui::impl_edit_host!(InsProbe, Tool, Grips);
-relabel_gui::impl_file_host!(InsProbe, SizePreset);
+relabel_gui::impl_file_host!(InsProbe, SizePreset, MediaForm);
 relabel_gui::impl_print_host!(InsProbe, IssueRow, ChoiceRow);
 
 type Wired = relabel_gui::Wired<InsProbe>;
@@ -637,16 +637,9 @@ fn the_feed_field_describes_the_printer_and_the_head() {
 }
 
 /// Tab away from the length along the feed and back, and a length typed replaces
-/// the one shown: the dialog selects the field once, when it opens, and leaves a
-/// return to the selection Tab makes. On a Mac Tab selects nothing (i-slint-core
-/// 1.19 items/text.rs:1603), so there the digit is added to the length shown.
-/// Ignored there until files.slint selects the field on every arrival.
+/// the one shown: files.slint selects the field on arrival after leaving it, on
+/// macOS as well as Linux and Windows.
 #[test]
-#[cfg_attr(
-    target_vendor = "apple",
-    ignore = "macOS defect: the feed field is not selected when Tab returns to it, so a \
-              typed length is added to the old one (docs/RENDER-PLAN.md, As built, CI)"
-)]
 fn a_length_typed_after_tabbing_back_replaces_the_feed() {
     let (_dir, a) = with_a("new_tab_back");
     let (ui, _wired) = on_file(&a, Rc::new(Scripted::default()));
@@ -678,16 +671,21 @@ fn the_file_bar_buttons_carry_their_chords_and_are_not_tab_stops() {
     let (_dir, a) = with_a("file_bar");
     let (ui, _wired) = on_file(&a, Rc::new(Scripted::default()));
     for (name, keys) in [
-        ("New label", "Control+N"),
-        ("Open label", "Control+O"),
-        ("Save label", "Control+S"),
-        ("Save label as", "Control+Shift+S"),
-        ("Print the label", "Control+P"),
-        ("About relabel", "F1"),
+        ("New label", relabel_gui::chord("N")),
+        ("Open label", relabel_gui::chord("O")),
+        ("Save label", relabel_gui::chord("S")),
+        ("Save label as", relabel_gui::chord("Shift+S")),
+        ("Print the label", relabel_gui::chord("P")),
+        ("About relabel", "F1".into()),
+        ("Label and media properties", relabel_gui::chord("Shift+G")),
+        (
+            "Printer, devices and protocol log",
+            relabel_gui::chord("Shift+D"),
+        ),
     ] {
         assert_eq!(
             button_of(&ui, name).accessible_description().as_deref(),
-            Some(keys)
+            Some(keys.as_str())
         );
     }
     key(&ui, Key::Tab);
@@ -866,5 +864,120 @@ fn a_trailing_separator_path_at_launch_is_not_offered_for_ctrl_s() {
         started.note.contains("could not open"),
         "expected refusal note, got: {}",
         started.note
+    );
+}
+
+#[test]
+fn edit_chords_duplicate_lock_reorder_and_hide_and_media_pane_unhides() {
+    let (_dir, a) = with_a("slice1_chords_and_media");
+    let (ui, wired) = on_file(&a, Rc::new(Scripted::default()));
+    // Select element 1 via Tab.
+    key(&ui, Key::Tab);
+    assert_eq!(ui.get_selected(), 1);
+    let initial_count = wired.canvas.borrow().doc().shown().len();
+
+    // Ctrl+D duplicates element 1 and selects the new copy.
+    ctrl(&ui, "d");
+    let dup_id = ui.get_selected();
+    assert!(dup_id > 0 && dup_id != 1);
+    assert_eq!(wired.canvas.borrow().doc().shown().len(), initial_count + 1);
+
+    // Ctrl+L locks and unlocks the copy.
+    ctrl(&ui, "l");
+    assert!(
+        wired
+            .canvas
+            .borrow()
+            .doc()
+            .shown_one(dup_id as u32)
+            .unwrap()
+            .locked
+    );
+    ctrl(&ui, "l");
+    assert!(
+        !wired
+            .canvas
+            .borrow()
+            .doc()
+            .shown_one(dup_id as u32)
+            .unwrap()
+            .locked
+    );
+
+    // Ctrl+[ moves backward in z-order; Ctrl+] moves forward again.
+    let before: Vec<_> = wired
+        .canvas
+        .borrow()
+        .doc()
+        .shown()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    ctrl(&ui, "[");
+    let moved: Vec<_> = wired
+        .canvas
+        .borrow()
+        .doc()
+        .shown()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert_ne!(moved, before);
+    ctrl(&ui, "]");
+    let back: Vec<_> = wired
+        .canvas
+        .borrow()
+        .doc()
+        .shown()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(back, before);
+
+    // Ctrl+Shift+H hides the selected copy.
+    press(ui.window(), "h", true, true);
+    assert_eq!(ui.get_selected(), -1);
+    assert_eq!(wired.canvas.borrow().doc().hidden_count(), 1);
+
+    // Ctrl+Shift+G opens Label & media properties, where "Show all hidden" restores it
+    // and Apply writes shape/repeat changes.
+    press(ui.window(), "g", true, true);
+    assert!(group_of(&ui, "Label and media properties").is_some());
+    answer(&ui, "Show all hidden");
+    assert_eq!(wired.canvas.borrow().doc().hidden_count(), 0);
+    answer(&ui, "Circle");
+    answer(&ui, "Apply");
+    assert!(group_of(&ui, "Label and media properties").is_none());
+    assert_eq!(
+        wired.canvas.borrow().doc().label().media.shape,
+        relabel_render::document::MediaShape::Known(relabel_render::document::KnownShape::Circle)
+    );
+}
+
+#[test]
+fn new_label_pane_switches_models_offline_and_makes_a_calibration_ruler() {
+    let (_dir, a) = with_a("slice1_model_picker_and_ruler");
+    let (ui, wired) = on_file(&a, Rc::new(Scripted::default()));
+    ctrl(&ui, "n");
+    assert!(group_of(&ui, "New label").is_some());
+    answer(&ui, "Next model");
+    answer(&ui, "Make ruler");
+    assert!(group_of(&ui, "New label").is_none());
+    let c = wired.canvas.borrow();
+    let label = c.doc().label();
+    assert_eq!(label.meta.title, "Calibration ruler");
+    assert!(
+        label.elements.len() > 20,
+        "ruler should contain vector ticks"
+    );
+    let model = label
+        .meta
+        .authored_for
+        .as_ref()
+        .and_then(|f| f.model.as_deref());
+    assert_ne!(
+        model,
+        Some("D110_M"),
+        "Next model switched away from D110_M"
     );
 }

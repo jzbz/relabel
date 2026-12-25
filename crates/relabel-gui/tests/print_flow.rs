@@ -44,7 +44,7 @@ relabel_gui::impl_canvas_host!(InsProbe, ElRow);
 relabel_gui::impl_ins_host!(InsProbe, InsSlot);
 relabel_gui::impl_view_host!(InsProbe);
 relabel_gui::impl_edit_host!(InsProbe, Tool, Grips);
-relabel_gui::impl_file_host!(InsProbe, SizePreset);
+relabel_gui::impl_file_host!(InsProbe, SizePreset, MediaForm);
 relabel_gui::impl_print_host!(InsProbe, IssueRow, ChoiceRow);
 
 type Wired = relabel_gui::Wired<InsProbe>;
@@ -142,6 +142,7 @@ fn heard_printer(key: u32, name: &str, heard: bool) -> Seen {
         key: DeviceKey(key),
         name: name.into(),
         heard,
+        rssi: None,
     }
 }
 
@@ -273,7 +274,10 @@ fn connect_orders_a_scan_and_one_printer_requires_choice_before_opening() {
     // auto-connecting unasked.
     assert_eq!(plug.orders(), [(1, Order::Find { secs: 4 })]);
     assert_eq!(ui.get_status(), "Found 1 printer: choose it to connect.");
-    assert_eq!(ui.get_printer_line(), "Choose a printer (Control+P)");
+    assert_eq!(
+        ui.get_printer_line(),
+        format!("Choose a printer ({})", relabel_gui::chord("P"))
+    );
     activate(&ui, D110_M_NAME);
     assert_eq!(
         plug.orders().last(),
@@ -678,7 +682,11 @@ fn a_label_for_another_head_names_control_n() {
     assert_ne!(b21.head, 96, "a head other than the label's");
     assert!(b21.printable.is_ok());
     connected(&ui, &plug, b21);
-    assert!(verdict(&ui).contains("Control+N"), "{}", verdict(&ui));
+    assert!(
+        verdict(&ui).contains(&relabel_gui::chord("N")),
+        "{}",
+        verdict(&ui)
+    );
     assert!(!verdict(&ui).contains("re-fitted"));
     key(&ui, Key::Escape);
     assert!(group_of(&ui, "Print").is_none());
@@ -855,7 +863,7 @@ fn the_preview_button_is_on_the_file_bar_and_not_a_tab_stop() {
         button_of(&ui, "Print the label")
             .accessible_description()
             .as_deref(),
-        Some("Control+P")
+        Some(relabel_gui::chord("P").as_str())
     );
     assert_eq!((ui.get_view_px_w(), ui.get_view_px_h()), (709, 525));
     key(&ui, Key::Tab);
@@ -1355,12 +1363,9 @@ fn print_sends_the_proofs_own_page() {
     assert_eq!(ui.get_status(), "Printed on D110_M-GB28010920.");
     assert!(!wired.prints.busy());
 
-    // Past Print to Copies, whose text Tab selects; then back to Print. On Apple
-    // Tab selects nothing (`support::APPLE`) and the pane does not select the
-    // count itself, so the count is selected as an operator there would.
+    // Past Print to Copies, whose text arrival selects; then back to Print.
     back_to_primary(&ui);
     back_to_primary(&ui);
-    support::select_all_on_apple(ui.window());
     type_text(ui.window(), "3");
     settle();
     assert_eq!(copies_field(&ui).accessible_value().as_deref(), Some("3"));
@@ -1380,6 +1385,19 @@ fn print_sends_the_proofs_own_page() {
     assert_eq!(ui.get_status(), "Printing 3 labels on D110_M-GB28010920.");
 }
 
+fn later_data_label() -> Label {
+    Label::from_json(
+        r#"{"format": "relabel-label", "version": 1,
+            "media": {"feed_tenths_mm": 400, "head_tenths_mm": 120},
+            "canvas": {"feed": 320, "head": 96, "dpmm": {"num": 8, "den": 1}},
+            "data": {"kind": "future_sheet"},
+            "elements": [{"type": "text", "id": 1,
+                "frame": {"feed": 8, "head": 8, "feed_len": 200, "head_len": 40},
+                "text": "Hi", "family": "Noto Sans", "size": 12.0}]}"#,
+    )
+    .expect("a label with future data")
+}
+
 /// The job slot's action, as an assistive technology can invoke it on a button
 /// that is hidden, prints nothing whenever there is nothing the machine would
 /// print, and the status line says why where the machine has something to say.
@@ -1388,7 +1406,7 @@ fn an_action_on_a_hidden_print_prints_nothing() {
     let other: Label = Label::from_json(KITCHEN_SINK).expect("the kitchen sink");
     let cases: [(&str, Label, Option<Facts>); 4] = [
         ("while off", reference_label(), None),
-        ("a {dt} label", clock_label(), Some(d110_m())),
+        ("later-version data", later_data_label(), Some(d110_m())),
         (
             "a label for another printer",
             reference_label(),
@@ -1795,7 +1813,6 @@ fn copies_text_is_kept_for_the_run() {
     // To Copies, selected as in `print_sends_the_proofs_own_page`.
     back_to_primary(&ui);
     back_to_primary(&ui);
-    support::select_all_on_apple(ui.window());
     type_text(ui.window(), "3");
     settle();
     key(&ui, Key::Escape);
@@ -1806,18 +1823,9 @@ fn copies_text_is_kept_for_the_run() {
     assert_eq!(prints_of(&plug), [(1, 3)]);
 }
 
-/// Tab to Copies and type a count, and it replaces the count shown. The pane
-/// relies on the selection Tab makes as the keyboard arrives. On a Mac Tab selects
-/// nothing (i-slint-core 1.19 items/text.rs:1603) and the pane does not select the
-/// count itself, so there "3" goes in front of the 1 and Print would print 31
-/// labels. Ignored there until print.slint selects Copies on arrival, when the
-/// ignore goes, and so does `support::select_all_on_apple` in the two tests above.
+/// Tab to Copies and type a count, and it replaces the count shown on every
+/// platform, including macOS where print.slint selects Copies on arrival.
 #[test]
-#[cfg_attr(
-    target_vendor = "apple",
-    ignore = "macOS defect: Copies is not selected when Tab reaches it, so a typed \
-              count goes in front of the old one (docs/RENDER-PLAN.md, As built, CI)"
-)]
 fn a_count_typed_after_tab_replaces_copies() {
     let (_dir, a) = with_a("copies_after_tab");
     let plug = Rc::new(HeldPlug::default());
@@ -2695,4 +2703,311 @@ fn preview_callbacks_are_ignored_while_print_pane_is_closed() {
     settle();
     assert_eq!(plug.orders(), orders_before);
     assert!(!wired.prints.busy());
+}
+
+#[test]
+fn a_clock_label_proves_and_prints_in_the_editor() {
+    let (_dir, a) = with_label("clock_prints", &clock_label());
+    let plug = Rc::new(HeldPlug::default());
+    let (ui, wired) = probe(&a, plug.clone());
+    connected(&ui, &plug, d110_m());
+    let proof = wired.prints.proof().expect("proved");
+    assert!(proof.printable(), "{:?}", proof.stops);
+    assert!(proof.plane.is_some());
+    activate(&ui, "Print");
+    assert_eq!(prints_of(&plug), [(1, 1)]);
+}
+
+#[test]
+fn a_csv_label_auto_loads_browses_rows_and_prints_a_batch() {
+    let label = Label::from_json(
+        r#"{"format": "relabel-label", "version": 1,
+            "media": {"feed_tenths_mm": 400, "head_tenths_mm": 120},
+            "canvas": {"feed": 320, "head": 96, "dpmm": {"num": 8, "den": 1}},
+            "data": {"kind": "csv_file", "path": "items.csv"},
+            "elements": [{"type": "text", "id": 1,
+                "frame": {"feed": 8, "head": 8, "feed_len": 200, "head_len": 40},
+                "text": "{name}", "family": "Noto Sans", "size": 16.0}]}"#,
+    )
+    .expect("csv label");
+    let (dir, a) = with_label("csv_batch", &label);
+    fs::write(
+        dir.join("items.csv"),
+        "name,$times\nAlpha,2\nSkip,0\nBeta,1\n",
+    )
+    .unwrap();
+
+    let plug = Rc::new(HeldPlug::default());
+    let (ui, wired) = probe(&a, plug.clone());
+    connected(&ui, &plug, d110_m());
+
+    let p0 = wired.prints.proof().expect("proved row 0");
+    assert!(p0.printable(), "{:?}", p0.stops);
+    assert_eq!(p0.batch.as_ref().unwrap().preview_row, 0);
+    assert_eq!(p0.batch.as_ref().unwrap().total_labels, 3);
+    assert!(ui.get_preview_csv_shown());
+    assert!(ui.get_preview_csv_says().contains("row 1 of 3"));
+
+    // Step to row 2 (Beta vs Skip) via the Next row button.
+    activate(&ui, "Next row");
+    activate(&ui, "Next row");
+    let p2 = wired.prints.proof().expect("proved row 2");
+    assert_eq!(p2.batch.as_ref().unwrap().preview_row, 2);
+    assert_ne!(
+        p2.stamp, p0.stamp,
+        "row 2 renders different text than row 0"
+    );
+
+    // Print sends Order::PrintBatch with Alpha x2 and Beta x1 (3 labels total).
+    activate(&ui, "Print");
+    match plug.orders().last() {
+        Some((1, Order::PrintBatch { items, .. })) => {
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].1, 2);
+            assert_eq!(items[1].1, 1);
+        }
+        other => panic!("expected Order::PrintBatch, got {other:?}"),
+    }
+    assert_eq!(ui.get_status(), "Printing 3 labels on D110_M-GB28010920.");
+}
+
+#[test]
+fn a_missing_csv_can_be_chosen_from_the_print_pane_and_printed() {
+    let label = Label::from_json(
+        r#"{"format": "relabel-label", "version": 1,
+            "media": {"feed_tenths_mm": 400, "head_tenths_mm": 120},
+            "canvas": {"feed": 320, "head": 96, "dpmm": {"num": 8, "den": 1}},
+            "data": {"kind": "csv_file", "path": "missing.csv"},
+            "elements": [{"type": "text", "id": 1,
+                "frame": {"feed": 8, "head": 8, "feed_len": 200, "head_len": 40},
+                "text": "{name}", "family": "Noto Sans", "size": 16.0}]}"#,
+    )
+    .expect("csv label");
+    let (dir, a) = with_label("csv_pick", &label);
+    let picked_csv = dir.join("picked.csv");
+    fs::write(&picked_csv, "name\nOne\nTwo\n").unwrap();
+
+    let chooser = Rc::new(Scripted::new([relabel_gui::choose::Picked::Path(
+        picked_csv,
+    )]));
+    let plug = Rc::new(HeldPlug::default());
+    let (ui, wired) = probe_with(start(Some(&a)), chooser, plug.clone(), 1.0);
+    connected(&ui, &plug, d110_m());
+    assert!(!wired.prints.proof().expect("proved").printable());
+    assert!(ui.get_preview_csv_shown());
+
+    activate(&ui, "Load CSV");
+    let proof = wired.prints.proof().expect("reproved after pick");
+    assert!(proof.printable(), "{:?}", proof.stops);
+    assert_eq!(proof.batch.as_ref().unwrap().rows, 2);
+    activate(&ui, "Print");
+    assert!(matches!(
+        plug.orders().last(),
+        Some((1, Order::PrintBatch { items, .. })) if items.len() == 2
+    ));
+}
+
+#[test]
+fn printer_pane_scans_reads_rfid_runs_actions_shows_trace_and_persists_prefs() {
+    let (_dir, a) = with_label("printer_pane_flow", &reference_label());
+    let plug = Rc::new(HeldPlug::default());
+    let (ui, wired) = probe(&a, plug.clone());
+
+    // Open Printer, Devices & Protocol Log pane from File bar.
+    button_of(&ui, "Printer, devices and protocol log").invoke_accessible_default_action();
+    settle();
+    assert!(group_of(&ui, "Printer, devices and protocol log").is_some());
+
+    // Toggle Show all devices and scan BLE -> Order::FindAll.
+    button_of(&ui, "Show all devices: off").invoke_accessible_default_action();
+    settle();
+    assert!(ui.get_printer_pane_show_all());
+    button_of(&ui, "Scan BLE").invoke_accessible_default_action();
+    settle();
+    assert!(matches!(
+        plug.orders().last(),
+        Some((1, Order::FindAll { secs: 4 }))
+    ));
+
+    // Deliver scan result with RSSI and connect from Devices tab.
+    hear(
+        &plug,
+        Heard::Found {
+            ticket: 1,
+            seen: vec![Seen {
+                key: DeviceKey(3),
+                name: D110_M_NAME.into(),
+                heard: true,
+                rssi: Some(-54),
+            }],
+        },
+    );
+    button_of(&ui, &format!("{D110_M_NAME} (-54 dBm)")).invoke_accessible_default_action();
+    settle();
+    assert!(matches!(
+        plug.orders().last(),
+        Some((1, Order::Open { key: DeviceKey(3) }))
+    ));
+    hear(
+        &plug,
+        Heard::Ready {
+            ticket: 1,
+            facts: d110_m(),
+        },
+    );
+    assert!(ui.get_printer_pane_connected());
+    assert!(ui.get_printer_pane_identity().contains("D110_M"));
+    assert_eq!(wired.prefs.snapshot().saved_printers.len(), 1);
+
+    // Switch to Printer & RFID tab, read tag, and remember roll size.
+    button_of(&ui, "Printer & RFID").invoke_accessible_default_action();
+    settle();
+    button_of(&ui, "Read RFID tag").invoke_accessible_default_action();
+    settle();
+    assert!(matches!(plug.orders().last(), Some((1, Order::ReadRfid))));
+    let tag = relabel_proto::parse::RfidTag {
+        uuid: [1, 2, 3, 4, 5, 6, 7, 8],
+        barcode: "T1240".into(),
+        serial: "SN42".into(),
+        total: 160,
+        used: 12,
+        consumable_type: 1,
+        capacity: Some(160),
+    };
+    hear(
+        &plug,
+        Heard::Rfid {
+            ticket: 1,
+            result: relabel_core::link::RfidResult::Tag(Box::new(tag)),
+        },
+    );
+    assert!(ui.get_printer_pane_rfid().contains("T1240"));
+    assert!(ui.get_printer_pane_can_remember_roll());
+    button_of(&ui, "Remember roll size").invoke_accessible_default_action();
+    settle();
+    assert!(wired.prefs.snapshot().roll_for("T1240").is_some());
+    assert!(ui.get_printer_pane_rfid().contains("Remembered roll size"));
+
+    // Run an auto-shutdown setting action.
+    button_of(&ui, "30 min").invoke_accessible_default_action();
+    settle();
+    assert!(matches!(
+        plug.orders().last(),
+        Some((
+            1,
+            Order::PrinterAction(relabel_core::link::PrinterAction::SetAutoShutdown(2))
+        ))
+    ));
+    hear(
+        &plug,
+        Heard::ActionDone {
+            ticket: 1,
+            action: relabel_core::link::PrinterAction::SetAutoShutdown(2),
+            result: Ok("Auto-shutdown set to level 2.".into()),
+        },
+    );
+    assert!(
+        ui.get_printer_pane_action_note()
+            .contains("Auto-shutdown set to level 2.")
+    );
+
+    // Switch to Protocol log tab -> orders GetTrace and renders formatted frames.
+    button_of(&ui, "Protocol log").invoke_accessible_default_action();
+    settle();
+    assert!(matches!(plug.orders().last(), Some((1, Order::GetTrace))));
+    hear(
+        &plug,
+        Heard::Trace {
+            ticket: 1,
+            entries: vec![relabel_core::TraceEntry {
+                outbound: true,
+                at_ms: 15,
+                id: 0xC1,
+                name: "Connect",
+                bytes: vec![0x03, 0x55, 0x55, 0xC1, 0x01, 0x01, 0xC1, 0xAA, 0xAA],
+            }],
+        },
+    );
+    assert!(ui.get_printer_pane_trace().contains("TX 0xC1 Connect"));
+    assert!(ui.get_printer_pane_trace_summary().contains("1 frames"));
+
+    // Close pane with Escape.
+    key(&ui, Key::Escape);
+    assert!(group_of(&ui, "Printer, devices and protocol log").is_none());
+}
+
+#[test]
+fn serial_ports_and_m5_overrides_connect_disambiguate_and_persist() {
+    let (_dir, a) = with_label("serial_and_overrides", &reference_label());
+    let plug = Rc::new(HeldPlug::default());
+    let (ui, wired) = probe(&a, plug.clone());
+
+    // Open Printer pane and enumerate serial ports.
+    button_of(&ui, "Printer, devices and protocol log").invoke_accessible_default_action();
+    settle();
+    button_of(&ui, "Scan serial").invoke_accessible_default_action();
+    settle();
+    assert!(matches!(plug.orders().last(), Some((0, Order::ListSerial))));
+
+    hear(
+        &plug,
+        Heard::SerialPorts {
+            ticket: 0,
+            ports: vec![relabel_core::transport::serial::SerialPortInfo {
+                path: "/dev/ttyUSB0".into(),
+                label: "/dev/ttyUSB0 (USB serial)".into(),
+            }],
+        },
+    );
+    button_of(&ui, "/dev/ttyUSB0 (USB serial)").invoke_accessible_default_action();
+    settle();
+    assert!(matches!(
+        plug.orders().last(),
+        Some((1, Order::OpenSerial { path })) if path == "/dev/ttyUSB0"
+    ));
+
+    // Deliver ambiguous model (2305: D110 vs Hi-D110) over serial.
+    hear(
+        &plug,
+        Heard::Ready {
+            ticket: 1,
+            facts: mock::facts(2305, "/dev/ttyUSB0"),
+        },
+    );
+    assert_eq!(wired.prefs.snapshot().saved_printers[0].transport, "serial");
+
+    // Switch to Printer & RFID tab, pick "Use D110", and apply V4 flow override.
+    button_of(&ui, "Printer & RFID").invoke_accessible_default_action();
+    settle();
+    button_of(&ui, "Use D110").invoke_accessible_default_action();
+    settle();
+    match plug.orders().last() {
+        Some((1, Order::SetOverrides(ov))) => {
+            assert_eq!(ov.model_choice.as_deref(), Some("D110"));
+        }
+        other => panic!("expected SetOverrides, got {other:?}"),
+    }
+    assert!(
+        ui.get_printer_pane_overrides_banner()
+            .contains("Non-default overrides active: model D110")
+    );
+
+    button_of(&ui, "V4 flow").invoke_accessible_default_action();
+    settle();
+    button_of(&ui, "Apply overrides").invoke_accessible_default_action();
+    settle();
+    match plug.orders().last() {
+        Some((1, Order::SetOverrides(ov))) => {
+            assert_eq!(ov.flow, Some(relabel_proto::PrintFlow::V4));
+            assert_eq!(ov.model_choice.as_deref(), Some("D110"));
+        }
+        other => panic!("expected SetOverrides with V4, got {other:?}"),
+    }
+    assert_eq!(wired.prefs.snapshot().overrides.flow.as_deref(), Some("V4"));
+
+    // Reset overrides clears banner and persisted overrides.
+    button_of(&ui, "Reset overrides").invoke_accessible_default_action();
+    settle();
+    assert!(ui.get_printer_pane_overrides_banner().is_empty());
+    assert!(wired.prefs.snapshot().overrides.is_default());
 }

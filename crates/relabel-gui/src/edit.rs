@@ -104,6 +104,53 @@ pub fn wire<H: EditHost>(host: &H, canvas: &Rc<RefCell<Canvas<H>>>) {
             c.doc().selected().is_none()
         });
     }
+    {
+        let (weak, canvas) = (host.as_weak(), canvas.clone());
+        host.on_duplicate_selected(move || {
+            let Some(host) = weak.upgrade() else {
+                return false;
+            };
+            let mut c = canvas.borrow_mut();
+            let before = c.doc().label().elements.len();
+            let id = c.doc().selected();
+            let out = c.doc_mut().apply(Cmd::Duplicate { id });
+            c.refresh(&host, out);
+            c.doc().label().elements.len() > before
+        });
+    }
+    {
+        let (weak, canvas) = (host.as_weak(), canvas.clone());
+        host.on_toggle_lock_selected(move || {
+            let Some(host) = weak.upgrade() else { return };
+            let mut c = canvas.borrow_mut();
+            let id = c.doc().selected();
+            let out = c.doc_mut().apply(Cmd::ToggleLock { id });
+            c.refresh(&host, out);
+        });
+    }
+    {
+        let (weak, canvas) = (host.as_weak(), canvas.clone());
+        host.on_reorder_selected(move |forward| {
+            let Some(host) = weak.upgrade() else { return };
+            let mut c = canvas.borrow_mut();
+            let id = c.doc().selected();
+            let out = c.doc_mut().apply(Cmd::Reorder { id, forward });
+            c.refresh(&host, out);
+        });
+    }
+    {
+        let (weak, canvas) = (host.as_weak(), canvas.clone());
+        host.on_hide_selected(move || {
+            let Some(host) = weak.upgrade() else {
+                return false;
+            };
+            let mut c = canvas.borrow_mut();
+            let id = c.doc().selected();
+            let out = c.doc_mut().apply(Cmd::SetHidden { id, hidden: true });
+            c.refresh(&host, out);
+            c.doc().selected().is_none()
+        });
+    }
     // Not through a macro: an id or a grip token this build has no meaning for must
     // send no command at all, as `ins::wire`'s field tokens do.
     {

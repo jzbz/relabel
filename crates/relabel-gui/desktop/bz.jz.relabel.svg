@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Original MIT-licensed application icon for relabel -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2c4a8c"/>
+      <stop offset="100%" stop-color="#1b2f5c"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded square tile -->
+  <rect x="12" y="12" width="232" height="232" rx="44" fill="url(#bg)"/>
+  <!-- Thermal label strip with perforated side notches -->
+  <path d="M44 72 H212 A14 14 0 0 1 226 86 V114 A14 14 0 0 0 226 142 V170 A14 14 0 0 1 212 184 H44 A14 14 0 0 1 30 170 V142 A14 14 0 0 0 30 114 V86 A14 14 0 0 1 44 72 Z" fill="#f7f8fa"/>
+  <!-- Label registration hole on the left -->
+  <circle cx="58" cy="128" r="10" fill="#2c4a8c"/>
+  <!-- Crisp 1-bit thermal barcode bars -->
+  <g fill="#141820">
+    <rect x="86" y="96" width="8" height="64" rx="1"/>
+    <rect x="100" y="96" width="4" height="64" rx="1"/>
+    <rect x="110" y="96" width="12" height="64" rx="1"/>
+    <rect x="128" y="96" width="5" height="64" rx="1"/>
+    <rect x="139" y="96" width="9" height="64" rx="1"/>
+    <rect x="154" y="96" width="4" height="64" rx="1"/>
+    <rect x="164" y="96" width="10" height="64" rx="1"/>
+    <rect x="180" y="96" width="5" height="64" rx="1"/>
+    <rect x="191" y="96" width="9" height="64" rx="1"/>
+  </g>
+</svg>

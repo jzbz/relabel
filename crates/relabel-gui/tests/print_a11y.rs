@@ -35,7 +35,7 @@ relabel_gui::impl_canvas_host!(InsProbe, ElRow);
 relabel_gui::impl_ins_host!(InsProbe, InsSlot);
 relabel_gui::impl_view_host!(InsProbe);
 relabel_gui::impl_edit_host!(InsProbe, Tool, Grips);
-relabel_gui::impl_file_host!(InsProbe, SizePreset);
+relabel_gui::impl_file_host!(InsProbe, SizePreset, MediaForm);
 relabel_gui::impl_print_host!(InsProbe, IssueRow, ChoiceRow);
 
 type Wired = relabel_gui::Wired<InsProbe>;
@@ -183,6 +183,7 @@ fn connect_is_announced_three_times_and_the_verdict_once() {
                 key: DeviceKey(0),
                 name: D110_M_NAME.into(),
                 heard: true,
+                rssi: None,
             }],
         },
     );
@@ -463,6 +464,7 @@ fn connected(ui: &InsProbe, plug: &HeldPlug) {
                 key: DeviceKey(0),
                 name: D110_M_NAME.into(),
                 heard: true,
+                rssi: None,
             }],
         },
     );

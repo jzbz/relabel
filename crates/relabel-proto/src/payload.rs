@@ -130,6 +130,19 @@ pub fn set_auto_shutdown(level: u8) -> Frame {
     Frame::new(RequestId::SET_AUTO_SHUTDOWN.0, [level])
 }
 
+/// Toggle one of the printer's sound effects (`kind`: 1 = Bluetooth, 2 = Power).
+pub fn set_sound(kind: u8, on: bool) -> Frame {
+    Frame::new(RequestId::SOUND_SETTINGS.0, [0x01, kind, u8::from(on)])
+}
+
+pub fn set_print_speed(speed: u8) -> Frame {
+    Frame::new(RequestId::SET_PRINT_SPEED.0, [speed])
+}
+
+pub fn set_print_mode(mode: u8) -> Frame {
+    Frame::new(RequestId::SET_PRINT_MODE.0, [mode])
+}
+
 pub fn rfid_info() -> Frame {
     Frame::simple(RequestId::RFID_INFO.0)
 }
@@ -357,5 +370,33 @@ mod tests {
     fn identity_reads_start_with_the_model_id() {
         assert_eq!(IDENTITY_READS[0], InfoField::ModelId);
         assert_eq!(printer_info(InfoField::ModelId).data, vec![8]);
+    }
+
+    #[test]
+    fn device_setting_builders_match_documented_opcodes_and_payloads() {
+        use crate::command::{Expect, ResponseId};
+        let sound = set_sound(1, true);
+        assert_eq!(sound.id, RequestId::SOUND_SETTINGS.0);
+        assert_eq!(sound.data, vec![0x01, 0x01, 0x01]);
+        assert_eq!(
+            RequestId(sound.id).expect(),
+            Expect::One(ResponseId::SOUND_SETTINGS)
+        );
+
+        let speed = set_print_speed(3);
+        assert_eq!(speed.id, RequestId::SET_PRINT_SPEED.0);
+        assert_eq!(speed.data, vec![3]);
+        assert_eq!(
+            RequestId(speed.id).expect(),
+            Expect::One(ResponseId::SET_PRINT_SPEED)
+        );
+
+        let mode = set_print_mode(1);
+        assert_eq!(mode.id, RequestId::SET_PRINT_MODE.0);
+        assert_eq!(mode.data, vec![1]);
+        assert_eq!(
+            RequestId(mode.id).expect(),
+            Expect::One(ResponseId::SET_PRINT_MODE)
+        );
     }
 }

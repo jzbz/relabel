@@ -160,6 +160,8 @@ response_consts! {
     SET_LABEL_TYPE = 0x33, "SetLabelType";
     SET_AUTO_SHUTDOWN = 0x37, "SetAutoShutdown";
     PRINTER_RESET = 0x38, "PrinterReset";
+    SET_PRINT_MODE = 0x3C, "SetPrintMode";
+    SOUND_SETTINGS = 0x68, "SoundSettings";
     GET_PAPER_INFO = 0x69, "GetPaperInfo";
     PRINT_TEST_PAGE = 0x6A, "PrintTestPage";
     GET_COMPRESS = 0x88, "GetCompress";

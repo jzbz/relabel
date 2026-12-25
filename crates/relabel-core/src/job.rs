@@ -402,26 +402,66 @@ pub async fn print_labels(
     labels: u16,
     check: payload::HeartbeatKind,
     stop: &AtomicBool,
-    mut on_news: impl FnMut(RunNews),
+    on_news: impl FnMut(RunNews),
 ) -> RunReport {
-    let of = labels;
-    if of == 0 {
+    if labels == 0 {
         return RunReport {
             printed: 0,
-            of,
+            of: 0,
             end: RunEnd::Done,
         };
     }
-    if let Err(error) = check_page_frames(session, std::slice::from_ref(page)) {
+    print_batch(
+        session,
+        flow,
+        &[(page.clone(), labels)],
+        opts,
+        check,
+        stop,
+        on_news,
+    )
+    .await
+}
+
+/// Print a sequence of `(page, copies)` items, each label as its own one-copy
+/// job after a single liveness check. Stops cleanly before starting the next
+/// label when `stop` is raised.
+#[allow(clippy::too_many_arguments)]
+pub async fn print_batch(
+    session: &Session,
+    flow: PrintFlow,
+    items: &[(EncodedPage, u16)],
+    opts: &PrintOptions,
+    check: payload::HeartbeatKind,
+    stop: &AtomicBool,
+    mut on_news: impl FnMut(RunNews),
+) -> RunReport {
+    let of: u16 = items
+        .iter()
+        .map(|(_, c)| *c)
+        .fold(0u16, |a, b| a.saturating_add(b));
+    if of == 0 {
         return RunReport {
             printed: 0,
-            of,
-            end: RunEnd::Failed {
-                label: 1,
-                reached: Reached::Check,
-                error,
-            },
+            of: 0,
+            end: RunEnd::Done,
         };
+    }
+    for (page, copies) in items {
+        if *copies == 0 {
+            continue;
+        }
+        if let Err(error) = check_page_frames(session, std::slice::from_ref(page)) {
+            return RunReport {
+                printed: 0,
+                of,
+                end: RunEnd::Failed {
+                    label: 1,
+                    reached: Reached::Check,
+                    error,
+                },
+            };
+        }
     }
     let one = PrintOptions { copies: 1, ..*opts };
 
@@ -447,60 +487,64 @@ pub async fn print_labels(
     }
 
     let mut printed = 0u16;
-    for n in 1..=of {
-        if stop.load(Ordering::SeqCst) {
-            return RunReport {
-                printed,
-                of,
-                end: RunEnd::Stopped,
-            };
-        }
-        on_news(RunNews::Starting { n, of });
-        let mut reached = Reached::Settings;
-        let mut figures = None;
-        let result = one_job(
-            session,
-            flow,
-            std::slice::from_ref(page),
-            &one,
-            Instant::now(),
-            &mut |stage: Stage| match stage {
-                Stage::Rows => {
-                    reached = Reached::Rows;
-                    on_news(RunNews::Sending { n, of });
-                }
-                Stage::Waiting(p) => {
-                    reached = Reached::Waiting;
-                    let now = (p.print_percent, p.feed_percent);
-                    if figures != Some(now) {
-                        figures = Some(now);
-                        on_news(RunNews::Printer {
-                            n,
-                            of,
-                            print_percent: p.print_percent,
-                            feed_percent: p.feed_percent,
-                        });
-                    }
-                }
-                Stage::Skipped(setting) => on_news(RunNews::Skipped { n, of, setting }),
-            },
-        )
-        .await;
-        match result {
-            Ok(()) => {
-                printed += 1;
-                on_news(RunNews::Printed { n, of });
-            }
-            Err(error) => {
+    let mut n = 0u16;
+    for (page, copies) in items {
+        for _ in 0..*copies {
+            if stop.load(Ordering::SeqCst) {
                 return RunReport {
                     printed,
                     of,
-                    end: RunEnd::Failed {
-                        label: n,
-                        reached,
-                        error,
-                    },
+                    end: RunEnd::Stopped,
                 };
+            }
+            n = n.saturating_add(1);
+            on_news(RunNews::Starting { n, of });
+            let mut reached = Reached::Settings;
+            let mut figures = None;
+            let result = one_job(
+                session,
+                flow,
+                std::slice::from_ref(page),
+                &one,
+                Instant::now(),
+                &mut |stage: Stage| match stage {
+                    Stage::Rows => {
+                        reached = Reached::Rows;
+                        on_news(RunNews::Sending { n, of });
+                    }
+                    Stage::Waiting(p) => {
+                        reached = Reached::Waiting;
+                        let now = (p.print_percent, p.feed_percent);
+                        if figures != Some(now) {
+                            figures = Some(now);
+                            on_news(RunNews::Printer {
+                                n,
+                                of,
+                                print_percent: p.print_percent,
+                                feed_percent: p.feed_percent,
+                            });
+                        }
+                    }
+                    Stage::Skipped(setting) => on_news(RunNews::Skipped { n, of, setting }),
+                },
+            )
+            .await;
+            match result {
+                Ok(()) => {
+                    printed += 1;
+                    on_news(RunNews::Printed { n, of });
+                }
+                Err(error) => {
+                    return RunReport {
+                        printed,
+                        of,
+                        end: RunEnd::Failed {
+                            label: n,
+                            reached,
+                            error,
+                        },
+                    };
+                }
             }
         }
     }

@@ -1,0 +1,362 @@
+import { Button, LineEdit, Palette } from "std-widgets.slint";
+import { MediaForm } from "types.slint";
+
+// Small toggle button for option rows (shape, tail, axis, repeat).
+component ChoiceChip inherits Button {
+    in property <bool> active;
+    primary: root.active;
+    accessible-description: root.active ? "selected" : "selects this option";
+}
+
+// Label & media properties popup: die-cut shape, cable-flag tail, fold crease,
+// repeat across folds, unprintable insets, and hidden element recovery.
+export component MediaPane inherits PopupWindow {
+    in property <MediaForm> start;
+    in property <string> note;
+
+    callback apply(form: MediaForm) -> bool;
+    callback unhide-all();
+    callback closed();
+
+    private property <int> shape-kind;
+    private property <int> tail-mode;
+    private property <int> tail-axis;
+    private property <int> fold-axis;
+    private property <int> repeat-mode;
+    private property <int> hidden-count;
+    private property <string> hidden-summary;
+
+    close-policy: PopupClosePolicy.no-auto-close;
+    width: 520px;
+    height: layout.preferred-height;
+
+    init => {
+        root.shape-kind = root.start.shape-kind;
+        radius-edit.text = root.start.shape-radius;
+        root.tail-mode = root.start.tail-mode;
+        tail-len-edit.text = root.start.tail-len;
+        root.tail-axis = root.start.tail-axis;
+        fold-at-edit.text = root.start.fold-at;
+        fold-parts-edit.text = root.start.fold-parts;
+        root.fold-axis = root.start.fold-axis;
+        root.repeat-mode = root.start.repeat-mode;
+        in-fs.text = root.start.inset-feed-start;
+        in-fe.text = root.start.inset-feed-end;
+        in-hs.text = root.start.inset-head-start;
+        in-he.text = root.start.inset-head-end;
+        csv-edit.text = root.start.csv-path;
+        root.hidden-count = root.start.hidden-count;
+        root.hidden-summary = root.start.hidden-summary;
+        apply-btn.focus();
+    }
+
+    function submit() {
+        if (root.apply({
+            summary: root.start.summary,
+            shape-kind: root.shape-kind,
+            shape-radius: radius-edit.text,
+            tail-mode: root.tail-mode,
+            tail-len: tail-len-edit.text,
+            tail-axis: root.tail-axis,
+            fold-at: fold-at-edit.text,
+            fold-parts: fold-parts-edit.text,
+            fold-axis: root.fold-axis,
+            repeat-mode: root.repeat-mode,
+            inset-feed-start: in-fs.text,
+            inset-feed-end: in-fe.text,
+            inset-head-start: in-hs.text,
+            inset-head-end: in-he.text,
+            csv-path: csv-edit.text,
+            hidden-summary: root.hidden-summary,
+            hidden-count: root.hidden-count,
+        })) {
+            root.close();
+            root.closed();
+        }
+    }
+
+    Rectangle {
+        background: Palette.background;
+        border-width: 1px;
+        border-color: Palette.border;
+        border-radius: 4px;
+        accessible-role: AccessibleRole.groupbox;
+        accessible-label: "Label and media properties";
+
+        FocusScope {
+            focus-on-tab-navigation: false;
+            focus-on-click: false;
+            key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    root.close();
+                    root.closed();
+                    return EventResult.accept;
+                }
+                return EventResult.reject;
+            }
+
+            layout := VerticalLayout {
+                padding: 16px;
+                spacing: 8px;
+
+                Text {
+                    text: "Label and media properties";
+                    font-weight: 600;
+                    accessible-role: AccessibleRole.none;
+                }
+                Text {
+                    text: root.start.summary;
+                    wrap: word-wrap;
+                    color: Palette.foreground.transparentize(30%);
+                    accessible-role: AccessibleRole.text;
+                    accessible-label: "Canvas";
+                    accessible-value: root.start.summary;
+                }
+
+                // Die-cut shape
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: "Shape";
+                        width: 72px;
+                        vertical-alignment: center;
+                        accessible-role: AccessibleRole.none;
+                    }
+                    ChoiceChip {
+                        text: "Rectangle";
+                        active: root.shape-kind == 0;
+                        clicked => { root.shape-kind = 0; }
+                    }
+                    ChoiceChip {
+                        text: "Rounded";
+                        active: root.shape-kind == 1;
+                        clicked => { root.shape-kind = 1; }
+                    }
+                    ChoiceChip {
+                        text: "Circle";
+                        active: root.shape-kind == 2;
+                        clicked => { root.shape-kind = 2; }
+                    }
+                    if root.shape-kind == 1: Text {
+                        text: "Radius";
+                        vertical-alignment: center;
+                        accessible-role: AccessibleRole.none;
+                    }
+                    radius-edit := LineEdit {
+                        visible: root.shape-kind == 1;
+                        width: root.shape-kind == 1 ? 64px : 0px;
+                        accessible-label: "Corner radius, in dots";
+                        accepted => { root.submit(); }
+                    }
+                }
+
+                // Cable-flag tail
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: "Tail";
+                        width: 72px;
+                        vertical-alignment: center;
+                        accessible-role: AccessibleRole.none;
+                    }
+                    ChoiceChip {
+                        text: "None";
+                        accessible-label: "No tail";
+                        active: root.tail-mode == 0;
+                        clicked => { root.tail-mode = 0; }
+                    }
+                    ChoiceChip {
+                        text: "Start";
+                        accessible-label: "Tail at start";
+                        active: root.tail-mode == 1;
+                        clicked => { root.tail-mode = 1; }
+                    }
+                    ChoiceChip {
+                        text: "End";
+                        accessible-label: "Tail at end";
+                        active: root.tail-mode == 2;
+                        clicked => { root.tail-mode = 2; }
+                    }
+                    tail-len-edit := LineEdit {
+                        visible: root.tail-mode != 0;
+                        width: root.tail-mode != 0 ? 64px : 0px;
+                        placeholder-text: "dots";
+                        accessible-label: "Tail length, in dots";
+                        accepted => { root.submit(); }
+                    }
+                    if root.tail-mode != 0: ChoiceChip {
+                        text: root.tail-axis == 1 ? "Head" : "Feed";
+                        accessible-label: "Tail axis";
+                        active: false;
+                        clicked => { root.tail-axis = root.tail-axis == 1 ? 0 : 1; }
+                    }
+                }
+
+                // Fold crease
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: "Fold crease";
+                        width: 72px;
+                        vertical-alignment: center;
+                        accessible-role: AccessibleRole.none;
+                    }
+                    fold-at-edit := LineEdit {
+                        width: 72px;
+                        placeholder-text: "none";
+                        accessible-label: "Fold crease position, in dots";
+                        accepted => { root.submit(); }
+                    }
+                    Text {
+                        text: "Parts";
+                        vertical-alignment: center;
+                        accessible-role: AccessibleRole.none;
+                    }
+                    fold-parts-edit := LineEdit {
+                        width: 52px;
+                        accessible-label: "Fold parts";
+                        accepted => { root.submit(); }
+                    }
+                    ChoiceChip {
+                        text: root.fold-axis == 1 ? "Head axis" : "Feed axis";
+                        accessible-label: "Fold axis";
+                        active: false;
+                        clicked => { root.fold-axis = root.fold-axis == 1 ? 0 : 1; }
+                    }
+                }
+
+                // Repeat mode
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: "Repeat";
+                        width: 72px;
+                        vertical-alignment: center;
+                        accessible-role: AccessibleRole.none;
+                    }
+                    ChoiceChip {
+                        text: "None";
+                        accessible-label: "No repeat";
+                        active: root.repeat-mode == 0;
+                        clicked => { root.repeat-mode = 0; }
+                    }
+                    ChoiceChip {
+                        text: "Copy";
+                        accessible-label: "Repeat by copy";
+                        active: root.repeat-mode == 1;
+                        clicked => { root.repeat-mode = 1; }
+                    }
+                    ChoiceChip {
+                        text: "Flip";
+                        accessible-label: "Repeat by flip";
+                        active: root.repeat-mode == 2;
+                        clicked => { root.repeat-mode = 2; }
+                    }
+                }
+
+                // Insets
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: "Insets";
+                        width: 72px;
+                        vertical-alignment: center;
+                        accessible-role: AccessibleRole.none;
+                    }
+                    in-fs := LineEdit {
+                        width: 56px;
+                        accessible-label: "Feed start inset, in dots";
+                        accepted => { root.submit(); }
+                    }
+                    in-fe := LineEdit {
+                        width: 56px;
+                        accessible-label: "Feed end inset, in dots";
+                        accepted => { root.submit(); }
+                    }
+                    in-hs := LineEdit {
+                        width: 56px;
+                        accessible-label: "Head start inset, in dots";
+                        accepted => { root.submit(); }
+                    }
+                    in-he := LineEdit {
+                        width: 56px;
+                        accessible-label: "Head end inset, in dots";
+                        accepted => { root.submit(); }
+                    }
+                }
+                Text {
+                    text: "Insets order (dots): feed start, feed end, head start, head end";
+                    color: Palette.foreground.transparentize(35%);
+                    accessible-role: AccessibleRole.none;
+                }
+
+                // CSV data binding
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: "CSV file";
+                        width: 72px;
+                        vertical-alignment: center;
+                        accessible-role: AccessibleRole.none;
+                    }
+                    csv-edit := LineEdit {
+                        horizontal-stretch: 1;
+                        placeholder-text: "e.g. items.csv beside the label (blank = none)";
+                        accessible-label: "CSV data file";
+                        accepted => { root.submit(); }
+                    }
+                }
+
+                // Hidden elements
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: root.hidden-summary;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        accessible-role: AccessibleRole.text;
+                        accessible-label: "Hidden elements";
+                        accessible-value: root.hidden-summary;
+                    }
+                    if root.hidden-count > 0: Button {
+                        text: "Show all hidden";
+                        accessible-description: "makes every hidden element visible again";
+                        clicked => {
+                            root.unhide-all();
+                            root.hidden-count = 0;
+                            root.hidden-summary = "No hidden elements";
+                        }
+                    }
+                }
+
+                if root.note != "": Text {
+                    text: root.note;
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.text;
+                    accessible-label: "Media error";
+                    accessible-value: root.note;
+                    accessible-live-region: AccessibleLiveness.polite;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    apply-btn := Button {
+                        text: "Apply";
+                        primary: true;
+                        accessible-description: "applies the media properties to this label";
+                        clicked => { root.submit(); }
+                    }
+                    Button {
+                        text: "Cancel";
+                        accessible-description: "closes without changing label properties";
+                        clicked => {
+                            root.close();
+                            root.closed();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

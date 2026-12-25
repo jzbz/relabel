@@ -1,0 +1,16 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.12.0.schema.json
+
+PackageIdentifier: jzbz.relabel
+PackageVersion: 0.1.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+- RelativeFilePath: relabel.exe
+  PortableCommandAlias: relabel
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/jzbz/relabel/releases/download/v0.1.0/relabel-v0.1.0-windows-x86_64.zip
+  # Replace with the hash from the PGP-signed SHA256SUMS on release.
+  InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+ManifestType: installer
+ManifestVersion: 1.12.0

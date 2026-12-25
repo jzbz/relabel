@@ -76,6 +76,11 @@ pub enum Want {
     /// The About pane: relabel's version, copyright, licence and repository,
     /// where the third-party notices are, and Slint's AboutSlint widget.
     About,
+    /// The Label & media properties pane: die-cut shape, tail, fold, repeat,
+    /// insets, and hidden element recovery.
+    Media,
+    /// The Printer, Devices & Protocol Log pane.
+    Printer,
     /// The window's close button, or anything else that asks the window to go.
     Close,
     /// A new image, from a file, for `None`; otherwise that image's artwork,
@@ -87,13 +92,15 @@ pub enum Want {
 impl Want {
     /// The File bar's buttons, in order, which is also token order. Close has no
     /// button: the window's own close is the way to ask for it.
-    pub const BAR: [Want; 6] = [
+    pub const BAR: [Want; 8] = [
         Want::New,
         Want::Open,
         Want::Save,
         Want::SaveAs,
         Want::Preview,
         Want::About,
+        Want::Media,
+        Want::Printer,
     ];
 
     /// The integer the File bar sends back, for `Field::token`'s reason. `None`
@@ -137,6 +144,8 @@ impl Want {
             ('o', false) => Some(Want::Open),
             ('n', false) => Some(Want::New),
             ('p', false) => Some(Want::Preview),
+            ('g', true) => Some(Want::Media),
+            ('d', true) => Some(Want::Printer),
             _ => None,
         }
     }
@@ -150,6 +159,8 @@ impl Want {
             Want::SaveAs => "Save as",
             Want::Preview => "Print",
             Want::About => "About",
+            Want::Media => "Label",
+            Want::Printer => "Printer",
             Want::Close => "Close",
             Want::Image(_) => crate::make::IMAGE_CAPTION,
         }
@@ -164,6 +175,8 @@ impl Want {
             Want::SaveAs => "Save label as",
             Want::Preview => "Print the label",
             Want::About => "About relabel",
+            Want::Media => "Label and media properties",
+            Want::Printer => "Printer, devices and protocol log",
             Want::Close => "Close the window",
             Want::Image(_) => crate::make::IMAGE_BUTTON_NAME,
         }
@@ -172,15 +185,35 @@ impl Want {
     /// The chord, spelled the way the button's accessible description announces
     /// it. Empty for Close, which is the window manager's and not relabel's.
     pub fn keys(self) -> &'static str {
-        match self {
-            Want::New => "Control+N",
-            Want::Open => "Control+O",
-            Want::Save => "Control+S",
-            Want::SaveAs => "Control+Shift+S",
-            Want::Preview => "Control+P",
-            Want::About => "F1",
-            Want::Close => "",
-            Want::Image(_) => crate::make::IMAGE_KEYS,
+        #[cfg(target_vendor = "apple")]
+        {
+            match self {
+                Want::New => "Command+N",
+                Want::Open => "Command+O",
+                Want::Save => "Command+S",
+                Want::SaveAs => "Command+Shift+S",
+                Want::Preview => "Command+P",
+                Want::About => "F1",
+                Want::Media => "Command+Shift+G",
+                Want::Printer => "Command+Shift+D",
+                Want::Close => "",
+                Want::Image(_) => crate::make::IMAGE_KEYS,
+            }
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            match self {
+                Want::New => "Control+N",
+                Want::Open => "Control+O",
+                Want::Save => "Control+S",
+                Want::SaveAs => "Control+Shift+S",
+                Want::Preview => "Control+P",
+                Want::About => "F1",
+                Want::Media => "Control+Shift+G",
+                Want::Printer => "Control+Shift+D",
+                Want::Close => "",
+                Want::Image(_) => crate::make::IMAGE_KEYS,
+            }
         }
     }
 
@@ -192,6 +225,8 @@ impl Want {
             Want::Save | Want::SaveAs => "nothing was saved",
             Want::Preview => "the print pane was not opened",
             Want::About => "the About pane was not opened",
+            Want::Media => "the label properties pane was not opened",
+            Want::Printer => "the printer pane was not opened",
             Want::Close => "nothing was closed",
             Want::Image(into) => Purpose::Artwork(into).undone(),
         }
@@ -315,6 +350,10 @@ pub enum FileCmd {
     PreviewClosed,
     /// The About pane closed, by its Close button or Escape.
     AboutClosed,
+    /// The Label & media properties pane closed, by Apply, Cancel or Escape.
+    MediaClosed,
+    /// The Printer, Devices & Protocol Log pane closed, by Close or Escape.
+    PrinterClosed,
     /// What [`Next::Import`] came to. `ticket` is the one it carried.
     Imported {
         ticket: u64,
@@ -350,6 +389,10 @@ pub enum Next {
     Preview,
     /// Show the About pane, or show it again.
     About,
+    /// Show the Label & media properties pane.
+    Media,
+    /// Show the Printer, Devices & Protocol Log pane.
+    Printer,
     /// Close the window: the question was answered and the work is saved or let
     /// go.
     Hide,
@@ -478,6 +521,10 @@ enum Wait {
     Previewing,
     /// The About pane is open.
     About,
+    /// The Label & media properties pane is open.
+    Media,
+    /// The Printer, Devices & Protocol Log pane is open.
+    Printer,
 }
 
 /// Which file the document is, and what is open or under way.
@@ -543,6 +590,11 @@ impl Filing {
         self.wait == Wait::About
     }
 
+    /// Whether the Printer, Devices & Protocol Log pane is open.
+    pub fn printer_open(&self) -> bool {
+        self.wait == Wait::Printer
+    }
+
     pub fn apply(&mut self, cmd: FileCmd, now: &Now) -> FileOutcome {
         let out = match cmd {
             FileCmd::Want(w) => self.want(w, now),
@@ -559,6 +611,18 @@ impl Filing {
             }
             FileCmd::AboutClosed => {
                 if self.wait == Wait::About {
+                    self.wait = Wait::Idle;
+                }
+                FileOutcome::quiet()
+            }
+            FileCmd::MediaClosed => {
+                if self.wait == Wait::Media {
+                    self.wait = Wait::Idle;
+                }
+                FileOutcome::quiet()
+            }
+            FileCmd::PrinterClosed => {
+                if self.wait == Wait::Printer {
                     self.wait = Wait::Idle;
                 }
                 FileOutcome::quiet()
@@ -634,6 +698,12 @@ impl Filing {
             (Wait::About, Want::Close) => {}
             (Wait::About, Want::About) => return FileOutcome::then(Next::About),
             (Wait::About, _) => return FileOutcome::said("close the About pane first"),
+            (Wait::Media, Want::Close) => {}
+            (Wait::Media, Want::Media) => return FileOutcome::then(Next::Media),
+            (Wait::Media, _) => return FileOutcome::said("close the label properties pane first"),
+            (Wait::Printer, Want::Close) => {}
+            (Wait::Printer, Want::Printer) => return FileOutcome::then(Next::Printer),
+            (Wait::Printer, _) => return FileOutcome::said("close the printer pane first"),
             (Wait::Idle | Wait::Writing { .. }, _) => {}
         }
         if let Want::Image(into) = w {
@@ -652,6 +722,14 @@ impl Filing {
             Want::About => {
                 self.wait = Wait::About;
                 return FileOutcome::then(Next::About);
+            }
+            Want::Media => {
+                self.wait = Wait::Media;
+                return FileOutcome::then(Next::Media);
+            }
+            Want::Printer => {
+                self.wait = Wait::Printer;
+                return FileOutcome::then(Next::Printer);
             }
             Want::New => Intent::New,
             Want::Open => Intent::Open,
@@ -750,7 +828,8 @@ impl Filing {
             }
             (Picked::NoDialog, Purpose::SaveAs) => FileOutcome::said(format!(
                 "nothing was saved: {NO_DIALOG}; relabel path/to/new.relabel starts a label \
-                 that Control+S saves there{lost}"
+                 that {} saves there{lost}",
+                crate::chord("S")
             )),
             (Picked::Nothing, Purpose::Artwork(_)) => {
                 FileOutcome::said(format!("{}: no file was chosen", purpose.undone()))
@@ -1190,6 +1269,7 @@ mod tests {
             spec: fresh::default_printer(),
             feed_tenths,
             assumed: None,
+            ruler: false,
         }
     }
 
@@ -1861,7 +1941,7 @@ mod tests {
             assert_eq!(w.token().and_then(Want::from_token), Some(w));
         }
         assert_eq!(Want::Close.token(), None);
-        assert_eq!(Want::from_token(6), None);
+        assert_eq!(Want::from_token(Want::BAR.len() as i32), None);
         assert_eq!(Want::from_token(-1), None);
         for r in Reply::ALL {
             assert_eq!(Reply::from_token(r.token()), Some(r));
@@ -1888,7 +1968,7 @@ mod tests {
                 Want::Preview.button_name(),
                 Want::Preview.keys()
             ),
-            ("Print", "Print the label", "Control+P")
+            ("Print", "Print the label", crate::chord("P").as_str())
         );
         let mut f = at("/l/a.relabel");
         want(&mut f, Want::Preview, &clean());

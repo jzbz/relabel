@@ -389,12 +389,19 @@ impl Prepared {
     }
 
     /// Prints every label on a connected printer, one job each.
-    pub async fn print(mut self, session: &Session, id: &Identity) -> Result<()> {
+    pub async fn print(
+        mut self,
+        session: &Session,
+        id: &Identity,
+        flow_override: Option<relabel_proto::PrintFlow>,
+        head_override: Option<u16>,
+    ) -> Result<()> {
         let model = id.model;
-        let head = id.printhead_px();
+        let head = head_override.unwrap_or_else(|| id.printhead_px());
         if head == 0 {
             bail!(
-                "this printer's head width is unknown, so the label cannot be checked against it"
+                "this printer's head width is unknown, so the label cannot be checked against it \
+                 (pass --head-override <dots>)"
             );
         }
         // Checked before anything is drawn again or sent, and after the head, so
@@ -408,13 +415,14 @@ impl Prepared {
             self.target = target;
             self.checked = self.check()?;
         }
+        let eff_flow = flow_override.unwrap_or_else(|| id.flow());
         let spec = HeadSpec::new(head, direction);
         println!(
             "Printing {} at density {} on {}, flow {:?}.",
             self.counted(),
             opts.density,
             opts.label_type.label(),
-            id.flow()
+            eff_flow
         );
         let total = self.labels();
         let mut done = 0u64;
@@ -430,7 +438,7 @@ impl Prepared {
                 }
                 print_saying(
                     session,
-                    id.flow(),
+                    eff_flow,
                     std::slice::from_ref(&page),
                     &opts,
                     |_| {},

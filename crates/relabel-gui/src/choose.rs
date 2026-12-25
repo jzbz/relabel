@@ -29,6 +29,8 @@ pub enum Ask {
         folder: Option<PathBuf>,
         again: Option<String>,
     },
+    /// A CSV data file to preview and batch-print rows from.
+    Csv { folder: Option<PathBuf> },
 }
 
 /// A dialog as it is shown: what [`NativeChooser`] hands the platform for an
@@ -88,6 +90,16 @@ pub fn face(ask: &Ask) -> Face {
                 }
             },
             filters: vec![("Images", IMAGES), ("All files", &["*"])],
+            folder: folder.clone(),
+            name: None,
+            save: false,
+        },
+        Ask::Csv { folder } => Face {
+            title: "Choose a CSV data file".into(),
+            filters: vec![
+                ("CSV files", &["csv", "CSV", "tsv", "TSV"]),
+                ("All files", &["*"]),
+            ],
             folder: folder.clone(),
             name: None,
             save: false,

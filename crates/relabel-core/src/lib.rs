@@ -17,7 +17,7 @@ pub mod transport;
 pub use error::{JobError, SessionError, TransportError};
 pub use job::{
     BadSetting, Chosen, PrintOptions, Progress, Reached, RunEnd, RunNews, RunReport, Setting,
-    Settings, Timeouts, print, print_labels, print_saying,
+    Settings, Timeouts, print, print_batch, print_labels, print_saying,
 };
 pub use printer::{HandshakeStep, Identity, handshake, handshake_with};
 pub use session::{PrinterEvent, Session, TraceEntry};

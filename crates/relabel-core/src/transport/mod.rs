@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 
 pub mod ble;
 pub mod mock;
+pub mod serial;
 
 /// Bounded capacity for inbound transport notification channels. Excess
 /// notifications from a flooding peer are dropped at the transport boundary

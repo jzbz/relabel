@@ -28,7 +28,7 @@ relabel_gui::impl_canvas_host!(InsProbe, ElRow);
 relabel_gui::impl_ins_host!(InsProbe, InsSlot);
 relabel_gui::impl_view_host!(InsProbe);
 relabel_gui::impl_edit_host!(InsProbe, Tool, Grips);
-relabel_gui::impl_file_host!(InsProbe, SizePreset);
+relabel_gui::impl_file_host!(InsProbe, SizePreset, MediaForm);
 relabel_gui::impl_print_host!(InsProbe, IssueRow, ChoiceRow);
 
 /// The pill behind the logo, `#151D21`, and the mark on it, `#2379F4`

@@ -1,0 +1,64 @@
+# Flatpak manifest for relabel.
+#
+# Flathub builds offline, so every crates.io dependency is declared up front in
+# cargo-sources.json (generated from Cargo.lock by packaging/cargo-sources.py)
+# and cargo runs --offline against the vendored registry.
+app-id: bz.jz.relabel
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: relabel
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/relabel/cargo
+
+finish-args:
+  # Wayland first, X11 as the fallback; shared IPC is what X11 needs.
+  # No --device=dri required: relabel uses Slint's software renderer.
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  # Bluetooth Low Energy via BlueZ on the system D-Bus.
+  - --system-talk-name=org.bluez
+  # No --share=network and no --filesystem=home: label files, artwork and CSVs
+  # are opened and saved through the desktop file-chooser portal (rfd).
+
+modules:
+  - name: relabel
+    buildsystem: simple
+    build-options:
+      env:
+        CARGO_NET_OFFLINE: 'true'
+    build-commands:
+      - cargo --offline fetch --locked --manifest-path Cargo.toml --verbose
+      - cargo --offline build --locked --release --verbose -p relabel-gui
+      - install -Dm755 target/release/relabel /app/bin/relabel
+      - install -Dm644 crates/relabel-gui/desktop/bz.jz.relabel.desktop
+        /app/share/applications/bz.jz.relabel.desktop
+      - install -Dm644 crates/relabel-gui/desktop/bz.jz.relabel.metainfo.xml
+        /app/share/metainfo/bz.jz.relabel.metainfo.xml
+      - install -Dm644 crates/relabel-gui/desktop/bz.jz.relabel-64.png
+        /app/share/icons/hicolor/64x64/apps/bz.jz.relabel.png
+      - install -Dm644 crates/relabel-gui/desktop/bz.jz.relabel-128.png
+        /app/share/icons/hicolor/128x128/apps/bz.jz.relabel.png
+      - install -Dm644 crates/relabel-gui/desktop/bz.jz.relabel-256.png
+        /app/share/icons/hicolor/256x256/apps/bz.jz.relabel.png
+      - install -Dm644 crates/relabel-gui/desktop/bz.jz.relabel.svg
+        /app/share/icons/hicolor/scalable/apps/bz.jz.relabel.svg
+      - install -Dm644 LICENSE
+        /app/share/licenses/bz.jz.relabel/LICENSE
+      - install -Dm644 crates/relabel-render/fonts/OFL.txt
+        /app/share/licenses/bz.jz.relabel/OFL.txt
+      - install -Dm644 packaging/licenses/LicenseRef-Slint-Royalty-free-2.0.md
+        /app/share/licenses/bz.jz.relabel/LicenseRef-Slint-Royalty-free-2.0.md
+    sources:
+      - type: git
+        url: https://github.com/jzbz/relabel.git
+        tag: v0.1.0
+        # Update tag and commit together on each release.
+        commit: 0000000000000000000000000000000000000000
+      - cargo-sources.json

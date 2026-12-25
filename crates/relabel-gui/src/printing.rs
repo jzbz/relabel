@@ -69,8 +69,8 @@
 //! ends with the link gone.
 
 use relabel_core::link::{
-    CONNECT_WITHIN, Facts, Failure, Heard, LinkAfter, MAX_LABELS, NotPrintable, Order,
-    PrintRefusal, Seen,
+    CONNECT_WITHIN, Facts, Failure, Heard, LinkAfter, MAX_BATCH_LABELS, MAX_LABELS, NotPrintable,
+    Order, PrintRefusal, Seen,
 };
 use relabel_core::{
     Chosen, HandshakeStep, JobError, Reached, RunEnd, RunNews, RunReport, SessionError, Setting,
@@ -107,12 +107,20 @@ const STALE: &str =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrintCmd {
     Connect,
-    /// One of the offered printers, by its place among them.
+    /// Scan for all Bluetooth devices (including non-NIIMBOT names).
+    ConnectAll,
+    /// Connect directly to a USB serial or Classic Bluetooth serial port path.
+    OpenSerial(String),
+    /// One of the offered printers, by its place among them (capped at `MAX_CHOICES`).
     Choose(usize),
+    /// Any device in the latest scan list, without the `MAX_CHOICES` cap (used by Devices pane).
+    ChooseAny(usize),
     StopWaiting,
     Disconnect,
     /// Print the proof's page, or why the wiring has none to give.
     Print(Result<EncodedPage, NotReady>),
+    /// Print a CSV batch of `(page, row_times)` items, each multiplied by Copies.
+    PrintBatch(Result<Vec<(EncodedPage, u32)>, NotReady>),
     /// Start no more labels once the one in hand has printed.
     StopAfterLabel,
     /// The Copies field's text, as typed. Kept, and read only by Print.
@@ -563,14 +571,53 @@ impl Printing {
         matches!(self.state, State::Printing { .. })
     }
 
+    /// Whether a scan or connection attempt is currently in progress.
+    pub fn waiting(&self) -> bool {
+        matches!(
+            self.state,
+            State::Looking | State::Opening { .. } | State::Asking { .. }
+        )
+    }
+
+    /// The current link ticket for out-of-band printer pane queries.
+    pub fn ticket(&self) -> u64 {
+        self.ticket
+    }
+
+    /// Devices found in the most recent scan when waiting for choice.
+    pub fn choosing_seen(&self) -> &[Seen] {
+        match &self.state {
+            State::Choosing { seen } => seen,
+            _ => &[],
+        }
+    }
+
+    /// Seed persisted settings for `model` if valid for it.
+    pub fn seed_settings(&mut self, model: &'static ModelSpec, settings: Settings) {
+        let _ = self.keep(model, settings);
+    }
+
+    /// Current settings chosen for the connected model, when connected to a
+    /// printable printer.
+    pub fn active_model_settings(&self) -> Option<(&'static str, Settings)> {
+        let facts = self.facts()?;
+        let model = facts.model.filter(|_| facts.printable.is_ok())?;
+        let s = self.settings_for(facts)?;
+        Some((model.name, s))
+    }
+
     pub fn apply(&mut self, cmd: PrintCmd) -> PrintOutcome {
         let slot = self.job_slot();
         let mut out = match cmd {
-            PrintCmd::Connect => self.connect(),
-            PrintCmd::Choose(i) => self.choose(i),
+            PrintCmd::Connect => self.connect(false),
+            PrintCmd::ConnectAll => self.connect(true),
+            PrintCmd::OpenSerial(path) => self.open_serial(path),
+            PrintCmd::Choose(i) => self.choose(i, true),
+            PrintCmd::ChooseAny(i) => self.choose(i, false),
             PrintCmd::StopWaiting => self.stop_waiting(),
             PrintCmd::Disconnect => self.disconnect(),
             PrintCmd::Print(page) => self.print(page),
+            PrintCmd::PrintBatch(items) => self.print_batch(items),
             PrintCmd::StopAfterLabel => self.stop_after_label(),
             PrintCmd::Copies(text) => {
                 self.copies = text;
@@ -622,7 +669,10 @@ impl Printing {
     /// for its model this run, else the model's own. `None` for a printer
     /// relabel cannot print on.
     fn settings_for(&self, facts: &Facts) -> Option<Settings> {
-        let model = facts.model.filter(|_| facts.printable.is_ok())?;
+        if facts.printable.is_err() {
+            return None;
+        }
+        let model = facts.model.unwrap_or(&relabel_proto::models::UNKNOWN);
         Some(
             self.chosen
                 .iter()
@@ -638,7 +688,7 @@ impl Printing {
             return None;
         };
         let s = self.settings_for(facts)?;
-        facts.model.map(|m| (m, s))
+        Some((facts.model.unwrap_or(&relabel_proto::models::UNKNOWN), s))
     }
 
     /// Keep `s` for `model`, checked by relabel-core as a Print's settings are:
@@ -711,16 +761,25 @@ impl Printing {
         PrintOutcome::quiet()
     }
 
-    fn connect(&mut self) -> PrintOutcome {
+    fn connect(&mut self, all: bool) -> PrintOutcome {
         match self.state {
-            State::Off { .. } => {
+            State::Off { .. } | State::Choosing { .. } => {
                 self.ticket += 1;
                 self.state = State::Looking;
                 // Connect becomes Stop waiting under the keyboard that pressed it,
                 // so the keyboard goes to Close, for `open`'s reason.
+                let order = if all {
+                    Order::FindAll { secs: FIND_SECS }
+                } else {
+                    Order::Find { secs: FIND_SECS }
+                };
                 PrintOutcome {
-                    order: self.order(Order::Find { secs: FIND_SECS }),
-                    ..PrintOutcome::said("Looking for printers.")
+                    order: self.order(order),
+                    ..PrintOutcome::said(if all {
+                        "Looking for all Bluetooth devices."
+                    } else {
+                        "Looking for printers."
+                    })
                 }
                 .moving(Focus::Close)
             }
@@ -729,11 +788,39 @@ impl Printing {
         }
     }
 
-    fn choose(&mut self, i: usize) -> PrintOutcome {
+    fn open_serial(&mut self, path: String) -> PrintOutcome {
+        let trimmed = path.trim().to_owned();
+        if trimmed.is_empty() {
+            return PrintOutcome::said("Enter a serial port path first.");
+        }
+        match self.state {
+            State::Off { .. } | State::Choosing { .. } => {
+                self.ticket += 1;
+                let display = clean_ble_name(&trimmed);
+                self.state = State::Opening {
+                    name: display.clone(),
+                };
+                PrintOutcome {
+                    order: self.order(Order::OpenSerial { path: trimmed }),
+                    ..PrintOutcome::said(format!("Connecting to {display} over serial."))
+                }
+                .moving(Focus::Close)
+            }
+            State::Broken => PrintOutcome::said(BROKEN),
+            _ => PrintOutcome::said("Disconnect the current printer before opening a serial port."),
+        }
+    }
+
+    fn choose(&mut self, i: usize, capped: bool) -> PrintOutcome {
         let State::Choosing { seen } = &self.state else {
             return PrintOutcome::quiet();
         };
-        match seen.iter().take(MAX_CHOICES).nth(i) {
+        let picked = if capped {
+            seen.iter().take(MAX_CHOICES).nth(i)
+        } else {
+            seen.get(i)
+        };
+        match picked {
             Some(s) => {
                 let s = s.clone();
                 self.open(&s)
@@ -864,6 +951,86 @@ impl Printing {
             order: self.order(Order::Print {
                 page,
                 labels,
+                chosen,
+            }),
+            ..PrintOutcome::said(note)
+        }
+        .moving(Focus::Close)
+    }
+
+    /// Print a CSV batch of `(page, row_times)` items, multiplying each row's
+    /// `$times` count by Copies and enforcing [`MAX_BATCH_LABELS`].
+    fn print_batch(&mut self, items: Result<Vec<(EncodedPage, u32)>, NotReady>) -> PrintOutcome {
+        let facts = match &self.state {
+            State::Ready { facts, .. } => facts,
+            State::Printing { .. } => {
+                return PrintOutcome::said("Nothing printed: a print is already running.");
+            }
+            State::Broken => {
+                return PrintOutcome::said(format!("Nothing printed: {}", lower_first(BROKEN)));
+            }
+            _ => return PrintOutcome::said("Nothing printed: no printer is connected."),
+        };
+        let rows = match items {
+            Ok(rows) => rows,
+            Err(NotReady::Stale) => return PrintOutcome::said(STALE),
+            Err(NotReady::NotPrintable) => {
+                return PrintOutcome::said(
+                    "Nothing printed: this label cannot print here, and the print pane says why.",
+                );
+            }
+        };
+        if let Err(why) = &facts.printable {
+            return PrintOutcome::said(format!(
+                "Nothing printed: relabel cannot print on {}, because {}.",
+                facts.name,
+                why_not(why)
+            ));
+        }
+        let Some(copies) = self.labels() else {
+            return PrintOutcome::said(COPIES_REFUSED);
+        };
+        let Some(settings) = self.settings_for(facts) else {
+            return PrintOutcome::quiet();
+        };
+        let mut total: u64 = 0;
+        let mut expanded: Vec<(EncodedPage, u16)> = Vec::with_capacity(rows.len());
+        for (page, row_times) in rows {
+            if row_times == 0 {
+                continue;
+            }
+            let count = u64::from(row_times).saturating_mul(u64::from(copies));
+            total = total.saturating_add(count);
+            if total > u64::from(MAX_BATCH_LABELS) {
+                return PrintOutcome::said(format!(
+                    "Nothing printed: {total} labels exceeds the maximum batch of \
+                     {MAX_BATCH_LABELS}."
+                ));
+            }
+            expanded.push((page, count as u16));
+        }
+        if total == 0 {
+            return PrintOutcome::said(
+                "Nothing printed: every row in the CSV asks for zero copies.",
+            );
+        }
+        let labels = total as u16;
+        let note = match labels {
+            1 => format!("Printing on {}.", facts.name),
+            n => format!("Printing {n} labels on {}.", facts.name),
+        };
+        let sent = Sent::new(settings, Settings::defaults(facts.model));
+        let chosen = Chosen {
+            density: Some(settings.density),
+            label_type: Some(settings.label_type),
+        };
+        self.state = State::Printing {
+            facts: facts.clone(),
+            job: Job::new(labels, sent),
+        };
+        PrintOutcome {
+            order: self.order(Order::PrintBatch {
+                items: expanded,
                 chosen,
             }),
             ..PrintOutcome::said(note)
@@ -1011,6 +1178,11 @@ impl Printing {
                     PrintOutcome::said(note).moving(Focus::Close),
                 )
             }
+            (State::Ready { last, .. }, Heard::Refreshed { mut facts, .. }) => {
+                facts.name = clean_ble_name(&facts.name);
+                self.generation += 1;
+                (State::Ready { facts, last }, PrintOutcome::quiet())
+            }
             (State::Ready { facts, .. } | State::Closing { facts }, Heard::Dropped { .. }) => {
                 self.generation += 1;
                 let said = format!(
@@ -1133,7 +1305,7 @@ impl Printing {
                     step.push(' ');
                     step.push_str(&more);
                 }
-                ("Choose a printer (Control+P)".into(), step)
+                (format!("Choose a printer ({}+P)", crate::MOD_KEY), step)
             }
             State::Opening { name } => (
                 format!("Connecting to {name}"),
@@ -1881,6 +2053,7 @@ mod tests {
             key: DeviceKey(key),
             name: name.into(),
             heard,
+            rssi: None,
         }
     }
 
@@ -1950,7 +2123,10 @@ mod tests {
         );
         assert_eq!(out.focus, Some(Focus::FirstChoice));
         let v = p.view();
-        assert_eq!(v.printer_line, "Choose a printer (Control+P)");
+        assert_eq!(
+            v.printer_line,
+            format!("Choose a printer ({})", crate::chord("P"))
+        );
         assert_eq!(v.step, "Found 1 printer. Choose it to connect.");
         assert_eq!(v.primary, Some(Primary::CancelChoice));
         assert_eq!(v.focus, Focus::FirstChoice);
@@ -2004,7 +2180,10 @@ mod tests {
         assert_eq!(v.focus, Focus::FirstChoice);
         assert_eq!(v.primary, Some(Primary::CancelChoice));
         assert_eq!(v.primary_says, "Choose no printer");
-        assert_eq!(v.printer_line, "Choose a printer (Control+P)");
+        assert_eq!(
+            v.printer_line,
+            format!("Choose a printer ({})", crate::chord("P"))
+        );
         assert_eq!(v.step, "Found 2 printers. Choose one.");
 
         // Choosing the second, which was listed second, opens it.
@@ -3959,11 +4138,13 @@ mod tests {
                     key: DeviceKey(1),
                     name: "D110\n\n\u{202e}evil".into(),
                     heard: true,
+                    rssi: None,
                 },
                 Seen {
                     key: DeviceKey(2),
                     name: "B1\r\nsecond".into(),
                     heard: true,
+                    rssi: None,
                 },
             ],
         }));

@@ -13,6 +13,8 @@ pub mod a11y;
 pub mod about;
 pub mod canvas;
 pub mod choose;
+pub mod clock;
+pub mod data;
 pub mod disk;
 pub mod doc;
 pub mod edit;
@@ -23,9 +25,12 @@ pub mod geom;
 pub mod import;
 pub mod ins;
 pub mod make;
+pub mod media_pane;
 pub mod plug;
+pub mod prefs;
 pub mod preview;
 pub mod print;
+pub mod printer_pane;
 pub mod printing;
 pub mod proof;
 pub mod rows;
@@ -38,6 +43,7 @@ use filing::Filing;
 use fresh::NewSpec;
 use import::{Importer, ThreadImporter};
 use plug::{NativePlug, Plug};
+use prefs::PrefsStore;
 use rows::PrintHost;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -45,13 +51,27 @@ use std::rc::Rc;
 use std::time::Duration;
 use view::Opening;
 
+/// The primary command modifier name shown to the operator: `"Command"` on Apple
+/// platforms (where winit delivers Command as Slint's control modifier) and
+/// `"Control"` elsewhere.
+#[cfg(target_vendor = "apple")]
+pub const MOD_KEY: &str = "Command";
+#[cfg(not(target_vendor = "apple"))]
+pub const MOD_KEY: &str = "Control";
+
+/// Spell a keyboard shortcut with [`MOD_KEY`], e.g. `chord("N")` produces
+/// `"Command+N"` on macOS and `"Control+N"` elsewhere.
+pub fn chord(rest: &str) -> String {
+    format!("{MOD_KEY}+{rest}")
+}
+
 slint::include_modules!();
 
 impl_canvas_host!(AppWindow, ElRow);
 impl_ins_host!(AppWindow, InsSlot);
 impl_view_host!(AppWindow);
 impl_edit_host!(AppWindow, Tool, Grips);
-impl_file_host!(AppWindow, SizePreset);
+impl_file_host!(AppWindow, SizePreset, MediaForm);
 impl_print_host!(AppWindow, IssueRow, ChoiceRow);
 
 /// What the window opens on: the document, its file when it has one, and the
@@ -84,9 +104,10 @@ pub fn start(path: Option<&Path>) -> Started {
         let doc = Doc::open(fresh::build(&spec), spec.spec.direction)
             .expect("the registry's own D110_M label opens");
         let note = format!(
-            "{}: {}; Control+N makes one of another size",
+            "{}: {}; {} makes one of another size",
             fresh::made_says(&spec),
-            doc.opening_note()
+            doc.opening_note(),
+            chord("N"),
         );
         (doc, note)
     };
@@ -125,7 +146,10 @@ pub fn start(path: Option<&Path>) -> Started {
             return Started {
                 doc,
                 path: Some(whole),
-                note: format!("{name} does not exist yet, and Control+S saves it: {note}"),
+                note: format!(
+                    "{name} does not exist yet, and {} saves it: {note}",
+                    chord("S")
+                ),
             };
         }
         Err(e) => e.to_string(),
@@ -150,6 +174,7 @@ pub struct Wired<H: PrintHost> {
     pub canvas: Rc<RefCell<Canvas<H>>>,
     pub filing: Rc<RefCell<Filing>>,
     pub prints: Rc<print::Prints<H>>,
+    pub prefs: Rc<PrefsStore>,
 }
 
 /// Wire every pane of a window to the document `started` holds: the canvas, the
@@ -157,8 +182,8 @@ pub struct Wired<H: PrintHost> {
 /// application and every file and print test call this, so all of them run the one
 /// wiring.
 ///
-/// `plug` carries orders to the printer link, and nothing is sent through it until
-/// Connect is pressed. `importer` reads and decodes artwork off the event loop.
+/// Uses an in-memory preference store so tests remain hermetic; [`run_app`]
+/// calls [`wire_window_with_prefs`] with the disk-backed store.
 pub fn wire_window<H: PrintHost>(
     host: &H,
     started: Started,
@@ -167,7 +192,31 @@ pub fn wire_window<H: PrintHost>(
     importer: Rc<dyn Importer>,
     opening: Opening,
 ) -> Wired<H> {
+    wire_window_with_prefs(
+        host,
+        started,
+        chooser,
+        plug,
+        importer,
+        opening,
+        Rc::new(PrefsStore::in_memory()),
+    )
+}
+
+/// Like [`wire_window`], using a caller-supplied [`PrefsStore`].
+pub fn wire_window_with_prefs<H: PrintHost>(
+    host: &H,
+    started: Started,
+    chooser: Rc<dyn Chooser>,
+    plug: Rc<dyn Plug>,
+    importer: Rc<dyn Importer>,
+    opening: Opening,
+    prefs: Rc<PrefsStore>,
+) -> Wired<H> {
     let Started { doc, path, note } = started;
+    if let Some(ref p) = path {
+        prefs.update(|pr| pr.remember_recent_file(p));
+    }
     let canvas = canvas::wire(host, doc);
     ins::wire(host, &canvas);
     edit::wire(host, &canvas);
@@ -180,10 +229,22 @@ pub fn wire_window<H: PrintHost>(
     // pane and whose job holds the window's close.
     let filing = Rc::new(RefCell::new(Filing::new(path)));
     let connected = Rc::new(Cell::new(None));
-    let prints = print::wire(host, &canvas, &filing, plug, connected.clone());
+    let prints = print::wire(
+        host,
+        &canvas,
+        &filing,
+        chooser.clone(),
+        plug,
+        prefs.clone(),
+        connected.clone(),
+    );
     let preview: Rc<dyn Fn(&H)> = {
         let prints = prints.clone();
         Rc::new(move |host: &H| prints.open(host))
+    };
+    let printer_pane: Rc<dyn Fn(&H)> = {
+        let prints = prints.clone();
+        Rc::new(move |host: &H| prints.open_printer(host))
     };
     let hold_close: Rc<dyn Fn(&H) -> bool> = {
         let prints = prints.clone();
@@ -201,6 +262,8 @@ pub fn wire_window<H: PrintHost>(
         importer,
         filing.clone(),
         preview,
+        printer_pane,
+        prefs.clone(),
         hold_close,
         busy,
         connected,
@@ -215,6 +278,7 @@ pub fn wire_window<H: PrintHost>(
         canvas,
         filing,
         prints,
+        prefs,
     }
 }
 
@@ -245,7 +309,16 @@ pub fn run_app(path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
     let chooser = Rc::new(NativeChooser::new(&ui));
     let plug = Rc::new(NativePlug::new());
     let importer = Rc::new(ThreadImporter::new());
-    let wired = wire_window(&ui, started, chooser, plug.clone(), importer, Opening::Fit);
+    let prefs = Rc::new(PrefsStore::default_disk());
+    let wired = wire_window_with_prefs(
+        &ui,
+        started,
+        chooser,
+        plug.clone(),
+        importer,
+        Opening::Fit,
+        prefs,
+    );
     let ran = ui.run();
     // Whatever the loop ended with, the printer link is closed before the process
     // goes: a scan stopped, a connect abandoned, a session closed. Five seconds

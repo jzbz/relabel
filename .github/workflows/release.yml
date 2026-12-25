@@ -1,0 +1,381 @@
+# Build release artifacts for Linux, Windows and macOS, generate the bundled
+# THIRD-PARTY-NOTICES.txt, and attach Linux + Windows archives to a DRAFT
+# release.
+#
+# Signing keys never touch CI:
+#   1. A signed vX.Y.Z tag triggers this workflow, which builds Linux, Windows
+#      and macOS bundles and attaches Linux + Windows to a draft release.
+#   2. The macOS universal .app zip stays a workflow artifact until downloaded,
+#      signed, notarised and stapled on the signing Mac via
+#      `packaging/macos-sign.sh`, then uploaded to the draft.
+#   3. Dispatch `.github/workflows/checksums.yml` with `tag=vX.Y.Z` to generate
+#      one SHA256SUMS covering every attached release asset.
+#   4. Sign SHA256SUMS offline (`gpg --detach-sign --armor SHA256SUMS`), upload
+#      SHA256SUMS.asc, verify as a stranger, then publish the draft.
+#
+# Only official actions are used, pinned to full commit SHAs matching ci.yml.
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Tag or commit to build (must be vX.Y.Z to upload to a draft release)"
+        required: false
+
+concurrency:
+  group: release-${{ inputs.ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  ABOUT_URL: https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.2/cargo-about-0.9.2-x86_64-unknown-linux-musl.tar.gz
+  ABOUT_SHA256: 9099a59e820c38a68b9d65f300662a567d56562f9a10f6aa4c7e86c17c2566af
+
+jobs:
+  resolve:
+    name: Resolve commit and tag
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.ref.outputs.sha }}
+      tag: ${{ steps.ref.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+
+      - id: ref
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          tag="${{ inputs.ref || github.ref_name }}"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Resolved $tag -> $sha"
+
+  notices:
+    name: Generate THIRD-PARTY-NOTICES.txt
+    needs: resolve
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: Update Rust
+        timeout-minutes: 5
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - name: Install pinned cargo-about
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/tools"
+          mkdir -p "$bin"
+          tarball="$RUNNER_TEMP/$(basename "$ABOUT_URL")"
+          curl -fsSL --max-time 60 -o "$tarball" "$ABOUT_URL"
+          echo "$ABOUT_SHA256  $tarball" | sha256sum -c -
+          tar -xzf "$tarball" -C "$bin" --strip-components=1 \
+            "$(basename "$ABOUT_URL" .tar.gz)/cargo-about"
+          "$bin/cargo-about" --version
+
+      - name: Generate GUI third-party notices
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          export CARGO_ABOUT="$RUNNER_TEMP/tools/cargo-about"
+          packaging/third-party-notices.sh "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" crates/relabel-gui/Cargo.toml
+          ls -lh "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notices
+          path: ${{ runner.temp }}/THIRD-PARTY-NOTICES.txt
+
+  linux:
+    name: Linux (x86_64 tarball)
+    needs: [resolve, notices]
+    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
+          path: ${{ runner.temp }}/notices
+
+      - name: Update Rust
+        timeout-minutes: 5
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - name: Install build dependencies
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=15s 180s \
+            apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=15 update
+          sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=15s 180s \
+            apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=15 install -y \
+            pkg-config libdbus-1-dev libfontconfig-dev
+
+      - name: Build release binary and package tarball
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p relabel-gui
+          stage="relabel-${TAG}-linux-x86_64"
+          rm -rf "$stage" "${stage}.tar.gz"
+          mkdir -p "$stage/share/applications" "$stage/share/metainfo" "$stage/share/icons"
+          install -Dm755 target/release/relabel "$stage/relabel"
+          install -Dm644 LICENSE "$stage/LICENSE"
+          install -Dm644 "$RUNNER_TEMP/notices/THIRD-PARTY-NOTICES.txt" "$stage/THIRD-PARTY-NOTICES.txt"
+          install -Dm644 crates/relabel-gui/desktop/bz.jz.relabel.desktop "$stage/share/applications/bz.jz.relabel.desktop"
+          install -Dm644 crates/relabel-gui/desktop/bz.jz.relabel.metainfo.xml "$stage/share/metainfo/bz.jz.relabel.metainfo.xml"
+          install -Dm644 crates/relabel-gui/desktop/bz.jz.relabel.svg "$stage/share/icons/bz.jz.relabel.svg"
+          install -Dm644 crates/relabel-gui/desktop/bz.jz.relabel-256.png "$stage/share/icons/bz.jz.relabel-256.png"
+          tar -czf "${stage}.tar.gz" "$stage"
+          ls -lh "${stage}.tar.gz"
+          sha256sum "${stage}.tar.gz"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-x86_64
+          path: 'relabel-*-linux-x86_64.tar.gz'
+
+  windows:
+    name: Windows (x86_64 zip)
+    needs: [resolve, notices]
+    timeout-minutes: 60
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
+          path: ${{ runner.temp }}\notices
+
+      - name: Update Rust
+        timeout-minutes: 5
+        shell: bash
+        run: rustup update stable --no-self-update && rustup default stable
+
+      # Never set RUSTFLAGS here: .cargo/config.toml links the Visual C++
+      # runtime statically (+crt-static), and packaging/windows-imports.ps1
+      # verifies that VCRUNTIME140.dll is not imported.
+      - name: Build, check CRT imports, and package zip
+        shell: pwsh
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --locked -p relabel-gui
+          pwsh packaging/windows-imports.ps1 target\release\relabel.exe
+
+          $stage = "relabel-$env:TAG-windows-x86_64"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item target\release\relabel.exe "$stage\relabel.exe"
+          Copy-Item LICENSE "$stage\LICENSE"
+          Copy-Item "$env:RUNNER_TEMP\notices\THIRD-PARTY-NOTICES.txt" "$stage\THIRD-PARTY-NOTICES.txt"
+          Copy-Item crates\relabel-gui\desktop\bz.jz.relabel.ico "$stage\relabel.ico"
+
+          $zip = "$stage.zip"
+          if (Test-Path $zip) { Remove-Item -Force $zip }
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip
+          Get-FileHash -Algorithm SHA256 $zip
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x86_64
+          path: 'relabel-*-windows-x86_64.zip'
+
+  macos:
+    name: macOS (universal, signed by hand)
+    needs: [resolve, notices]
+    timeout-minutes: 60
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
+          path: ${{ runner.temp }}/notices
+
+      - name: Update Rust and add targets
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Install librsvg
+        timeout-minutes: 10
+        run: brew install librsvg
+
+      - name: Build universal binary
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p relabel-gui --target aarch64-apple-darwin
+          cargo build --release --locked -p relabel-gui --target x86_64-apple-darwin
+
+      - name: Assemble relabel.app bundle
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          APP="relabel.app"
+          rm -rf "$APP" relabel.iconset
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/licenses"
+
+          lipo -create -output "$APP/Contents/MacOS/relabel" \
+            target/aarch64-apple-darwin/release/relabel \
+            target/x86_64-apple-darwin/release/relabel
+
+          SVG=crates/relabel-gui/desktop/bz.jz.relabel.svg
+          mkdir -p relabel.iconset
+          for s in 16 32 128 256 512; do
+            rsvg-convert -w "$s" -h "$s" "$SVG" -o "relabel.iconset/icon_${s}x${s}.png"
+            rsvg-convert -w "$((s * 2))" -h "$((s * 2))" "$SVG" \
+              -o "relabel.iconset/icon_${s}x${s}@2x.png"
+          done
+          iconutil -c icns relabel.iconset -o "$APP/Contents/Resources/relabel.icns"
+
+          cp LICENSE "$APP/Contents/Resources/licenses/LICENSE"
+          cp "$RUNNER_TEMP/notices/THIRD-PARTY-NOTICES.txt" \
+            "$APP/Contents/Resources/licenses/THIRD-PARTY-NOTICES.txt"
+
+          cat > "$APP/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>relabel</string>
+            <key>CFBundleDisplayName</key><string>relabel</string>
+            <key>CFBundleIdentifier</key><string>bz.jz.relabel</string>
+            <key>CFBundleExecutable</key><string>relabel</string>
+            <key>CFBundleIconFile</key><string>relabel</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>NSBluetoothAlwaysUsageDescription</key>
+            <string>relabel uses Bluetooth Low Energy to discover, inspect and print to your NIIMBOT label printer.</string>
+          </dict>
+          </plist>
+          PLIST
+
+          plutil -lint "$APP/Contents/Info.plist"
+          lipo -archs "$APP/Contents/MacOS/relabel"
+
+          NAME="relabel-${TAG}-macos-universal.zip"
+          ditto -c -k --keepParent "$APP" "$NAME"
+          ls -lh "$NAME"
+          shasum -a 256 "$NAME"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-universal
+          path: 'relabel-*-macos-universal.zip'
+
+  release:
+    name: Attach Linux and Windows to draft release
+    needs: [resolve, linux, windows]
+    if: startsWith(needs.resolve.outputs.tag, 'v')
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: linux-*
+          merge-multiple: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: windows-*
+          merge-multiple: true
+
+      - name: Upload to draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          BUILD_SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if ! [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::release tags must match vX.Y.Z"
+            exit 1
+          fi
+
+          tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" \
+            -H 'Accept: application/vnd.github.sha') || {
+            echo "::error::tag $TAG not found on remote"
+            exit 1
+          }
+          if [ "$tagged" != "$BUILD_SHA" ]; then
+            echo "::error::$TAG resolves to $tagged, not built commit $BUILD_SHA"
+            exit 1
+          fi
+
+          mapfile -t files < <(
+            find . -maxdepth 1 -type f ! -name 'SHA256SUMS*' -printf '%P\n' | sort
+          )
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::no release artifacts collected"
+            exit 1
+          fi
+          ls -lh "${files[@]}"
+
+          existing=$(gh api "repos/$GITHUB_REPOSITORY/releases" \
+            --jq ".[] | select(.tag_name == \"$TAG\") | {draft, assets: [.assets[].name]}")
+          if [ -z "$existing" ]; then
+            gh release create "$TAG" "${files[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --draft \
+              --title "relabel $TAG" \
+              --notes "Draft release for $TAG. Attach signed macOS bundle, run checksums.yml, sign SHA256SUMS offline, verify, then publish."
+          else
+            is_draft=$(jq -r '.draft' <<<"$existing")
+            if [ "$is_draft" != "true" ]; then
+              echo "::error::release $TAG is already published; refusing to modify it"
+              exit 1
+            fi
+            if jq -e '.assets | index("SHA256SUMS.asc") != null' >/dev/null <<<"$existing"; then
+              echo "::error::release $TAG already carries SHA256SUMS.asc; refusing to alter assets"
+              exit 1
+            fi
+            gh release upload "$TAG" "${files[@]}" \
+              --repo "$GITHUB_REPOSITORY"
+          fi

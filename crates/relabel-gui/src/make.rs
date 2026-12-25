@@ -110,7 +110,7 @@ impl Kind {
 
     /// The chord, spelled the way the button's accessible description announces it.
     pub fn keys(self) -> String {
-        format!("Control+Shift+{}", self.letter())
+        format!("{}+Shift+{}", crate::MOD_KEY, self.letter())
     }
 }
 
@@ -123,6 +123,9 @@ pub const IMAGE_CAPTION: &str = "Image\u{2026}";
 pub const IMAGE_BUTTON_NAME: &str = "Add image";
 /// The image tool's chord, spelled as [`Kind::keys`] spells the others'. I is no
 /// input method's and no platform's with Control and Shift that this build knows of.
+#[cfg(target_vendor = "apple")]
+pub const IMAGE_KEYS: &str = "Command+Shift+I";
+#[cfg(not(target_vendor = "apple"))]
 pub const IMAGE_KEYS: &str = "Control+Shift+I";
 
 /// The tool a key's text asks for with Control and Shift held: a [`Kind`]'s token,
@@ -1104,7 +1107,7 @@ mod tests {
             let letter = k.letter();
             assert_eq!(
                 k.keys(),
-                format!("Control+Shift+{}", letter.to_ascii_uppercase())
+                format!("{}+Shift+{}", crate::MOD_KEY, letter.to_ascii_uppercase())
             );
             assert_eq!(Kind::from_letter(&letter.to_string()), Some(k));
         }
@@ -1216,7 +1219,11 @@ mod tests {
         );
         assert_eq!(
             (IMAGE_CAPTION, IMAGE_BUTTON_NAME, IMAGE_KEYS),
-            ("Image\u{2026}", "Add image", "Control+Shift+I")
+            (
+                "Image\u{2026}",
+                "Add image",
+                crate::chord("Shift+I").as_str()
+            )
         );
     }
 

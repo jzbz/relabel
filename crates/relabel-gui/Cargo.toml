@@ -27,6 +27,14 @@ relabel-proto.workspace = true
 # crate: `link`'s API carries neither, and tests/deps.rs holds that line.
 relabel-core.workspace = true
 thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Already linked by i-slint-core with the exact same feature set ("clock"),
+# used directly here to read local wall-clock time for `{dt}` templates.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Already linked by i-slint-backend-winit with identical default-features = false,
+# used here for Copy log in the Protocol Log pane.
+arboard = { version = "3.7", default-features = false }
 # default-features = false is not a style choice. The default set compiles in
 # `backend-qt`, which the selector prefers over winit at runtime whenever qmake
 # is on PATH, and `renderer-skia`, which is C++; the README's "no Qt, no C++"
@@ -73,10 +81,6 @@ slint = { version = "1.19.1", default-features = false, features = ["unstable-fo
 # accessibility tree for what a screen reader is told. renderer-software here
 # as well, which is what lets a test take a snapshot and count device pixels.
 i-slint-backend-testing = { version = "1.19.1", features = ["renderer-software"] }
-# Only to write an element of a type this build does not know, which is the one
-# thing the document's escape hatch cannot be tested without. Nothing in the
-# crate itself needs it: a label is loaded and saved as a string.
-serde_json.workspace = true
 
 [build-dependencies]
 slint-build = "1.19.1"

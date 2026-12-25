@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright 2026 Jonathan Zeppettini -->
+<component type="desktop-application">
+  <id>bz.jz.relabel</id>
+
+  <name>relabel</name>
+  <summary>Design and print labels on thermal label printers</summary>
+
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+
+  <developer id="bz.jz">
+    <name>Jonathan Zeppettini</name>
+  </developer>
+
+  <description>
+    <p>
+      relabel is a native desktop label designer and print controller for
+      NIIMBOT thermal label printers over Bluetooth Low Energy and USB or
+      Classic Bluetooth serial ports.
+    </p>
+    <p>
+      Labels are composed at exact whole printer dots with live 1-bit print
+      preview, split greyscale preview for halftoned artwork, and preflight
+      checks before anything reaches the print head.
+    </p>
+    <p>Features:</p>
+    <ul>
+      <li>Design labels with text, Code 128/39/ITF/EAN barcodes, QR codes,
+      DataMatrix symbols, rectangles, lines and halftoned raster or SVG artwork</li>
+      <li>Die-cut shapes, cable-flag tails, fold creases, repeat across folds
+      and unprintable edge insets</li>
+      <li>Batch print from CSV files and live wall-clock date/time templates</li>
+      <li>Inspect printer identity, live display-only state, read-only RFID tags
+      and a copyable protocol log for troubleshooting</li>
+      <li>Manual print-flow, printhead-width and pacing overrides for untested
+      or ambiguous models</li>
+    </ul>
+    <p>
+      Written in Rust throughout with Slint for the interface. Not affiliated
+      with, endorsed by, or connected to NIIMBOT or Gengcon.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">bz.jz.relabel.desktop</launchable>
+
+  <url type="homepage">https://github.com/jzbz/relabel</url>
+  <url type="bugtracker">https://github.com/jzbz/relabel/issues</url>
+  <url type="vcs-browser">https://github.com/jzbz/relabel</url>
+
+  <categories>
+    <category>Utility</category>
+    <category>Office</category>
+  </categories>
+
+  <keywords>
+    <keyword>label</keyword>
+    <keyword>printer</keyword>
+    <keyword>thermal</keyword>
+    <keyword>barcode</keyword>
+    <keyword>QR</keyword>
+    <keyword>DataMatrix</keyword>
+    <keyword>Bluetooth</keyword>
+  </keywords>
+
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#c5d4f5</color>
+    <color type="primary" scheme_preference="dark">#1b2f5c</color>
+  </branding>
+
+  <content_rating type="oars-1.1"/>
+
+  <releases>
+    <release version="0.1.0" date="2026-12-25">
+      <description>
+        <p>Initial feature-complete release of relabel.</p>
+      </description>
+    </release>
+  </releases>
+</component>

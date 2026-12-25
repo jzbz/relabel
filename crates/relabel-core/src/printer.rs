@@ -42,6 +42,9 @@ pub struct Identity {
     pub auto_shutdown: Option<u8>,
     /// Present only when the printer answered the status query in full.
     pub status: Option<StatusData>,
+    /// Present when the handshake's heartbeat reply carried live fields.
+    /// Display-only: never gates a print.
+    pub heartbeat: Option<parse::Heartbeat>,
     /// Reads that came back unsupported or timed out, for the device pane to
     /// explain rather than silently omit.
     pub missing: Vec<&'static str>,
@@ -239,12 +242,32 @@ pub async fn handshake_with(
     let kind = HeartbeatKind::for_protocol(id.protocol);
     on_step(HandshakeStep::Heartbeat);
     match session.request(payload::heartbeat(kind), t.default).await {
-        Ok(_) => {}
+        Ok(f) => {
+            id.heartbeat = parse_heartbeat_frame(&f, id.model_id);
+        }
         Err(e) if link_gone(&e) => return Err(e),
         Err(_) => id.missing.push("heartbeat"),
     }
 
     Ok(id)
+}
+
+/// Parse a heartbeat reply frame into live fields, returning `None` when the
+/// payload is truncated or carries no recognised fields.
+pub(crate) fn parse_heartbeat_frame(
+    f: &relabel_proto::Frame,
+    model_id: Option<u16>,
+) -> Option<parse::Heartbeat> {
+    let parsed = match relabel_proto::ResponseId(f.id) {
+        relabel_proto::ResponseId::HEARTBEAT_ADVANCED2 => {
+            parse::Heartbeat::parse_advanced2(&f.data, model_id).ok()
+        }
+        relabel_proto::ResponseId::HEARTBEAT_ADVANCED1 => {
+            parse::Heartbeat::parse_advanced1(&f.data, model_id).ok()
+        }
+        _ => None,
+    };
+    parsed.filter(|h| *h != parse::Heartbeat::default())
 }
 
 /// Whether a failed request means the link itself is gone, rather than the

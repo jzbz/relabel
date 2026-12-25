@@ -95,16 +95,23 @@
 //! depend on the image, so fitting it again moves nothing further.
 
 use crate::canvas::{Canvas, PanePush, said_again};
+use crate::choose::{Ask, Chooser, Picked};
+use crate::clock;
+use crate::data::{self, CsvAuto, LoadedCsv};
 use crate::doc::Doc;
 use crate::file::CloseReplay;
 use crate::filing::{FileCmd, Filing, Now};
 use crate::fresh;
 use crate::plug::{News, Plug};
+use crate::prefs::{LearnedRoll, PrefsStore};
 use crate::preview::{paint_fit, paint_grey_at};
-use crate::printing::{Focus, JobSlot, LinkView, NotReady, PrintCmd, Printing};
-use crate::proof::{Proof, prove};
+use crate::printer_pane;
+use crate::printing::{Focus, JobSlot, LinkView, NotReady, PrintCmd, Printing, counted};
+use crate::proof::{Proof, prove_with};
 use crate::rows::{ChoiceItem, IssueItem, PrintHost};
-use relabel_core::link::Heard;
+use relabel_core::link::{Heard, Order, Overrides, PrinterAction, RfidResult};
+use relabel_core::transport::serial::SerialPortInfo;
+use relabel_core::{Settings, TraceEntry};
 use slint::{Model, ModelRc, VecModel};
 use std::cell::{Cell, Ref, RefCell};
 use std::rc::Rc;
@@ -147,7 +154,9 @@ pub struct Prints<H: PrintHost> {
     host: slint::Weak<H>,
     canvas: Rc<RefCell<Canvas<H>>>,
     filing: Rc<RefCell<Filing>>,
+    chooser: Rc<dyn Chooser>,
     plug: Rc<dyn Plug>,
+    prefs: Rc<PrefsStore>,
     printing: RefCell<Printing>,
     /// The connected printer, as the New label pane sees it
     /// (`fresh::printer_for`).
@@ -157,6 +166,29 @@ pub struct Prints<H: PrintHost> {
     /// The proof whose page a running job is printing, which the pane shows in
     /// place of the document's until the job ends.
     printing_proof: RefCell<Option<Proof>>,
+    /// Explicitly chosen CSV file for the open document (cleared when another
+    /// document opens).
+    csv_override: RefCell<Option<LoadedCsv>>,
+    /// 0-based row currently previewed in the print pane.
+    csv_row: Cell<usize>,
+    /// Document identity the CSV state belongs to.
+    csv_doc_id: Cell<u64>,
+    /// Whether BLE scans from the Devices tab list non-NIIMBOT devices too.
+    show_all_ble: Cell<bool>,
+    /// Most recent RFID read result for the connected printer.
+    last_rfid: RefCell<Option<RfidResult>>,
+    /// Barcode from the most recent RFID tag read, when non-empty.
+    last_rfid_barcode: RefCell<Option<String>>,
+    /// Most recent protocol trace fetched from the link actor.
+    last_trace: RefCell<Vec<TraceEntry>>,
+    /// Most recent serial port enumeration for the Devices tab.
+    last_serial_ports: RefCell<Vec<SerialPortInfo>>,
+    /// Whether the current/pending connection was opened over serial rather than BLE.
+    connecting_serial: Cell<bool>,
+    /// Active M5 overrides synced with the link actor and persisted in `PrefsStore`.
+    overrides: RefCell<Overrides>,
+    /// Latest action / RFID / clipboard result shown in the Printer pane.
+    action_note: RefCell<String>,
     /// The close button's request again, through the file commands: set once by
     /// the wiring, and called when a job the close was held for has ended.
     close_replay: RefCell<Option<CloseReplay<H>>>,
@@ -182,18 +214,35 @@ pub fn wire<H: PrintHost>(
     host: &H,
     canvas: &Rc<RefCell<Canvas<H>>>,
     filing: &Rc<RefCell<Filing>>,
+    chooser: Rc<dyn Chooser>,
     plug: Rc<dyn Plug>,
+    prefs: Rc<PrefsStore>,
     connected: Rc<Cell<Option<fresh::Connected>>>,
 ) -> Rc<Prints<H>> {
+    let initial_doc_id = canvas.borrow().doc().doc_id();
+    let initial_overrides = printer_pane::overrides_from_prefs(&prefs.snapshot().overrides);
     let prints = Rc::new(Prints {
         host: host.as_weak(),
         canvas: canvas.clone(),
         filing: filing.clone(),
+        chooser,
         plug,
+        prefs,
         printing: RefCell::new(Printing::new()),
         connected,
         proof: RefCell::new(None),
         printing_proof: RefCell::new(None),
+        csv_override: RefCell::new(None),
+        csv_row: Cell::new(0),
+        csv_doc_id: Cell::new(initial_doc_id),
+        show_all_ble: Cell::new(false),
+        last_rfid: RefCell::new(None),
+        last_rfid_barcode: RefCell::new(None),
+        last_trace: RefCell::new(Vec::new()),
+        last_serial_ports: RefCell::new(Vec::new()),
+        connecting_serial: Cell::new(false),
+        overrides: RefCell::new(initial_overrides),
+        action_note: RefCell::new(String::new()),
         close_replay: RefCell::new(None),
         issues: Rc::new(VecModel::default()),
         image_room: Cell::new(None),
@@ -329,11 +378,349 @@ pub fn wire<H: PrintHost>(
     }
     {
         let prints = prints.clone();
+        host.on_preview_csv_step(move |by| {
+            let Some(host) = prints.host.upgrade() else {
+                return;
+            };
+            if !prints.filing.borrow().previewing() {
+                return;
+            }
+            prints.step_csv_row(&host, by);
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_preview_csv_load(move || {
+            let Some(host) = prints.host.upgrade() else {
+                return;
+            };
+            if !prints.filing.borrow().previewing() {
+                return;
+            }
+            prints.ask_csv(&host);
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_preview_csv_clear(move || {
+            let Some(host) = prints.host.upgrade() else {
+                return;
+            };
+            if !prints.filing.borrow().previewing() {
+                return;
+            }
+            prints.clear_csv(&host);
+        });
+    }
+    {
+        let prints = prints.clone();
         host.on_preview_image_room(move |room| {
             let Some(host) = prints.host.upgrade() else {
                 return;
             };
             prints.image_room_is(&host, room);
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_printer_scan_ble(move || {
+            let Some(host) = prints.host.upgrade() else {
+                return;
+            };
+            if !prints.filing.borrow().printer_open() {
+                return;
+            }
+            let cmd = if prints.show_all_ble.get() {
+                PrintCmd::ConnectAll
+            } else {
+                PrintCmd::Connect
+            };
+            prints.drive(&host, cmd);
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_printer_toggle_show_all(move || {
+            let Some(host) = prints.host.upgrade() else {
+                return;
+            };
+            if !prints.filing.borrow().printer_open() {
+                return;
+            }
+            prints.show_all_ble.set(!prints.show_all_ble.get());
+            prints.push_printer_pane(&host);
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_printer_stop_or_disconnect(move || {
+            let Some(host) = prints.host.upgrade() else {
+                return;
+            };
+            if !prints.filing.borrow().printer_open() {
+                return;
+            }
+            let cmd = if prints.printing.borrow().facts().is_some() {
+                PrintCmd::Disconnect
+            } else {
+                PrintCmd::StopWaiting
+            };
+            prints.drive(&host, cmd);
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_printer_connect_ble(move |i| {
+            let (Some(host), Ok(i)) = (prints.host.upgrade(), usize::try_from(i)) else {
+                return;
+            };
+            if !prints.filing.borrow().printer_open() {
+                return;
+            }
+            prints.drive(&host, PrintCmd::ChooseAny(i));
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_printer_forget_saved(move |i| {
+            let (Some(host), Ok(i)) = (prints.host.upgrade(), usize::try_from(i)) else {
+                return;
+            };
+            if !prints.filing.borrow().printer_open() {
+                return;
+            }
+            let mut removed = None;
+            prints.prefs.update(|p| {
+                removed = p.forget_printer(i);
+            });
+            if let Some(p) = removed {
+                let note = format!("Removed {} from saved printers.", p.name);
+                *prints.action_note.borrow_mut() = note.clone();
+                host.set_status(said_again(&host.get_status(), note).as_str().into());
+            }
+            prints.push_printer_pane(&host);
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_printer_refresh_state(move || {
+            let Some(host) = prints.host.upgrade() else {
+                return;
+            };
+            if !prints.filing.borrow().printer_open() || prints.printing.borrow().facts().is_none()
+            {
+                return;
+            }
+            let ticket = prints.printing.borrow().ticket();
+            *prints.action_note.borrow_mut() = "Refreshing printer state…".into();
+            prints.push_printer_pane(&host);
+            prints.plug.order(ticket, Order::RefreshState);
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_printer_read_rfid(move || {
+            let Some(host) = prints.host.upgrade() else {
+                return;
+            };
+            if !prints.filing.borrow().printer_open() || prints.printing.borrow().facts().is_none()
+            {
+                return;
+            }
+            let ticket = prints.printing.borrow().ticket();
+            *prints.action_note.borrow_mut() = "Reading RFID tag…".into();
+            prints.push_printer_pane(&host);
+            prints.plug.order(ticket, Order::ReadRfid);
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_printer_remember_roll(move || {
+            let Some(host) = prints.host.upgrade() else {
+                return;
+            };
+            if !prints.filing.borrow().printer_open() {
+                return;
+            }
+            prints.remember_current_roll(&host);
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_printer_run_action(move |kind, arg| {
+            let Some(host) = prints.host.upgrade() else {
+                return;
+            };
+            if !prints.filing.borrow().printer_open() || prints.printing.borrow().facts().is_none()
+            {
+                return;
+            }
+            let action = match kind {
+                0 => PrinterAction::TestPage,
+                1 => PrinterAction::Calibrate,
+                2 => PrinterAction::ResetSettings,
+                3 => PrinterAction::SetAutoShutdown(u8::try_from(arg).unwrap_or(1).clamp(1, 4)),
+                4 => PrinterAction::SetSound {
+                    kind: 1,
+                    on: arg != 0,
+                },
+                5 => PrinterAction::SetSound {
+                    kind: 2,
+                    on: arg != 0,
+                },
+                6 => PrinterAction::SetSpeed(u8::try_from(arg).unwrap_or(1)),
+                7 => PrinterAction::SetPrintMode(u8::try_from(arg).unwrap_or(1)),
+                _ => return,
+            };
+            let ticket = prints.printing.borrow().ticket();
+            *prints.action_note.borrow_mut() = "Sending command to printer…".into();
+            prints.push_printer_pane(&host);
+            prints.plug.order(ticket, Order::PrinterAction(action));
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_printer_scan_serial(move || {
+            let Some(host) = prints.host.upgrade() else {
+                return;
+            };
+            if !prints.filing.borrow().printer_open() {
+                return;
+            }
+            let ticket = prints.printing.borrow().ticket();
+            *prints.action_note.borrow_mut() = "Scanning serial ports…".into();
+            prints.push_printer_pane(&host);
+            prints.plug.order(ticket, Order::ListSerial);
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_printer_connect_serial(move |i| {
+            let (Some(host), Ok(i)) = (prints.host.upgrade(), usize::try_from(i)) else {
+                return;
+            };
+            if !prints.filing.borrow().printer_open() {
+                return;
+            }
+            let path = prints
+                .last_serial_ports
+                .borrow()
+                .get(i)
+                .map(|p| p.path.clone());
+            if let Some(path) = path {
+                prints.connecting_serial.set(true);
+                prints.drive(&host, PrintCmd::OpenSerial(path));
+            }
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_printer_connect_serial_path(move |path| {
+            let Some(host) = prints.host.upgrade() else {
+                return;
+            };
+            if !prints.filing.borrow().printer_open() {
+                return;
+            }
+            prints.connecting_serial.set(true);
+            prints.drive(&host, PrintCmd::OpenSerial(path.to_string()));
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_printer_choose_candidate(move |i| {
+            let (Some(host), Ok(i)) = (prints.host.upgrade(), usize::try_from(i)) else {
+                return;
+            };
+            if !prints.filing.borrow().printer_open() {
+                return;
+            }
+            let chosen_name = prints
+                .printing
+                .borrow()
+                .facts()
+                .and_then(|f| f.candidates.get(i).map(|m| m.name.to_owned()));
+            if let Some(name) = chosen_name {
+                let mut ov = prints.overrides.borrow().clone();
+                ov.model_choice = Some(name.clone());
+                prints.apply_overrides_value(&host, ov, format!("Selected model {name}."));
+            }
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_printer_apply_overrides(move |flow_idx, head, pace, zero_counters| {
+            let Some(host) = prints.host.upgrade() else {
+                return;
+            };
+            if !prints.filing.borrow().printer_open() {
+                return;
+            }
+            let model_choice = prints.overrides.borrow().model_choice.clone();
+            match printer_pane::parse_overrides(flow_idx, &head, &pace, zero_counters, model_choice)
+            {
+                Ok(ov) => {
+                    let note = if ov.is_default() {
+                        "Overrides cleared to automatic defaults.".into()
+                    } else {
+                        printer_pane::format_overrides_banner(&ov)
+                    };
+                    prints.apply_overrides_value(&host, ov, note);
+                }
+                Err(why) => {
+                    *prints.action_note.borrow_mut() = why.clone();
+                    host.set_status(said_again(&host.get_status(), why).as_str().into());
+                    prints.push_printer_pane(&host);
+                }
+            }
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_printer_reset_overrides(move || {
+            let Some(host) = prints.host.upgrade() else {
+                return;
+            };
+            if !prints.filing.borrow().printer_open() {
+                return;
+            }
+            prints.apply_overrides_value(
+                &host,
+                Overrides::default(),
+                "All protocol, head, pace and model overrides reset to automatic.".into(),
+            );
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_printer_refresh_trace(move || {
+            if prints.host.upgrade().is_none() || !prints.filing.borrow().printer_open() {
+                return;
+            }
+            let ticket = prints.printing.borrow().ticket();
+            prints.plug.order(ticket, Order::GetTrace);
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_printer_copy_trace(move || {
+            let Some(host) = prints.host.upgrade() else {
+                return;
+            };
+            if !prints.filing.borrow().printer_open() {
+                return;
+            }
+            prints.copy_trace(&host);
+        });
+    }
+    {
+        let prints = prints.clone();
+        host.on_printer_closed(move || {
+            let out = prints
+                .filing
+                .borrow_mut()
+                .apply(FileCmd::PrinterClosed, &Now::default());
+            debug_assert_eq!(out.note, None, "closing the pane is quiet");
         });
     }
 
@@ -379,6 +766,17 @@ impl<H: PrintHost> Prints<H> {
         *self.close_replay.borrow_mut() = Some(replay);
     }
 
+    /// Open the Printer, Devices & Protocol Log pane: the file commands'
+    /// `Next::Printer`, once every other popup is closed.
+    pub fn open_printer(&self, host: &H) {
+        self.push_printer_pane(host);
+        host.invoke_show_printer();
+        if self.printing.borrow().facts().is_some() {
+            let ticket = self.printing.borrow().ticket();
+            self.plug.order(ticket, Order::GetTrace);
+        }
+    }
+
     /// Open the pane, drawn afresh: the file commands' `Next::Preview`, once the
     /// machine is previewing and every other popup is closed.
     ///
@@ -413,28 +811,141 @@ impl<H: PrintHost> Prints<H> {
         }
         let generation = self.printing.borrow().generation();
         let proof = self.proof.borrow();
-        let page = proof
+        let Some(p) = proof
             .as_ref()
             .filter(|p| p.printable() && p.printer.is_some() && p.generation == generation)
-            .and_then(|p| p.page.clone());
-        PrintCmd::Print(page.ok_or(NotReady::NotPrintable))
+        else {
+            return PrintCmd::Print(Err(NotReady::NotPrintable));
+        };
+        if let Some(batch) = &p.batch_pages {
+            return PrintCmd::PrintBatch(Ok(batch.clone()));
+        }
+        PrintCmd::Print(p.page.clone().ok_or(NotReady::NotPrintable))
     }
 
     /// One printer command, start to finish.
     fn drive(&self, host: &H, cmd: PrintCmd) {
+        // Out-of-band printer pane responses (RFID, maintenance actions, trace)
+        // update the Printer pane directly without disturbing print state.
+        match &cmd {
+            PrintCmd::Heard(Heard::Rfid { result, .. }) => {
+                *self.last_rfid.borrow_mut() = Some(result.clone());
+                let prefs = self.prefs.snapshot();
+                let (rfid_text, barcode) = printer_pane::format_rfid(Some(result), &prefs);
+                *self.last_rfid_barcode.borrow_mut() = barcode;
+                let summary = rfid_text.lines().next().unwrap_or("RFID read finished.");
+                *self.action_note.borrow_mut() = summary.to_string();
+                host.set_status(
+                    said_again(&host.get_status(), summary.to_string())
+                        .as_str()
+                        .into(),
+                );
+                if self.filing.borrow().printer_open() {
+                    self.push_printer_pane(host);
+                }
+                return;
+            }
+            PrintCmd::Heard(Heard::ActionDone { result, .. }) => {
+                let note = match result {
+                    Ok(msg) => msg.clone(),
+                    Err(msg) => format!("Command not completed: {msg}"),
+                };
+                *self.action_note.borrow_mut() = note.clone();
+                host.set_status(said_again(&host.get_status(), note).as_str().into());
+                if self.filing.borrow().printer_open() {
+                    self.push_printer_pane(host);
+                }
+                return;
+            }
+            PrintCmd::Heard(Heard::Trace { entries, .. }) => {
+                *self.last_trace.borrow_mut() = entries.clone();
+                if self.filing.borrow().printer_open() {
+                    self.push_printer_pane(host);
+                }
+                return;
+            }
+            PrintCmd::Heard(Heard::SerialPorts { ports, .. }) => {
+                let count = ports.len();
+                *self.last_serial_ports.borrow_mut() = ports.clone();
+                let note = if count == 0 {
+                    "No USB serial or Bluetooth serial ports found.".into()
+                } else {
+                    format!(
+                        "Found {}.",
+                        counted(count as u64, "serial port", "serial ports")
+                    )
+                };
+                *self.action_note.borrow_mut() = note.clone();
+                host.set_status(said_again(&host.get_status(), note).as_str().into());
+                if self.filing.borrow().printer_open() {
+                    self.push_printer_pane(host);
+                }
+                return;
+            }
+            PrintCmd::Connect
+            | PrintCmd::ConnectAll
+            | PrintCmd::Choose(_)
+            | PrintCmd::ChooseAny(_) => {
+                self.connecting_serial.set(false);
+            }
+            PrintCmd::Heard(Heard::Refreshed { .. }) => {
+                *self.action_note.borrow_mut() = "Printer state updated.".into();
+            }
+            PrintCmd::Heard(Heard::Ready { facts, .. }) => {
+                // Seed persisted per-model settings if we have them, and save
+                // this printer to the saved printers list.
+                if let Some(model) = facts.model.filter(|_| facts.printable.is_ok()) {
+                    let prefs = self.prefs.snapshot();
+                    if let Some((density, label_type)) = prefs.model_setting(model.name) {
+                        self.printing.borrow_mut().seed_settings(
+                            model,
+                            Settings {
+                                density,
+                                label_type,
+                            },
+                        );
+                    }
+                }
+                let model_name = facts.model.map(|m| m.name);
+                let dev_name = facts.name.clone();
+                let transport = if self.connecting_serial.get() {
+                    "serial"
+                } else {
+                    "ble"
+                };
+                self.prefs.update(|p| {
+                    p.remember_printer(&dev_name, transport, &dev_name, model_name);
+                });
+                *self.last_rfid.borrow_mut() = None;
+                *self.last_rfid_barcode.borrow_mut() = None;
+            }
+            _ => {}
+        }
+
+        let setting_changed = matches!(
+            cmd,
+            PrintCmd::DensityStep(_) | PrintCmd::Density(_) | PrintCmd::LabelType(_)
+        );
+
         // News of a job and a typed count change only the job's own lines,
         // unless the job slot changed face with them.
         let light = matches!(
             cmd,
             PrintCmd::Copies(_) | PrintCmd::Heard(Heard::Job { .. })
         );
-        // Print sends the page of the proof shown now, which is the one kept.
+        // Print sends the page or batch of the proof shown now, which is the one kept.
         let sent = match &cmd {
-            PrintCmd::Print(Ok(_)) => self.proof.borrow().clone(),
+            PrintCmd::Print(Ok(_)) | PrintCmd::PrintBatch(Ok(_)) => self.proof.borrow().clone(),
             _ => None,
         };
         let was_busy = self.busy();
         let out = self.printing.borrow_mut().apply(cmd);
+        if setting_changed && let Some((model, s)) = self.printing.borrow().active_model_settings()
+        {
+            self.prefs.update(|p| {
+                p.remember_model_setting(model, s.density, s.label_type);
+            });
+        }
         // Before the order is handed over: the job can end inside it.
         match (was_busy, self.busy()) {
             (false, true) => *self.printing_proof.borrow_mut() = sent,
@@ -497,6 +1008,9 @@ impl<H: PrintHost> Prints<H> {
     fn show(&self, host: &H, focus: Option<Focus>) {
         let view = self.view();
         host.set_printer_line(view.printer_line.as_str().into());
+        if self.filing.borrow().printer_open() {
+            self.push_printer_pane(host);
+        }
         if !self.filing.borrow().previewing() {
             return;
         }
@@ -538,11 +1052,154 @@ impl<H: PrintHost> Prints<H> {
     }
 
     fn reprove(&self, doc: &Doc) {
+        if doc.doc_id() != self.csv_doc_id.get() {
+            self.csv_doc_id.set(doc.doc_id());
+            *self.csv_override.borrow_mut() = None;
+            self.csv_row.set(0);
+        }
+        let (loaded, reason) = if let Some(over) = self.csv_override.borrow().clone() {
+            (Some(over), None)
+        } else {
+            let label_path = self
+                .filing
+                .borrow()
+                .path()
+                .map(std::path::Path::to_path_buf);
+            match data::auto_load(doc.label(), label_path.as_deref()) {
+                CsvAuto::None => (None, None),
+                CsvAuto::Loaded(csv) => (Some(csv), None),
+                CsvAuto::Unavailable { reason, .. } => (None, Some(reason)),
+            }
+        };
+        let row = self.csv_row.get();
         let proof = {
             let printing = self.printing.borrow();
-            prove(doc, printing.facts(), printing.generation())
+            prove_with(
+                doc,
+                printing.facts(),
+                printing.generation(),
+                clock::local_now(),
+                loaded.as_ref(),
+                row,
+                reason,
+            )
         };
+        if let Some(b) = &proof.batch {
+            self.csv_row.set(b.preview_row);
+        }
         *self.proof.borrow_mut() = Some(proof);
+    }
+
+    fn step_csv_row(&self, host: &H, by: i32) {
+        let rows = self
+            .proof
+            .borrow()
+            .as_ref()
+            .and_then(|p| p.batch.as_ref())
+            .map_or(0, |b| b.rows);
+        if rows <= 1 {
+            return;
+        }
+        let cur = self.csv_row.get();
+        let next = if by < 0 {
+            cur.saturating_sub(1)
+        } else {
+            (cur + 1).min(rows - 1)
+        };
+        if next == cur {
+            return;
+        }
+        self.csv_row.set(next);
+        self.reprove(self.canvas.borrow().doc());
+        let view = self.view();
+        self.push_pane(host, &view);
+    }
+
+    fn ask_csv(self: &Rc<Self>, host: &H) {
+        let folder = self
+            .filing
+            .borrow()
+            .path()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf);
+        let prints = Rc::downgrade(self);
+        let answer = Box::new(move |picked| {
+            let Some(prints) = prints.upgrade() else {
+                return;
+            };
+            let Some(host) = prints.host.upgrade() else {
+                return;
+            };
+            prints.csv_picked(&host, picked);
+        });
+        if self.chooser.ask(Ask::Csv { folder }, answer).is_err() {
+            host.set_status(
+                said_again(
+                    &host.get_status(),
+                    "No file dialog could be shown to pick a CSV file.".into(),
+                )
+                .as_str()
+                .into(),
+            );
+        }
+    }
+
+    fn csv_picked(&self, host: &H, picked: Picked) {
+        let path = match picked {
+            Picked::Path(p) => p,
+            Picked::Nothing => return,
+            Picked::NoDialog => {
+                host.set_status(
+                    said_again(
+                        &host.get_status(),
+                        "No file dialog could be shown to pick a CSV file.".into(),
+                    )
+                    .as_str()
+                    .into(),
+                );
+                return;
+            }
+        };
+        let (delim, has_header) = {
+            let c = self.canvas.borrow();
+            data::csv_format_for(c.doc().label(), &path)
+        };
+        match data::read_csv_file(&path, delim, has_header) {
+            Ok(loaded) => {
+                let note = format!(
+                    "Loaded {} ({}).",
+                    loaded.name,
+                    counted(loaded.table.rows.len() as u64, "row", "rows")
+                );
+                *self.csv_override.borrow_mut() = Some(loaded);
+                self.csv_row.set(0);
+                self.reprove(self.canvas.borrow().doc());
+                if self.filing.borrow().previewing() {
+                    let view = self.view();
+                    self.push_pane(host, &view);
+                }
+                host.set_status(said_again(&host.get_status(), note).as_str().into());
+            }
+            Err(why) => {
+                host.set_status(said_again(&host.get_status(), why).as_str().into());
+            }
+        }
+    }
+
+    fn clear_csv(&self, host: &H) {
+        if self.csv_override.borrow_mut().take().is_none() {
+            return;
+        }
+        self.csv_row.set(0);
+        self.reprove(self.canvas.borrow().doc());
+        let view = self.view();
+        self.push_pane(host, &view);
+        host.set_status(
+            said_again(&host.get_status(), "Cleared chosen CSV file.".into())
+                .as_str()
+                .into(),
+        );
     }
 
     /// The pane's word on the height its image may take, which only an open pane
@@ -558,6 +1215,172 @@ impl<H: PrintHost> Prints<H> {
         if self.image_box.get() != Some(fitted) {
             self.push_image(host, proof);
         }
+    }
+
+    fn push_printer_pane(&self, host: &H) {
+        let view = self.view();
+        let prefs = self.prefs.snapshot();
+        let (connected, scanning, ble_devices, identity_text, state_text, candidates) = {
+            let p = self.printing.borrow();
+            let facts = p.facts();
+            let (id_text, st_text) = printer_pane::format_identity_and_state(facts);
+            let ble: Vec<H::Choice> = p
+                .choosing_seen()
+                .iter()
+                .map(|s| {
+                    let (face, says) = printer_pane::format_ble_device(s);
+                    H::Choice::of(&face, &says)
+                })
+                .collect();
+            let cands: Vec<H::Choice> = match facts {
+                Some(f) if f.candidates.len() > 1 => f
+                    .candidates
+                    .iter()
+                    .map(|m| {
+                        H::Choice::of(
+                            &format!("Use {}", m.name),
+                            &format!(
+                                "Selects {} ({}-dot head) for this ambiguous wire ID",
+                                m.name, m.printhead_px
+                            ),
+                        )
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            (facts.is_some(), p.waiting(), ble, id_text, st_text, cands)
+        };
+        let saved: Vec<H::Choice> = prefs
+            .saved_printers
+            .iter()
+            .map(|s| {
+                let (face, says) = printer_pane::format_saved_printer(s);
+                H::Choice::of(&face, &says)
+            })
+            .collect();
+        let serial_ports: Vec<H::Choice> = self
+            .last_serial_ports
+            .borrow()
+            .iter()
+            .map(|s| {
+                let (face, says) = printer_pane::format_serial_port(s);
+                H::Choice::of(&face, &says)
+            })
+            .collect();
+        let (rfid_text, rfid_barcode) =
+            printer_pane::format_rfid(self.last_rfid.borrow().as_ref(), &prefs);
+        *self.last_rfid_barcode.borrow_mut() = rfid_barcode.clone();
+
+        let ov = self.overrides.borrow().clone();
+        let overrides_banner = printer_pane::format_overrides_banner(&ov);
+        let override_flow = printer_pane::flow_index(ov.flow);
+        let override_head = ov.printhead_px.map(|p| p.to_string()).unwrap_or_default();
+        let override_pace = ov.pace_ms.map(|p| p.to_string()).unwrap_or_default();
+
+        let trace = self.last_trace.borrow();
+        let trace_summary = printer_pane::format_trace_summary(&trace, connected);
+        let trace_text = printer_pane::format_trace(&trace);
+        drop(trace);
+
+        host.set_printer_pane_step(view.step.as_str().into());
+        host.set_printer_pane_connected(connected);
+        host.set_printer_pane_scanning(scanning);
+        host.set_printer_pane_show_all(self.show_all_ble.get());
+        host.set_printer_pane_ble_devices(ModelRc::new(VecModel::from(ble_devices)));
+        host.set_printer_pane_saved_printers(ModelRc::new(VecModel::from(saved)));
+        host.set_printer_pane_serial_note(printer_pane::SERIAL_HELP_NOTE.into());
+        host.set_printer_pane_serial_ports(ModelRc::new(VecModel::from(serial_ports)));
+        host.set_printer_pane_identity(identity_text.as_str().into());
+        host.set_printer_pane_state(state_text.as_str().into());
+        host.set_printer_pane_rfid_note(printer_pane::RFID_READ_ONLY_NOTE.into());
+        host.set_printer_pane_rfid(rfid_text.as_str().into());
+        host.set_printer_pane_can_remember_roll(rfid_barcode.is_some());
+        host.set_printer_pane_calibration_warning(printer_pane::CALIBRATION_WARNING.into());
+        host.set_printer_pane_candidate_models(ModelRc::new(VecModel::from(candidates)));
+        host.set_printer_pane_overrides_banner(overrides_banner.as_str().into());
+        host.set_printer_pane_override_flow(override_flow);
+        host.set_printer_pane_override_head(override_head.as_str().into());
+        host.set_printer_pane_override_pace(override_pace.as_str().into());
+        host.set_printer_pane_override_zero_counters(ov.zero_counters);
+        host.set_printer_pane_action_note(self.action_note.borrow().as_str().into());
+        host.set_printer_pane_trace_summary(trace_summary.as_str().into());
+        host.set_printer_pane_trace(trace_text.as_str().into());
+    }
+
+    fn apply_overrides_value(&self, host: &H, ov: Overrides, note: String) {
+        *self.overrides.borrow_mut() = ov.clone();
+        self.prefs.update(|p| {
+            p.overrides = printer_pane::prefs_from_overrides(&ov);
+        });
+        *self.action_note.borrow_mut() = note.clone();
+        host.set_status(said_again(&host.get_status(), note).as_str().into());
+        let ticket = self.printing.borrow().ticket();
+        self.plug.order(ticket, Order::SetOverrides(ov));
+        if self.filing.borrow().printer_open() {
+            self.push_printer_pane(host);
+        }
+    }
+
+    fn remember_current_roll(&self, host: &H) {
+        let Some(barcode) = self.last_rfid_barcode.borrow().clone() else {
+            return;
+        };
+        let (feed_mm, head_mm, model_note) = {
+            let c = self.canvas.borrow();
+            let label = c.doc().label();
+            let model = label
+                .meta
+                .authored_for
+                .as_ref()
+                .and_then(|a| a.model.clone())
+                .unwrap_or_default();
+            (
+                label.media.feed_tenths_mm,
+                label.media.head_tenths_mm,
+                model,
+            )
+        };
+        let label_type = self
+            .printing
+            .borrow()
+            .active_model_settings()
+            .map(|(_, s)| s.label_type.code());
+        self.prefs.update(|p| {
+            p.remember_roll(
+                &barcode,
+                LearnedRoll {
+                    feed_tenths_mm: feed_mm,
+                    head_tenths_mm: head_mm,
+                    label_type,
+                    note: model_note,
+                },
+            );
+        });
+        let note = format!(
+            "Remembered {} \u{d7} {} mm for RFID barcode {barcode}.",
+            fresh::mm(feed_mm),
+            fresh::mm(head_mm)
+        );
+        *self.action_note.borrow_mut() = note.clone();
+        host.set_status(said_again(&host.get_status(), note).as_str().into());
+        self.push_printer_pane(host);
+    }
+
+    fn copy_trace(&self, host: &H) {
+        let trace = self.last_trace.borrow();
+        let count = trace.len();
+        let text = printer_pane::format_trace(&trace);
+        drop(trace);
+        let note = match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text)) {
+            Ok(()) => format!(
+                "Copied {} to the clipboard.",
+                counted(count as u64, "protocol frame", "protocol frames")
+            ),
+            Err(e) => format!("Could not copy protocol log to clipboard: {e}"),
+        };
+        *self.action_note.borrow_mut() = note.clone();
+        host.set_status(said_again(&host.get_status(), note).as_str().into());
+        self.push_printer_pane(host);
     }
 
     /// Everything the pane shows, from the proof it shows and `view`.
@@ -585,7 +1408,49 @@ impl<H: PrintHost> Prints<H> {
         host.set_preview_primary_says(view.primary_says.as_str().into());
         host.set_preview_primary_shown(view.primary.is_some());
         host.set_preview_primary_default(view.primary.is_some_and(|p| p.is_default()));
+        self.push_csv(host, proof);
         push_job(host, view);
+    }
+
+    fn push_csv(&self, host: &H, proof: &Proof) {
+        let has_override = self.csv_override.borrow().is_some();
+        let shown = has_override || proof.has_csv_binding || proof.batch.is_some();
+        host.set_preview_csv_shown(shown);
+        if !shown {
+            host.set_preview_csv_says("".into());
+            host.set_preview_csv_can_prev(false);
+            host.set_preview_csv_can_next(false);
+            host.set_preview_csv_can_clear(false);
+            return;
+        }
+        match &proof.batch {
+            Some(b) if b.rows > 0 => {
+                host.set_preview_csv_says(
+                    format!(
+                        "{}: row {} of {} ({})",
+                        b.csv_name,
+                        b.preview_row + 1,
+                        b.rows,
+                        counted(b.total_labels, "label", "labels")
+                    )
+                    .as_str()
+                    .into(),
+                );
+                host.set_preview_csv_can_prev(b.preview_row > 0);
+                host.set_preview_csv_can_next(b.preview_row + 1 < b.rows);
+            }
+            Some(b) => {
+                host.set_preview_csv_says(format!("{}: no rows", b.csv_name).as_str().into());
+                host.set_preview_csv_can_prev(false);
+                host.set_preview_csv_can_next(false);
+            }
+            None => {
+                host.set_preview_csv_says("No CSV loaded.".into());
+                host.set_preview_csv_can_prev(false);
+                host.set_preview_csv_can_next(false);
+            }
+        }
+        host.set_preview_csv_can_clear(has_override);
     }
 
     /// The dots, and the grey half when the proof keeps one, fitted to the box

@@ -3,9 +3,11 @@ import { Inspector } from "inspector.slint";
 import { ZoomBar, Scroller } from "zoom.slint";
 import { EditBar, FileBar } from "tools.slint";
 import { UnsavedQuestion, NewLabelPane } from "files.slint";
+import { MediaPane } from "media.slint";
 import { PreviewPane } from "print.slint";
+import { PrinterPane } from "printer.slint";
 import { AboutPane } from "about.slint";
-import { ElRow, InsSlot, Tool, Grips, SizePreset, IssueRow, ChoiceRow } from "types.slint";
+import { ElRow, InsSlot, Tool, Grips, SizePreset, IssueRow, ChoiceRow, MediaForm } from "types.slint";
 
 // The size the application opens at, which its probe is fixed at too, so the two
 // cannot drift. Wide enough for a 40 mm label at two device pixels to the dot beside
@@ -52,6 +54,9 @@ export component Designer {
     // pushed when the pane opens and on every edit.
     in property <[SizePreset]> new-presets;
     in property <string> new-note;
+    // The Label & media properties pane's initial state and validation note.
+    in property <MediaForm> media-start;
+    in property <string> media-note;
     // What the popups show, set by the functions that open them.
     private property <string> unsaved-question;
     private property <string> new-printer;
@@ -109,8 +114,38 @@ export component Designer {
     in property <string> preview-density-range;
     in property <[string]> preview-label-types;
     in property <int> preview-label-type;
+    in property <bool> preview-csv-shown;
+    in property <string> preview-csv-says;
+    in property <bool> preview-csv-can-prev;
+    in property <bool> preview-csv-can-next;
+    in property <bool> preview-csv-can-clear;
     in property <int> preview-focus-to;
     in property <int> preview-focus-serial;
+
+    // --- the Printer, Devices & Protocol Log pane, pushed by crate::print ---
+    in property <string> printer-pane-step;
+    in property <bool> printer-pane-connected;
+    in property <bool> printer-pane-scanning;
+    in property <bool> printer-pane-show-all;
+    in property <[ChoiceRow]> printer-pane-ble-devices;
+    in property <[ChoiceRow]> printer-pane-saved-printers;
+    in property <string> printer-pane-serial-note;
+    in property <[ChoiceRow]> printer-pane-serial-ports;
+    in property <string> printer-pane-identity;
+    in property <string> printer-pane-state;
+    in property <string> printer-pane-rfid-note;
+    in property <string> printer-pane-rfid;
+    in property <bool> printer-pane-can-remember-roll;
+    in property <string> printer-pane-calibration-warning;
+    in property <[ChoiceRow]> printer-pane-candidate-models;
+    in property <string> printer-pane-overrides-banner;
+    in property <int> printer-pane-override-flow;
+    in property <string> printer-pane-override-head;
+    in property <string> printer-pane-override-pace;
+    in property <bool> printer-pane-override-zero-counters;
+    in property <string> printer-pane-action-note;
+    in property <string> printer-pane-trace-summary;
+    in property <string> printer-pane-trace;
 
     // --- the inspector ---
     in property <[InsSlot]> ins-slots <=> inspector.slots;
@@ -131,6 +166,7 @@ export component Designer {
     in property <int> scene-w;
     in property <int> scene-h;
     in property <string> zoom-says <=> bar.says;
+    in property <string> mod-key <=> bar.mod-key;
     // Whole device pixels less the half pixel the dot grid's anchor can add
     // (canvas.slint, `grid`), so a Fit that fills the view is not a pixel too wide.
     // Read by Rust when needed: a layout property is evaluated when read.
@@ -166,6 +202,14 @@ export component Designer {
     // nothing is selected afterwards, which is when the keyboard may have lost its
     // row: see `remove-selected` for why the answer comes back rather than being read.
     callback delete-element(id: int) -> bool;
+    // Duplicate the selected element. True when a copy was added.
+    callback duplicate-selected() -> bool;
+    // Toggle the selected element's locked flag.
+    callback toggle-lock-selected();
+    // Move the selected element one step forward (`true`) or backward (`false`) in z-order.
+    callback reorder-selected(forward: bool);
+    // Hide the selected element. True when nothing is selected afterwards.
+    callback hide-selected() -> bool;
 
     callback field-edited(field: int, value: string);
     callback field-commit();
@@ -200,7 +244,12 @@ export component Designer {
     callback new-check(text: string) -> bool;
     callback new-make(text: string);
     callback new-preset(token: int);
+    callback new-cycle-model(by: int, feed: string);
+    callback new-ruler();
     callback new-cancel();
+    callback media-apply(form: MediaForm) -> bool;
+    callback media-unhide-all();
+    callback media-closed();
     // The print pane: 0 its primary slot, 1 Close, 2 its job slot; an offered
     // printer; the Copies field's text, on every edit; a step of the density, a
     // density written by an assistive technology, and a label type, by its place;
@@ -211,7 +260,29 @@ export component Designer {
     callback preview-density-stepped(by: int);
     callback preview-density-written(text: string);
     callback preview-label-type-chosen(index: int);
+    callback preview-csv-step(by: int);
+    callback preview-csv-load();
+    callback preview-csv-clear();
     callback preview-image-room(room: length);
+    // The Printer, Devices & Protocol Log pane.
+    callback printer-scan-ble();
+    callback printer-toggle-show-all();
+    callback printer-stop-or-disconnect();
+    callback printer-connect-ble(index: int);
+    callback printer-forget-saved(index: int);
+    callback printer-scan-serial();
+    callback printer-connect-serial(index: int);
+    callback printer-connect-serial-path(path: string);
+    callback printer-refresh-state();
+    callback printer-read-rfid();
+    callback printer-remember-roll();
+    callback printer-run-action(kind: int, arg: int);
+    callback printer-choose-candidate(index: int);
+    callback printer-apply-overrides(flow: int, head: string, pace: string, zero-counters: bool);
+    callback printer-reset-overrides();
+    callback printer-refresh-trace();
+    callback printer-copy-trace();
+    callback printer-closed();
     // The About pane has closed itself.
     callback about-closed();
 
@@ -270,9 +341,27 @@ export component Designer {
         new-pane.show();
     }
 
+    // Called from Rust when the operator switches printer model in the open New label pane.
+    public function update-new(printer: string, across: string, about: string, hint: string) {
+        root.new-printer = printer;
+        root.new-across = across;
+        root.new-about = about;
+        root.new-hint = hint;
+    }
+
+    // Called from Rust once `media-start` and `media-note` are pushed.
+    public function show-media() {
+        media-pane.show();
+    }
+
     // Called from Rust once the pane's contents are pushed.
     public function show-preview() {
         preview-pane.show();
+    }
+
+    // Called from Rust once the Printer, Devices & Protocol Log pane's contents are pushed.
+    public function show-printer() {
+        printer-pane.show();
     }
 
     // Called from Rust with the About pane's lines.
@@ -292,7 +381,9 @@ export component Designer {
     public function close-file-popups() {
         unsaved.close();
         new-pane.close();
+        media-pane.close();
         preview-pane.close();
+        printer-pane.close();
         about-pane.close();
     }
 
@@ -470,6 +561,37 @@ export component Designer {
                 // logs out there.
                 if (event.modifiers.control && event.modifiers.shift && !event.modifiers.alt
                     && root.add-by-key(root.kind-of-key(event.text))) {
+                    return EventResult.accept;
+                }
+                // Element editing chords: Duplicate (Ctrl+D), Lock/unlock (Ctrl+L),
+                // Bring forward (Ctrl+]), Send backward (Ctrl+[), Hide (Ctrl+Shift+H).
+                if (event.modifiers.control && !event.modifiers.shift && !event.modifiers.alt
+                    && (event.text == "d" || event.text == "D")) {
+                    if (root.duplicate-selected()) {
+                        canvas.focus-canvas();
+                    }
+                    return EventResult.accept;
+                }
+                if (event.modifiers.control && !event.modifiers.shift && !event.modifiers.alt
+                    && (event.text == "l" || event.text == "L")) {
+                    root.toggle-lock-selected();
+                    return EventResult.accept;
+                }
+                if (event.modifiers.control && !event.modifiers.shift && !event.modifiers.alt
+                    && event.text == "]") {
+                    root.reorder-selected(true);
+                    return EventResult.accept;
+                }
+                if (event.modifiers.control && !event.modifiers.shift && !event.modifiers.alt
+                    && event.text == "[") {
+                    root.reorder-selected(false);
+                    return EventResult.accept;
+                }
+                if (event.modifiers.control && event.modifiers.shift && !event.modifiers.alt
+                    && (event.text == "h" || event.text == "H")) {
+                    if (root.hide-selected()) {
+                        canvas.focus-canvas();
+                    }
                     return EventResult.accept;
                 }
                 return EventResult.reject;
@@ -755,7 +877,18 @@ export component Designer {
         check(text) => { return root.new-check(text); }
         make(text) => { root.new-make(text); }
         preset(token) => { root.new-preset(token); }
+        cycle-model(by, feed) => { root.new-cycle-model(by, feed); }
+        make-ruler => { root.new-ruler(); }
         cancel => { root.new-cancel(); }
+    }
+    media-pane := MediaPane {
+        x: (root.width - self.width) / 2;
+        y: 84px;
+        start: root.media-start;
+        note: root.media-note;
+        apply(form) => { return root.media-apply(form); }
+        unhide-all => { root.media-unhide-all(); }
+        closed => { root.media-closed(); }
     }
     // As wide as the window allows, up to 920 px: print.rs fits the image, or the
     // two halves, to the same arithmetic, and to the height the pane says it
@@ -804,6 +937,11 @@ export component Designer {
         density-range: root.preview-density-range;
         label-types: root.preview-label-types;
         label-type: root.preview-label-type;
+        csv-shown: root.preview-csv-shown;
+        csv-says: root.preview-csv-says;
+        csv-can-prev: root.preview-csv-can-prev;
+        csv-can-next: root.preview-csv-can-next;
+        csv-can-clear: root.preview-csv-can-clear;
         focus-to: root.preview-focus-to;
         focus-serial: root.preview-focus-serial;
         act(what) => { root.preview-act(what); }
@@ -812,7 +950,60 @@ export component Designer {
         density-stepped(by) => { root.preview-density-stepped(by); }
         density-written(text) => { root.preview-density-written(text); }
         label-type-chosen(index) => { root.preview-label-type-chosen(index); }
+        csv-step(by) => { root.preview-csv-step(by); }
+        csv-load => { root.preview-csv-load(); }
+        csv-clear => { root.preview-csv-clear(); }
         image-room-changed(room) => { root.preview-image-room(room); }
+    }
+    printer-pane := PrinterPane {
+        x: (root.width - self.width) / 2;
+        y: 84px;
+        width: Math.min(780px, root.width - 40px);
+        room: status-row.y - self.y - 8px;
+        status-line: root.printer-line;
+        step-line: root.printer-pane-step;
+        connected: root.printer-pane-connected;
+        scanning: root.printer-pane-scanning;
+        show-all: root.printer-pane-show-all;
+        ble-devices: root.printer-pane-ble-devices;
+        saved-printers: root.printer-pane-saved-printers;
+        serial-note: root.printer-pane-serial-note;
+        serial-ports: root.printer-pane-serial-ports;
+        identity-text: root.printer-pane-identity;
+        state-text: root.printer-pane-state;
+        rfid-note: root.printer-pane-rfid-note;
+        rfid-text: root.printer-pane-rfid;
+        can-remember-roll: root.printer-pane-can-remember-roll;
+        calibration-warning: root.printer-pane-calibration-warning;
+        candidate-models: root.printer-pane-candidate-models;
+        overrides-banner: root.printer-pane-overrides-banner;
+        override-flow: root.printer-pane-override-flow;
+        override-head: root.printer-pane-override-head;
+        override-pace: root.printer-pane-override-pace;
+        override-zero-counters: root.printer-pane-override-zero-counters;
+        action-note: root.printer-pane-action-note;
+        trace-summary: root.printer-pane-trace-summary;
+        trace-text: root.printer-pane-trace;
+        scan-ble => { root.printer-scan-ble(); }
+        toggle-show-all => { root.printer-toggle-show-all(); }
+        stop-or-disconnect => { root.printer-stop-or-disconnect(); }
+        connect-ble(index) => { root.printer-connect-ble(index); }
+        forget-saved(index) => { root.printer-forget-saved(index); }
+        scan-serial => { root.printer-scan-serial(); }
+        connect-serial(index) => { root.printer-connect-serial(index); }
+        connect-serial-path(path) => { root.printer-connect-serial-path(path); }
+        refresh-state => { root.printer-refresh-state(); }
+        read-rfid => { root.printer-read-rfid(); }
+        remember-roll => { root.printer-remember-roll(); }
+        printer-action(kind, arg) => { root.printer-run-action(kind, arg); }
+        choose-candidate(index) => { root.printer-choose-candidate(index); }
+        apply-overrides(flow, head, pace, zero-counters) => {
+            root.printer-apply-overrides(flow, head, pace, zero-counters);
+        }
+        reset-overrides => { root.printer-reset-overrides(); }
+        refresh-trace => { root.printer-refresh-trace(); }
+        copy-trace => { root.printer-copy-trace(); }
+        closed => { root.printer-closed(); }
     }
     about-pane := AboutPane {
         x: (root.width - self.width) / 2;

@@ -26,12 +26,14 @@ use crate::about;
 use crate::canvas::{Canvas, PanePush, said_again};
 use crate::choose::{Answer, Chooser, Picked};
 use crate::disk;
-use crate::doc::{Cmd, Doc, Effect, Import};
+use crate::doc::{Cmd, Doc, Effect, Import, MediaPatch};
 use crate::filing::{self, FileCmd, Filing, Next, Now, Reply, Source, Want};
 use crate::fresh::{self, NewSpec};
 use crate::import::{Done, Importer, Job};
 use crate::ins::Field;
-use crate::rows::{FileHost, PresetRow, ToolRow};
+use crate::media_pane;
+use crate::prefs::PrefsStore;
+use crate::rows::{FileHost, MediaRow, PresetRow, ToolRow};
 use crate::view::Viewer;
 use relabel_proto::PrintDirection;
 use relabel_render::document::{DataBinding, ElementId, KnownBinding};
@@ -62,6 +64,10 @@ struct Files<H: FileHost> {
     printer: Cell<Option<fresh::Printer>>,
     /// Opens the print pane, which is `print`'s.
     preview: Rc<dyn Fn(&H)>,
+    /// Opens the Printer, Devices & Protocol Log pane, which is `print`'s.
+    printer_pane: Rc<dyn Fn(&H)>,
+    /// Persisted preferences (used here to record recent files).
+    prefs: Rc<PrefsStore>,
     /// Holds the window's close while a print job runs: `print`'s, and true when
     /// it held it.
     hold_close: Rc<dyn Fn(&H) -> bool>,
@@ -97,6 +103,8 @@ pub fn wire<H: FileHost>(
     importer: Rc<dyn Importer>,
     filing: Rc<RefCell<Filing>>,
     preview: Rc<dyn Fn(&H)>,
+    printer_pane: Rc<dyn Fn(&H)>,
+    prefs: Rc<PrefsStore>,
     hold_close: Rc<dyn Fn(&H) -> bool>,
     busy: Rc<dyn Fn() -> bool>,
     connected: Rc<Cell<Option<fresh::Connected>>>,
@@ -112,6 +120,8 @@ pub fn wire<H: FileHost>(
         filing,
         printer: Cell::new(None),
         preview,
+        printer_pane,
+        prefs,
         hold_close,
         busy,
         connected,
@@ -231,8 +241,76 @@ pub fn wire<H: FileHost>(
             .map(|p| NewSpec::of(&p, token));
         drive(files, host, FileCmd::Sized(spec));
     });
+    on!(on_new_cycle_model, |files, host, by, feed_text| {
+        let Some(current) = files.printer.get() else {
+            return;
+        };
+        let next = fresh::cycle_model(current.spec, by, files.connected.get());
+        let spec = next.spec;
+        files.printer.set(Some(next));
+        let presets: Vec<H::Preset> = fresh::offers(spec).iter().map(H::Preset::of).collect();
+        host.set_new_presets(ModelRc::new(VecModel::from(presets)));
+        let note = match fresh::parse_feed(&feed_text, spec) {
+            Ok(tenths) => fresh::feed_says(tenths, spec),
+            Err(why) => why,
+        };
+        host.set_new_note(note.as_str().into());
+        host.invoke_update_new(
+            fresh::printer_says(&next).as_str().into(),
+            fresh::across_says(spec).as_str().into(),
+            fresh::about_says(&next).as_str().into(),
+            fresh::hint_says(spec).as_str().into(),
+        );
+    });
+    on!(on_new_ruler, |files, host| {
+        let spec = files.printer.get().map(|p| NewSpec::ruler(&p));
+        drive(files, host, FileCmd::Sized(spec));
+    });
     on!(on_new_cancel, |files, host| {
         drive(files, host, FileCmd::Sized(None));
+    });
+    {
+        let files = files.clone();
+        host.on_media_apply(move |raw_form| {
+            let Some(host) = files.host.upgrade() else {
+                return false;
+            };
+            let form = raw_form.into_form();
+            let parsed = {
+                let c = files.canvas.borrow();
+                media_pane::parse_apply(c.doc().label(), &form)
+            };
+            match parsed {
+                Ok((media, repeat, inset, data)) => {
+                    let mut c = files.canvas.borrow_mut();
+                    let out = c.doc_mut().apply(Cmd::SetMedia(Box::new(MediaPatch {
+                        media,
+                        repeat,
+                        inset,
+                        data,
+                    })));
+                    c.refresh(&host, out);
+                    host.set_media_note("".into());
+                    true
+                }
+                Err(why) => {
+                    host.set_media_note(said_again(&host.get_media_note(), why).as_str().into());
+                    false
+                }
+            }
+        });
+    }
+    on!(on_media_unhide_all, |files, host| {
+        let mut c = files.canvas.borrow_mut();
+        let out = c.doc_mut().apply(Cmd::UnhideAll);
+        c.refresh(host, out);
+    });
+    on!(on_media_closed, |files, _host| {
+        let out = files
+            .filing
+            .borrow_mut()
+            .apply(FileCmd::MediaClosed, &Now::default());
+        debug_assert_eq!(out.note, None, "closing the pane is quiet");
     });
     // The edit bar's Image tool and its chord, as `edit::wire` passes them on.
     on!(on_import_artwork, |files, host, id| {
@@ -435,6 +513,7 @@ impl<H: FileHost> Files<H> {
                 let result = match written {
                     Ok(()) => {
                         self.canvas.borrow_mut().doc_mut().mark_saved();
+                        self.prefs.update(|p| p.remember_recent_file(&to));
                         Ok(())
                     }
                     Err(e) => Err(e.to_string()),
@@ -461,6 +540,10 @@ impl<H: FileHost> Files<H> {
                 host.invoke_close_file_popups();
                 (self.preview)(host);
             }
+            Next::Printer => {
+                host.invoke_close_file_popups();
+                (self.printer_pane)(host);
+            }
             // The same: closed first, then shown, so asked again it is shown
             // afresh with the keyboard back on Close.
             Next::About => {
@@ -473,6 +556,16 @@ impl<H: FileHost> Files<H> {
                     about::NOTICES.into(),
                     about::TRADEMARK.into(),
                 );
+            }
+            Next::Media => {
+                host.invoke_close_file_popups();
+                let form = {
+                    let c = self.canvas.borrow();
+                    media_pane::from_label(c.doc().label(), c.doc().hidden_count())
+                };
+                host.set_media_start(H::Media::of(&form));
+                host.set_media_note("".into());
+                host.invoke_show_media();
             }
             Next::Fresh(spec) => {
                 let made =
@@ -560,6 +653,9 @@ impl<H: FileHost> Files<H> {
             note
         });
         let replaced = result.is_ok();
+        if replaced && let Source::File(ref path) = from {
+            self.prefs.update(|p| p.remember_recent_file(path));
+        }
         drive(self, host, FileCmd::Opened { from, result });
         // Last, with nothing borrowed: no row of the old document is left to hold
         // the keyboard, and with no focus item every chord in the window is dead

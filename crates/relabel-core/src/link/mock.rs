@@ -49,6 +49,7 @@ pub enum Behaviour {
 pub struct MockDevice {
     pub name: String,
     pub heard: bool,
+    pub rssi: Option<i16>,
     pub behaviour: Behaviour,
 }
 
@@ -57,8 +58,14 @@ impl MockDevice {
         MockDevice {
             name: name.into(),
             heard,
+            rssi: None,
             behaviour,
         }
+    }
+
+    pub fn with_rssi(mut self, rssi: Option<i16>) -> Self {
+        self.rssi = rssi;
+        self
     }
 
     /// The author's printer, heard, answering as [`d110_m`] does.
@@ -196,6 +203,7 @@ impl Opener for MockOpener {
                 key: DeviceKey(i),
                 name: d.name.clone(),
                 heard: d.heard,
+                rssi: d.rssi,
             })
             .collect())
     }
@@ -269,8 +277,16 @@ pub fn facts(model_id: u16, name: &str) -> Facts {
         model_id: Some(model_id),
         model: candidates.first().copied(),
         candidates,
+        serial: Some("GB28010920".into()),
         software: Some("4.17".into()),
+        hardware: Some("4.01".into()),
         battery_percent: Some(75),
+        auto_shutdown: Some(1),
+        missing: if resolved {
+            Vec::new()
+        } else {
+            vec!["protocol level"]
+        },
         ..Identity::default()
     };
     Facts::of(&identity, name, 244)

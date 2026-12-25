@@ -6,22 +6,26 @@ label, and prints it. Linux, macOS and Windows, one codebase.
 
 Rust throughout, Slint for the GUI. No webview, no Qt, no C++, no vendor SDK.
 
-**Status: early.** The protocol layer, the BLE transport, the session and the
-job engine are written and tested against an in-memory printer, and
-`relabel-cli` has printed on real hardware: a D110_M, over Bluetooth, on
-40 × 12 mm labels. That is one printer. Every other model in the registry is
-untested, so treat any claim about one as unverified. `relabel-render` has the
-label document format and draws text, rectangles, lines, linear barcodes, QR
-codes, DataMatrix symbols and placed images, with halftoning for photographs.
-It binds a label to rows of CSV data and checks every row before anything
-prints, and `relabel-cli label` prints the result. The GUI makes, opens, edits
-and saves labels, connects to a printer over Bluetooth, shows exactly what will
-print on it, and prints it, up to 99 copies at a time, at a density and on a
-label type chosen from the model's own range and list. GUI printing has been
-checked on paper on the D110_M; a density or label type other than its
-defaults has not. See
+**Status: feature complete in code.** The protocol layer, BLE and USB/Classic
+Bluetooth serial transports, session, job engine, renderer, CLI and Slint GUI
+are all implemented and tested against in-memory printers and a real Unix PTY
+serial end-to-end test. Hardware printing has been verified on paper on a
+D110_M over Bluetooth on 40 × 12 mm labels; every other model in the registry
+is untested on hardware, so treat model-specific defaults as unverified until
+tested (M5 protocol, printhead and pacing overrides are built in for bring-up).
+`relabel-render` draws text, rectangles, lines, linear barcodes, QR codes,
+DataMatrix symbols, calibration rulers and halftoned raster or SVG artwork,
+with die-cut shapes, cable-flag tails, fold creases, repeat modes and
+unprintable insets. The GUI composes, opens, edits and saves labels (including
+duplicate, lock, z-reorder, hide/unhide and media properties), supports offline
+model selection and calibration rulers, proves and batch-prints CSV data and
+live local wall-clock `{dt}` templates, provides a Printer, Devices & Protocol
+Log pane (BLE with "Show all devices", USB/Classic Bluetooth serial ports,
+live display-only state, read-only RFID tag inspection with local roll-size
+learning, maintenance actions, M5 overrides, and copyable wire trace), and
+persists settings and saved printers locally. See
 [Milestones](docs/DESIGN.md#7-milestones) and
-[the renderer's plan](docs/RENDER-PLAN.md) for the order things land in.
+[the renderer's plan](docs/RENDER-PLAN.md) for architecture details.
 
 Not affiliated with, endorsed by, or connected to NIIMBOT or Gengcon. "NIIMBOT"
 is their trademark and is used here only to say which printers this talks to.
@@ -39,10 +43,11 @@ Bluetooth-first and MIT at once.
 | Crate | Contents |
 | --- | --- |
 | `crates/relabel-proto` | Frame codec, command set, payload builders and parsers, image encoder, print-flow selection, model registry. Bytes in, bytes out — no I/O, no async, no GUI types, one dependency. |
-| `crates/relabel-core` | Transports (BLE, and an in-memory printer), the session that owns reassembly and request/response matching, the print-job engine, the printer link the GUI talks to on a thread of its own, and the CSV reader for variable data. |
+| `crates/relabel-core` | Transports (BLE, USB/Classic Bluetooth serial, and an in-memory printer), the session that owns reassembly and request/response matching, the print-job engine (including multi-item batches), the printer link actor (including RFID, actions, protocol trace and M5 overrides), and the CSV reader for variable data. |
 | `crates/relabel-render` | The label document format, and the rasteriser that turns it into dots: whole-dot geometry, halftoning with per-element zones, text, images and SVG, linear barcodes, QR and DataMatrix, and a calibration ruler. Variable data, the preflight that checks every row before a run, fold-over and cable-flag geometry, and the pixels a preview pane draws. No device, no clock, no async, no GUI types. |
-| `crates/relabel-cli` | Headless driver for hardware bring-up. Not a shipped binary. |
-| `crates/relabel-gui` | The desktop app, in Slint. Starts a new label or opens one, draws it at whole dots, edits it by pointer or keyboard, and saves it through the platform's own file dialog. Connects to a printer, shows the exact dots a job will send it, and prints them, one job per label. Early. |
+| `crates/relabel-cli` | Headless driver for hardware bring-up over BLE or `--serial`, with `--flow`, `--head-override`, `ports`, `scan`, `info`, `rfid`, `ruler`, `print`, `label` and `raw`. Not a shipped binary. |
+| `crates/relabel-gui` | The desktop app, in Slint. Composes and saves labels with offline model selection, calibration rulers, element editing chords and media properties; connects over BLE or serial; inspects identity, live state, read-only RFID and protocol logs; applies M5 overrides; previews 1-bit and split greyscale output; and prints single labels, `{dt}` templates and CSV batches. |
+| `fuzz` | Standalone `cargo-fuzz` targets for wire frame decoding, payload parsers, `.relabel` JSON loading and SVG/image import (`exclude`d from the default workspace). |
 
 `relabel-gui` starts, opens, edits and saves labels, connects to a printer,
 shows what will print, and prints it.
@@ -218,6 +223,9 @@ Useful flags while something is going wrong:
 | `--pace-ms 0` | Remove the inter-write delay, to find out whether pacing is needed on this model at all. |
 | `--zero-counters` | Send the three row counter bytes as zero, to find out whether the firmware checks them. |
 | `--device <text>` | Pick a printer by name or id when there is more than one. |
+| `--serial <path>` | Connect directly to a USB serial or paired Classic Bluetooth serial port (`relabel-cli ports` lists detected ports). |
+| `--flow <base\|mid\|high\|v4\|v5>` | Override the negotiated print flow for untested models. |
+| `--head-override <dots>` | Override the printhead width in dots for unknown or disputed models. |
 | `raw 40 08` | Send a frame by hand — this one asks for the model id. |
 
 The last two flags in that table exist because those questions are genuinely
