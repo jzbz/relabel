@@ -231,11 +231,25 @@ fn beside(label: &Path, path: &str) -> Result<PathBuf> {
                         "the label's data file {path:?} is not beside the label; --csv reads one elsewhere"
                     );
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "reading {}",
+                            crate::safe_terminal(&joined.to_string_lossy())
+                        )
+                    });
+                }
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "reading {}",
+                    crate::safe_terminal(&joined.to_string_lossy())
+                )
+            });
+        }
     }
     Ok(joined)
 }
