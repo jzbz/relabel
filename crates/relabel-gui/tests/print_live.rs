@@ -69,8 +69,9 @@ fn probe_over(device: MockDevice) -> (InsProbe, Wired, Rc<LivePlug>) {
 fn connect(ui: &InsProbe, plug: &LivePlug) {
     press(ui.window(), "p", false, true);
     button_of(ui, "Connect").invoke_accessible_default_action();
+    let choose_prompt = format!("Choose a printer ({})", relabel_gui::chord("P"));
     let offered = plug.pump_until(Duration::from_secs(3), || {
-        ui.get_printer_line() == "Choose a printer (Control+P)"
+        ui.get_printer_line() == choose_prompt
     });
     assert!(
         offered,

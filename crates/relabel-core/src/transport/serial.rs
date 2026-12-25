@@ -797,11 +797,13 @@ mod tests {
             .to_string_lossy()
             .into_owned();
 
-        // Put the master side in raw mode too so PTY line discipline never mangles binary frames.
-        let mut tio: libc::termios = unsafe { std::mem::zeroed() };
-        assert_eq!(unsafe { libc::tcgetattr(master, &mut tio) }, 0);
-        unsafe { libc::cfmakeraw(&mut tio) };
-        assert_eq!(unsafe { libc::tcsetattr(master, libc::TCSANOW, &tio) }, 0);
+        // Open the slave side first so `SerialTransport::open` puts the PTY's
+        // shared line discipline into raw mode (`cfmakeraw`) before any bytes
+        // cross the master fd. Calling `tcgetattr` on the master fd itself
+        // returns `ENOTTY` on macOS/BSD.
+        let transport = SerialTransport::open(&slave_path).expect("open PTY slave");
+        assert_eq!(transport.kind(), TransportKind::Serial);
+        assert_eq!(transport.default_pace(), Duration::ZERO);
 
         let done = Arc::new(AtomicBool::new(false));
         let done_bg = Arc::clone(&done);
@@ -853,9 +855,6 @@ mod tests {
             unsafe { libc::close(master) };
         });
 
-        let transport = SerialTransport::open(&slave_path).expect("open PTY slave");
-        assert_eq!(transport.kind(), TransportKind::Serial);
-        assert_eq!(transport.default_pace(), Duration::ZERO);
         let session = Session::start(Box::new(transport));
 
         let id = handshake(&session, &Timeouts::default())

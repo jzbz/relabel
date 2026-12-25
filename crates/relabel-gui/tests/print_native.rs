@@ -63,6 +63,7 @@ fn the_native_plug_delivers_through_spawn_local() {
     let weak = ui.as_weak();
     let stop = Arc::new(AtomicBool::new(false));
     let chosen = Arc::new(AtomicBool::new(false));
+    let choose_prompt = format!("Choose a printer ({})", relabel_gui::chord("P"));
     let looker = {
         let stop = stop.clone();
         let chosen = chosen.clone();
@@ -70,14 +71,17 @@ fn the_native_plug_delivers_through_spawn_local() {
             let deadline = Instant::now() + Duration::from_secs(5);
             while !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(50));
-                let (weak, stop, chosen) = (weak.clone(), stop.clone(), chosen.clone());
+                let (weak, stop, chosen, choose_prompt) = (
+                    weak.clone(),
+                    stop.clone(),
+                    chosen.clone(),
+                    choose_prompt.clone(),
+                );
                 let late = Instant::now() >= deadline;
                 let posted = slint::invoke_from_event_loop(move || {
                     let named = weak.upgrade().is_some_and(|ui| {
                         let line = ui.get_printer_line();
-                        if line == "Choose a printer (Control+P)"
-                            && !chosen.swap(true, Ordering::SeqCst)
-                        {
+                        if line == choose_prompt && !chosen.swap(true, Ordering::SeqCst) {
                             button_of(&ui, D110_M_NAME).invoke_accessible_default_action();
                             return false;
                         }
