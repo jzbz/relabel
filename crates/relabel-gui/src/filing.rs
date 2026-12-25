@@ -980,7 +980,10 @@ impl Filing {
             ));
         }
         match result {
-            Err(why) => FileOutcome::said(format!("could not import {name}: {why}; {undone}")),
+            Err(why) => FileOutcome::said(format!(
+                "could not import {name}: {}; {undone}",
+                crate::choose::clean_display(&why, 256)
+            )),
             Ok(ready) => FileOutcome::then(Next::Place {
                 into: i.into,
                 crumb: name,

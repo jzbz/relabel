@@ -222,10 +222,21 @@ fn oversized_compressed_and_malformed_files_are_refused() {
 /// refusal by name.
 #[test]
 fn an_external_reference_reads_nothing() {
+    // Write a real local SVG file carrying a black rect #a so a working external
+    // loader would draw black pixels instead of all white.
+    let dir = std::env::temp_dir();
+    let ext = dir.join(format!("relabel-ext-use-{}.svg", std::process::id()));
+    std::fs::write(
+        &ext,
+        format!(r#"<svg {NS} width="20" height="20"><rect id="a" width="20" height="20" fill="black"/></svg>"#),
+    )
+    .unwrap();
     let svg = format!(
-        r##"<svg {NS} width="20" height="20"><use href="other.svg#a"/><use href="/etc/passwd#x"/></svg>"##
+        r##"<svg {NS} width="20" height="20"><use href="{}#a"/><use href="/etc/passwd#x"/></svg>"##,
+        ext.display()
     );
     let i = import(&svg, (20, 20), ImageFit::Contain).unwrap();
+    let _ = std::fs::remove_file(&ext);
     assert!(i.art.px.iter().all(|&v| v == 255));
 }
 
@@ -461,4 +472,68 @@ fn deeply_nested_xml_elements_are_refused_iteratively() {
         "</g>".repeat(1025)
     );
     assert!(matches!(refusal(&svg), SvgRefusal::Xml(_)));
+}
+
+#[test]
+fn hardened_svg_cycles_gradients_transforms_and_error_caps() {
+    // 1. 3-hop clipPath cycle hidden via clip-path="inherit".
+    let inherit_cycle = format!(
+        r#"<svg {NS} width="10" height="10">
+            <g clip-path="url(#c2)"><clipPath id="c1" clip-path="inherit"><rect width="5" height="5"/></clipPath></g>
+            <g clip-path="url(#c3)"><clipPath id="c2" clip-path="inherit"><rect width="5" height="5"/></clipPath></g>
+            <g clip-path="url(#c1)"><clipPath id="c3" clip-path="inherit"><rect width="5" height="5"/></clipPath></g>
+            <rect width="10" height="10" clip-path="url(#c1)"/>
+        </svg>"#
+    );
+    assert!(matches!(
+        refusal(&inherit_cycle),
+        SvgRefusal::TooManyGroups(_) | SvgRefusal::TooDeep(_)
+    ));
+
+    // 2. Quoted url(' #c2 ') with spaces / ')' inside quotes cannot bypass cycle check.
+    let quoted_cycle = format!(
+        r#"<svg {NS} width="10" height="10">
+            <clipPath id="c1" clip-path="url(' #c2 ')"><rect width="5" height="5"/></clipPath>
+            <clipPath id="c2" clip-path="url(' #c3 ')"><rect width="5" height="5"/></clipPath>
+            <clipPath id="c3" clip-path="url(' #c1 ')"><rect width="5" height="5"/></clipPath>
+            <rect width="10" height="10" clip-path="url(#c1)"/>
+        </svg>"#
+    );
+    assert!(matches!(
+        refusal(&quoted_cycle),
+        SvgRefusal::TooManyGroups(_) | SvgRefusal::TooDeep(_)
+    ));
+
+    // 3. Gradient href lollipop cycle (g1 -> g2 -> g3 -> g2) is refused before usvg::HrefIter.
+    let lollipop = format!(
+        r##"<svg {NS} width="10" height="10">
+            <defs>
+                <linearGradient id="g1" href="#g2"/>
+                <linearGradient id="g2" href="#g3"/>
+                <linearGradient id="g3" href="#g2"/>
+            </defs>
+            <rect width="10" height="10" fill="url(#g1)"/>
+        </svg>"##
+    );
+    assert!(matches!(refusal(&lollipop), SvgRefusal::Xml(_)));
+
+    // 4. High-scale transform wrapping dashed cubic curve is refused before tiny-skia flattening.
+    let scaled_dash = format!(
+        r#"<svg {NS} width="10" height="10">
+            <g transform="scale(1e15)">
+                <path d="M0 0 c0 1 1 1 1 0" stroke="black" stroke-dasharray="10 10" fill="none"/>
+            </g>
+        </svg>"#
+    );
+    assert!(matches!(
+        refusal(&scaled_dash),
+        SvgRefusal::TooManyDashes(_)
+    ));
+
+    // 5. Huge malformed XML error string is capped and sanitized.
+    let huge_bad = format!("<{}></b>", "a".repeat(20_000));
+    match refusal(&huge_bad) {
+        SvgRefusal::Xml(msg) => assert!(msg.len() <= 210, "uncapped XML error len {}", msg.len()),
+        other => panic!("{other:?}"),
+    }
 }

@@ -300,12 +300,24 @@ fn drive<H: FileHost>(files: &Rc<Files<H>>, host: &H, cmd: FileCmd) -> Next {
     // the importer, whenever the decode ends: the operator may be half way through
     // a number, and what they are typing is finished by where they take the
     // keyboard next, as it always is (inspector.slint).
-    {
+    let staged_refused = {
         let mut c = files.canvas.borrow_mut();
         if !c.doc().pressed() && !matches!(cmd, FileCmd::Imported { .. }) {
+            let had_staged = c.doc().staged().is_some();
             let out = c.doc_mut().apply(Cmd::CommitField);
+            let refused = had_staged && out.effect == Effect::Nothing && out.note.is_some();
             c.refresh(host, out);
+            refused
+        } else {
+            false
         }
+    };
+    // If an explicit file command flushed invalid or refused staged field text,
+    // keep the refusal visible and abort the command rather than overwriting
+    // the status line or closing the window with the rejected edit lost.
+    if staged_refused && matches!(cmd, FileCmd::Want(_)) {
+        files.show_title(host);
+        return Next::Nothing;
     }
     let now = files.now_for(&cmd);
     let out = files.filing.borrow_mut().apply(cmd, &now);
@@ -330,22 +342,38 @@ impl<H: FileHost> Files<H> {
             ),
             _ => (None, None),
         };
+        let needs_save_meta = matches!(
+            cmd,
+            FileCmd::Want(Want::Save | Want::SaveAs) | FileCmd::Reply(Reply::Save)
+        );
         Now {
             unsaved: doc.unsaved(),
             pressed: doc.pressed(),
             rev: doc.revision(),
-            on_disk: self.filing.borrow().path().is_some_and(Path::exists),
-            unwritable: label.writable().err().map(|e| e.to_string()),
-            suggest: fresh::untitled_name(label),
+            on_disk: needs_save_meta && self.filing.borrow().path().is_some_and(Path::exists),
+            unwritable: if needs_save_meta {
+                label.writable().err().map(|e| e.to_string())
+            } else {
+                None
+            },
+            suggest: if needs_save_meta {
+                fresh::untitled_name(label)
+            } else {
+                String::new()
+            },
             // Only a relative path is read from the label's own folder, and so
             // moves when the label is saved somewhere else.
-            csv: match &label.data {
-                Some(DataBinding::Known(KnownBinding::CsvFile(f)))
-                    if Path::new(&f.path).is_relative() =>
-                {
-                    Some(crate::choose::clean_display(&f.path, 80))
+            csv: if matches!(cmd, FileCmd::Wrote { .. }) {
+                match &label.data {
+                    Some(DataBinding::Known(KnownBinding::CsvFile(f)))
+                        if Path::new(&f.path).is_relative() =>
+                    {
+                        Some(crate::choose::clean_display(&f.path, 80))
+                    }
+                    _ => None,
                 }
-                _ => None,
+            } else {
+                None
             },
             import_refused,
             import_target,

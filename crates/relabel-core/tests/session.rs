@@ -149,15 +149,28 @@ async fn bulk_sends_one_frame_per_write_by_default() {
 #[tokio::test(start_paused = true)]
 async fn bundling_packs_whole_frames_and_never_splits_one() {
     let (t, handle) = MockTransport::always_ok();
-    let mut s = Session::start(Box::new(t));
+    // 36-byte max_write fits 3 ten-byte EmptyRow frames per write, forcing multiple bundles.
+    let mut s = Session::start(Box::new(t.with_max_write(36)));
     s.set_bundling(true);
     let rows: Vec<Frame> = (0..20u16)
         .map(|i| Frame::new(0x84, [i.to_be_bytes()[0], i.to_be_bytes()[1], 1]))
         .collect();
     s.send_bulk(&rows).await.unwrap();
-    assert!(handle.write_count() < 20, "bundling should coalesce");
-    // The mock decodes with the real accumulator, so every frame arriving whole
-    // is proof none was cut in half.
+    let writes = handle.raw_writes();
+    assert!(writes.len() < 20, "bundling should coalesce");
+    assert!(writes.len() > 1, "should exercise max_write boundary");
+    let mut decoded = 0usize;
+    for w in &writes {
+        assert!(w.len() <= 36, "write exceeded max_write: {}", w.len());
+        let mut acc = relabel_proto::Accumulator::new();
+        acc.push(w);
+        while let Some(ev) = acc.pop() {
+            assert!(matches!(ev, relabel_proto::Event::Frame(_)), "{ev:?}");
+            decoded += 1;
+        }
+        assert_eq!(acc.buffered(), 0, "a frame was split across writes");
+    }
+    assert_eq!(decoded, 20);
     assert_eq!(handle.received().len(), 20);
 }
 
@@ -196,8 +209,13 @@ async fn the_trace_records_both_directions_in_order() {
 async fn a_dropped_link_ends_a_pending_request() {
     let (t, handle) = MockTransport::new(Box::new(|_req: &Frame| vec![]));
     let s = Session::start(Box::new(t));
-    handle.disconnect();
-    let err = s.request(payload::page_start(), T).await.unwrap_err();
+    let mut events = s.events();
+    let req = tokio::spawn(async move { s.request(payload::page_start(), T).await });
+    // Let the request transmit and enter the pending wait before closing the reader stream.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(handle.received_ids(), vec![0x03]);
+    handle.drop_reader();
+    let err = req.await.unwrap().unwrap_err();
     assert!(
         matches!(
             err,
@@ -205,6 +223,7 @@ async fn a_dropped_link_ends_a_pending_request() {
         ),
         "{err:?}"
     );
+    assert_eq!(events.recv().await.unwrap(), PrinterEvent::Disconnected);
 }
 
 /// Dropping a session does not close its transport, so the link actor closes
@@ -300,11 +319,19 @@ async fn hung_write_times_out_and_is_interruptible_by_close() {
 async fn unsolicited_flood_cannot_starve_timeout_or_close() {
     let (t, h) = MockTransport::new(Box::new(|_| vec![]));
     let s = Session::start(Box::new(t));
-    // Flood the bounded reader channel far past capacity with unsolicited frames.
+    // Spawn a continuous background spammer to test live starvation resistance.
     let spam = Frame::new(0xE0, [0x00, 0x01]);
-    for _ in 0..4096 {
-        h.inject(&spam);
-    }
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = std::sync::Arc::clone(&stop);
+    let spam_h = h.clone();
+    let spammer = tokio::spawn(async move {
+        while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            for _ in 0..64 {
+                spam_h.inject(&spam);
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
     let err = s
         .request(payload::connect(), Duration::from_millis(100))
         .await
@@ -313,12 +340,36 @@ async fn unsolicited_flood_cannot_starve_timeout_or_close() {
         matches!(err, SessionError::Timeout { ms: 100, .. }),
         "flood must not starve request timeout: {err:?}"
     );
-    // Refill the channel and verify close() still completes without starvation.
-    for _ in 0..4096 {
-        h.inject(&spam);
-    }
     s.close().await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = spammer.await;
     assert!(h.is_closed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_request_clears_pending_instead_of_swallowing_late_reply() {
+    let (t, h) = MockTransport::new(Box::new(|_| vec![]));
+    let s = Session::start(Box::new(t));
+    let mut events = s.events();
+    // Start a request and cancel its future while waiting on a reply.
+    let _ = tokio::time::timeout(
+        Duration::from_millis(10),
+        s.request(payload::connect(), Duration::from_secs(5)),
+    )
+    .await;
+    // Give the session loop a tick to observe the dropped oneshot receiver.
+    tokio::task::yield_now().await;
+    // A late 0xC2 reply must now surface as PrinterEvent::Other rather than being swallowed.
+    h.inject(&Frame::new(0xC2, [0x01]));
+    let ev = tokio::time::timeout(Duration::from_millis(100), events.recv())
+        .await
+        .expect("late reply should reach event stream")
+        .unwrap();
+    assert!(
+        matches!(ev, PrinterEvent::Other(ref f) if f.id == 0xC2),
+        "{ev:?}"
+    );
+    s.close().await;
 }
 
 #[tokio::test(start_paused = true)]

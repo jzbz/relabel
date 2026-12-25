@@ -230,8 +230,13 @@ fn the_fold_over_corpus_survives_a_save_and_still_draws() {
         );
         let p = rasterise_plane(&l, &t).unwrap();
         assert_eq!((p.width(), p.height()), (320, 96));
-        // The repeat actually happened: the second panel carries the first.
-        let (grey, _) = rasterise(&l, &t).unwrap();
-        assert!(grey.coverage(128) > 0.0, "{name} drew nothing");
+        // The repeat actually happened: the second panel carries ink copied
+        // or flipped from the first panel.
+        let panel2_inked = if name == "fold-head-axis.relabel" {
+            (48..96).any(|y| (0..320).any(|x| p.get(x, y)))
+        } else {
+            (160..320).any(|x| (0..96).any(|y| p.get(x, y)))
+        };
+        assert!(panel2_inked, "{name} left second panel blank");
     }
 }

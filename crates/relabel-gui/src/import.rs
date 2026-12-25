@@ -459,6 +459,7 @@ impl Importer for ThreadImporter {
         let run = self.run;
         let spawned = std::thread::Builder::new()
             .name("relabel-import".into())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let tx = lock(&theirs).take();
                 let result = guarded(|| run(&job).map(Box::new));
@@ -546,7 +547,8 @@ pub fn chosen_says(i: &Imported) -> String {
 
 /// A halftone and the threshold it works at: "floyd_steinberg at 128".
 pub fn settings_says(halftone: &ImageHalftone, threshold: u8) -> String {
-    format!("{} at {threshold}", crate::ins::halftone_spelling(halftone))
+    let spelt = crate::choose::clean_display(crate::ins::halftone_spelling(halftone), 64);
+    format!("{spelt} at {threshold}")
 }
 
 /// Artwork for the document's tests, made in code: an image file's bytes, and

@@ -39,7 +39,7 @@ pub use error::RenderError;
 pub use greymap::GreyMap;
 pub use halftone::{BinariseOpts, Halftone, Zone, binarise};
 pub use media::{Bounds, GeometryFault, Keepout, Outline, RepeatPlan};
-pub use preflight::{Issue, IssueKind, Preflight, Severity, preflight};
+pub use preflight::{Issue, IssueKind, Preflight, Severity, preflight, preflight_preview};
 pub use rasterise::{
     Failure, RenderReport, local_size, rasterise, rasterise_plane, rasterise_preview, zone_table,
 };

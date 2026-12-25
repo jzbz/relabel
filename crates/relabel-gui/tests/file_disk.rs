@@ -293,7 +293,44 @@ fn a_folder_or_a_device_is_refused_before_it_is_opened() {
             read_capped(Path::new("/dev/zero")),
             Err("it is not a regular file".into())
         );
-        assert!(began.elapsed() < Duration::from_millis(100));
+        let fifo = dir.join("pipe.png");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo available on unix");
+        assert!(status.success());
+        assert_eq!(read_capped(&fifo), Err("it is not a regular file".into()));
+        assert!(began.elapsed() < Duration::from_millis(500));
+    }
+}
+
+#[test]
+fn a_folder_or_a_fifo_cannot_be_overwritten_by_save() {
+    let dir = scratch("save_not_a_file");
+    let folder = dir.join("target.relabel");
+    fs::create_dir(&folder).unwrap();
+    assert!(matches!(
+        disk::write_atomic(&folder, b"new"),
+        Err(SaveError::NotAFile)
+    ));
+    assert!(folder.is_dir());
+    assert_eq!(names(&dir), ["target.relabel"]);
+
+    #[cfg(unix)]
+    {
+        let fifo = dir.join("pipe.relabel");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo available on unix");
+        assert!(status.success());
+        let began = Instant::now();
+        assert!(matches!(
+            disk::write_atomic(&fifo, b"new"),
+            Err(SaveError::NotAFile)
+        ));
+        assert!(began.elapsed() < Duration::from_millis(500));
+        assert!(!names(&dir).iter().any(|n| n.ends_with(".part")));
     }
 }
 

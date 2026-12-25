@@ -19,7 +19,7 @@ use relabel_render::datetime::CivilTime;
 use relabel_render::document::{DataBinding, KnownBinding, Label};
 use relabel_render::preflight::{Issue, Preflight, Severity, preflight};
 use relabel_render::{Dpmm, Target, rasterise_plane};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -165,16 +165,47 @@ fn read_rows(label: &Label, file: &Path, csv: Option<&Path>) -> Result<Option<Ro
     }))
 }
 
+fn is_windows_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// The label's own data file, resolved beside it. A binding travels with the
-/// label, so it may only name a file in the label's own directory: a path that
-/// is absolute, or that climbs out with `..`, would make opening a label
-/// someone sent read a file of their choosing. `--csv` is the way to name a
-/// file anywhere.
+/// label, so it may only name a single file in the label's own directory: an
+/// absolute path, subdirectory, `..`, reserved device name, or escaping symlink
+/// would let a shared label read a file of the author's choosing. `--csv` is
+/// the way to name a file anywhere.
 fn beside(label: &Path, path: &str) -> Result<PathBuf> {
-    if path.is_empty()
-        || !Path::new(path)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
+    let comps: Vec<Component<'_>> = Path::new(path).components().collect();
+    if comps.len() != 1
+        || !matches!(comps[0], Component::Normal(_))
+        || path.contains(['/', '\\'])
+        || is_windows_device_name(path)
     {
         bail!("the label's data file {path:?} is not beside the label; --csv reads one elsewhere");
     }
@@ -183,23 +214,72 @@ fn beside(label: &Path, path: &str) -> Result<PathBuf> {
         _ => Path::new("."),
     };
     let joined = dir.join(path);
-    if let (Ok(canon_dir), Ok(canon_csv)) =
-        (std::fs::canonicalize(dir), std::fs::canonicalize(&joined))
-        && !canon_csv.starts_with(&canon_dir)
-    {
-        bail!("the label's data file {path:?} is not beside the label; --csv reads one elsewhere");
+    match std::fs::symlink_metadata(&joined) {
+        Ok(meta) => {
+            let canon_dir = std::fs::canonicalize(dir).with_context(|| {
+                format!("the label's data file {path:?} could not be checked against its directory")
+            })?;
+            match std::fs::canonicalize(&joined) {
+                Ok(canon_csv) if canon_csv.starts_with(&canon_dir) => {}
+                Ok(_) => {
+                    bail!(
+                        "the label's data file {path:?} is not beside the label; --csv reads one elsewhere"
+                    );
+                }
+                Err(_) if meta.file_type().is_symlink() => {
+                    bail!(
+                        "the label's data file {path:?} is not beside the label; --csv reads one elsewhere"
+                    );
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     Ok(joined)
 }
 
-/// A file, refused past `limit` bytes. The length is counted as the bytes
-/// arrive rather than asked for first, because a pipe or a character device
-/// reports no length at all and would otherwise be read until memory ran out.
+fn open_nonblocking(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+        )
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o4000);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0004);
+    }
+    opts.open(path)
+}
+
+/// A regular file, refused past `limit` bytes. Opened non-blocking on Unix so
+/// a FIFO cannot wedge the CLI before `fstat` refuses non-regular files, and
+/// also counted as bytes arrive in case the file grows while being read.
 pub(crate) fn read_capped(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)?;
+    let file = open_nonblocking(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        bail!("it is not a regular file");
+    }
+    if meta.len() > limit {
+        bail!("it is longer than {limit} bytes, so it is refused");
+    }
+    let cap = usize::try_from(meta.len().min(limit)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
         bail!("it is longer than {limit} bytes, so it is refused");
     }

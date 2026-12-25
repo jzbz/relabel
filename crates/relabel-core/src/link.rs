@@ -924,7 +924,13 @@ impl Actor {
             return None;
         }
         let head = live.identity.printhead_px();
-        if head == 0 || printable(&live.identity).is_err() || page.cols > head {
+        if head == 0
+            || printable(&live.identity).is_err()
+            || page.rows == 0
+            || page.cols == 0
+            || page.frames.is_empty()
+            || page.cols > head
+        {
             self.say(refuse(PrintRefusal::WrongHead));
             return None;
         }

@@ -88,6 +88,17 @@ fn hostile_headers_are_refused_without_allocating() {
             ArtworkError::TooMuchMemory,
         ),
         (
+            "progressive JPEG with stray 0x00 byte after APP0 still hits coefficient memory budget",
+            {
+                let mut b = progressive_jpeg_bomb(6000, 6000);
+                // Keep the 3-byte FF D8 FF JPEG magic intact via an empty APP0,
+                // then insert a stray 0x00 byte before SOF2.
+                b.splice(2..2, [0xFF, 0xE0, 0x00, 0x02, 0x00]);
+                b
+            },
+            ArtworkError::TooMuchMemory,
+        ),
+        (
             "JPEG claiming 65535 x 65535",
             jpeg_bomb(65_535, 65_535),
             ArtworkError::SideTooLong,

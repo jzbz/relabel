@@ -65,6 +65,8 @@ pub enum SaveError {
     ReadOnly,
     #[error("it is a link that points nowhere")]
     DanglingLink,
+    #[error("it is not a regular file")]
+    NotAFile,
     /// Serialised output exceeds [`MAX_LABEL_BYTES`], which `read_label` would
     /// refuse to load back; nothing was written.
     #[error("it is {} MB, far larger than any label", (.0 + 500_000) / 1_000_000)]
@@ -89,7 +91,7 @@ pub fn read_label(path: &Path) -> Result<Label, ReadError> {
         return Err(ReadError::TooLarge(len));
     }
     // Capped as it is read as well: a file can grow between the two calls.
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
     file.take(MAX_LABEL_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_LABEL_BYTES {
         return Err(ReadError::TooLarge(bytes.len() as u64));
@@ -134,10 +136,9 @@ fn open_nonblocking(path: &Path) -> io::Result<File> {
 /// Write a label to `path`, or nothing at all: a label that would not load back
 /// is refused before a byte is written.
 pub fn save(path: &Path, label: &Label) -> Result<(), SaveError> {
-    let text = label.to_json()?;
-    if text.len() as u64 > MAX_LABEL_BYTES {
-        return Err(SaveError::TooLarge(text.len() as u64));
-    }
+    let Some(text) = label.to_json_capped(MAX_LABEL_BYTES as usize)? else {
+        return Err(SaveError::TooLarge(MAX_LABEL_BYTES + 1));
+    };
     write_atomic(path, text.as_bytes())
 }
 
@@ -175,6 +176,9 @@ fn write_atomic_with_sync(
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
+    if existing.as_ref().is_some_and(|m| !m.is_file()) {
+        return Err(SaveError::NotAFile);
+    }
     if existing
         .as_ref()
         .is_some_and(|m| m.permissions().readonly())
@@ -184,14 +188,26 @@ fn write_atomic_with_sync(
     // The mode bits above say whether anyone may write the file, not whether this
     // operator may: in a folder shared with a group, a colleague's label left at
     // 0644 can be renamed over although no editor could have written it. Opening
-    // it for writing, without truncating, puts that question to the system. Only a
-    // regular file is opened, since opening a FIFO for writing waits for a reader;
-    // any other failure is left to the rename to report.
-    if existing.as_ref().is_some_and(fs::Metadata::is_file)
-        && let Err(e) = OpenOptions::new().write(true).open(&target)
-        && e.kind() == io::ErrorKind::PermissionDenied
-    {
-        return Err(SaveError::ReadOnly);
+    // it for writing, without truncating, puts that question to the system. On
+    // Unix `O_NONBLOCK | O_NOFOLLOW` prevents blocking or symlink redirection if
+    // the target is swapped between `followed` and the probe.
+    if existing.is_some() {
+        match open_write_probe(&target) {
+            Ok(probe) => {
+                if !probe.metadata()?.is_file() {
+                    return Err(SaveError::NotAFile);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(SaveError::ReadOnly);
+            }
+            Err(e) => {
+                if fs::symlink_metadata(&target).is_ok_and(|m| !m.is_file()) {
+                    return Err(SaveError::NotAFile);
+                }
+                let _ = e;
+            }
+        }
     }
     let path = staging_name(&target);
     let file = open_staging(&path, existing.is_some())?;
@@ -218,6 +234,35 @@ fn write_atomic_with_sync(
     fs::rename(&staged.path, &target)?;
     staged.keep();
     Ok(())
+}
+
+/// Open an existing target for a write-permission probe without truncating,
+/// blocking on a swapped FIFO, or following a swapped symlink.
+fn open_write_probe(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK (0o4000) | O_NOFOLLOW (0o400000).
+        opts.custom_flags(0o4000 | 0o400000);
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK (0o4000) | O_NOFOLLOW (0o100000 on ARM/AArch64).
+        opts.custom_flags(0o4000 | 0o100000);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK (0x0004) | O_NOFOLLOW (0x0100).
+        opts.custom_flags(0x0004 | 0x0100);
+    }
+    opts.open(path)
 }
 
 fn open_staging(path: &Path, private: bool) -> io::Result<File> {

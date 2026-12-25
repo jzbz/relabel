@@ -137,22 +137,30 @@ pub async fn handshake_with(
     on_step(HandshakeStep::Connect);
     match session.request(payload::connect(), t.default).await {
         Ok(f) => match ConnectResult::parse(&f.data) {
-            Ok(r) => match r.protocol_version() {
-                Some(v) => id.protocol = v,
-                // `ConnectedV3` means "level 2 or better", and **2 is the
-                // baseline**, not 3. The status query below may raise it.
-                //
-                // The distinction is not academic. A D110 answers that query
-                // with a payload too short to carry a version, so the upgrade
-                // never happens and whatever is assumed here is what the job
-                // engine uses - and 2 against 3 is the difference between the
-                // two-byte and the one-byte `PrintStart`.
-                None => {
-                    id.protocol = 2;
-                    id.protocol_assumed = true;
-                }
-            },
-            Err(_) => id.missing.push("connect result"),
+            Ok(ConnectResult::Connected) => id.protocol = 0,
+            Ok(ConnectResult::ConnectedNew) => id.protocol = 1,
+            // `ConnectedV3` means "level 2 or better", and **2 is the
+            // baseline**, not 3. The status query below may raise it.
+            //
+            // The distinction is not academic. A D110 answers that query
+            // with a payload too short to carry a version, so the upgrade
+            // never happens and whatever is assumed here is what the job
+            // engine uses - and 2 against 3 is the difference between the
+            // two-byte and the one-byte `PrintStart`.
+            Ok(ConnectResult::ConnectedV3) => {
+                id.protocol = 2;
+                id.protocol_assumed = true;
+            }
+            Ok(
+                ConnectResult::Disconnect
+                | ConnectResult::FirmwareErrors
+                | ConnectResult::Unknown(_),
+            )
+            | Err(_) => {
+                id.protocol = 0;
+                id.protocol_assumed = true;
+                id.missing.push("connect result");
+            }
         },
         Err(e) if link_gone(&e) => return Err(e),
         Err(_) => {

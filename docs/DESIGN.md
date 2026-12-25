@@ -361,7 +361,7 @@ A first-party reading contradicts that review: the vendor SDK carries separate f
 
 ### 2.3 Unknown-model defaults
 
-1. Read `protocolVersion`. **≥ 5 → D110M_V4 sequence; otherwise → B1 sequence.** This is the field-tested fallback, and B1 is the single best default — it is what people are told to try first and it works on D101, D11_H, B3S, M2, N1 and B1_PRO.
+1. Read `protocolVersion`. Follow the generic protocol ladder in `relabel-proto::task::select_flow`: **0 → Base, 1 → Mid, 2 → High, 3 → V4, 4+ → V5** (model-specific families such as D11/D110/D101 and B1 cap below that ladder).
 2. `printhead_px = 0`, which forces total counting mode. **Do not guess a width.** Cap the image and warn.
 3. dpi 203, `printDirection: Top`, density 3 clamped to 1..5, `LabelType::WithGaps`, no RFID, no calibration, no test page, single colour.
 4. **Clamp density to the model's own range.** A hard-coded 1–5 slider is wrong for a large minority: the Daozhen block is 6–15, T2S is 1–20, the 300 dpi B32/Z401/A63/T8S line is 1–15, the 96-px D11 family is 1–3, ET10 is fixed at 3.

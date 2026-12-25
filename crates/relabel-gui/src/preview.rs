@@ -64,12 +64,14 @@ impl Pane {
                 Ok(plane) => plane,
                 Err(e) => {
                     self.plane = None;
+                    self.stamp = None;
                     return Err(NoDots::Refused(e.to_string()));
                 }
             };
             let (dots_x, dots_y) = doc.canvas_dots();
             if i32::from(plane.width()) != dots_x || i32::from(plane.height()) != dots_y {
                 self.plane = None;
+                self.stamp = None;
                 return Err(NoDots::Disagrees {
                     plane: (plane.width(), plane.height()),
                     canvas: (dots_x, dots_y),
@@ -78,7 +80,10 @@ impl Pane {
             self.plane = Some((rev, plane));
         }
         let plane = &self.plane.as_ref().expect("cached above").1;
-        let extent = Extent::for_plane(plane, scale).ok_or(NoDots::TooLarge)?;
+        let Some(extent) = Extent::for_plane(plane, scale) else {
+            self.stamp = None;
+            return Err(NoDots::TooLarge);
+        };
         let stamp = plane_stamp(plane, scale);
         if self.stamp == Some(stamp) {
             return Ok(None);
@@ -342,6 +347,24 @@ mod tests {
 
         pane.invalidate();
         assert!(pane.plane.is_none());
+        assert!(pane.draw(&doc, 2).unwrap().is_some());
+    }
+
+    #[test]
+    fn pane_draw_clears_stamp_on_too_large_so_zooming_back_repaints() {
+        use relabel_proto::PrintDirection;
+        use relabel_render::document::Label;
+        use relabel_render::target::Dpmm;
+
+        let label = Label::new(320, 96, Dpmm::DPI_203);
+        let doc = Doc::open(label, PrintDirection::Left).unwrap();
+        let mut pane = Pane::default();
+
+        assert!(pane.draw(&doc, 2).unwrap().is_some());
+        // Zoom so huge that expanded RGB8 exceeds preview::MAX_BYTES.
+        assert_eq!(pane.draw(&doc, 2_000).err(), Some(NoDots::TooLarge));
+        // Zooming back to 2 must repaint (`Some`), not return `None` while the
+        // host image was cleared by the error path.
         assert!(pane.draw(&doc, 2).unwrap().is_some());
     }
 }

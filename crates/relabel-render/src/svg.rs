@@ -54,6 +54,11 @@ const MAX_CLIPS: usize = 64;
 /// tiny-skia's own cap for one path (`dash.rs`, `MAX_DASH_COUNT`), here for
 /// the whole drawing.
 const MAX_DASHES: f64 = 1_000_000.0;
+/// Cap on effective transform scale for dashed curved paths before resvg hands
+/// them to tiny-skia's `ContourMeasureIter` (whose curve-flattening tolerance
+/// scales inversely with transform scale and runs before `MAX_DASH_COUNT`).
+const MAX_DASH_CURVE_SCALE: f32 = 1_024.0;
+const MAX_SVG_ERR_CHARS: usize = 200;
 const REFUSED: [&str; 6] = [
     "foreignObject",
     "filter",
@@ -62,6 +67,48 @@ const REFUSED: [&str; 6] = [
     "pattern",
     "text",
 ];
+
+fn sanitize_svg_error(s: &str) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut prev_space = true;
+    let mut truncated = false;
+    for c in s.chars() {
+        if matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{E0000}'..='\u{E007F}'
+        ) {
+            continue;
+        }
+        if c.is_control() || c.is_whitespace() {
+            if !prev_space && count < MAX_SVG_ERR_CHARS {
+                out.push(' ');
+                count += 1;
+                prev_space = true;
+            }
+            continue;
+        }
+        if count >= MAX_SVG_ERR_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(c);
+        count += 1;
+        prev_space = false;
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
 
 pub(crate) struct Rendered {
     pub art: Artwork,
@@ -96,7 +143,7 @@ pub(crate) fn rasterise(
             ..Default::default()
         },
     )
-    .map_err(|e| refuse(SvgRefusal::Xml(e.to_string())))?;
+    .map_err(|e| refuse(SvgRefusal::Xml(sanitize_svg_error(&e.to_string()))))?;
     check_xml_depth(&doc)?;
     // By local name, so a prefixed element is caught too.
     let mut found: Vec<&str> = doc
@@ -120,6 +167,7 @@ pub(crate) fn rasterise(
             .collect();
         return Err(refuse(SvgRefusal::Elements(names.join(", "))));
     }
+    check_href_cycles(&doc)?;
     let clips = doc
         .descendants()
         .filter(|n| n.is_element() && matches!(n.tag_name().name(), "clipPath" | "mask"))
@@ -135,8 +183,8 @@ pub(crate) fn rasterise(
     }
 
     let tree = usvg::Tree::from_xmltree(&doc, &options(dpmm))
-        .map_err(|e| refuse(SvgRefusal::Parse(e.to_string())))?;
-    if !tree.filters().is_empty() {
+        .map_err(|e| refuse(SvgRefusal::Parse(sanitize_svg_error(&e.to_string()))))?;
+    if !tree.filters().is_empty() || has_nested_filter(tree.root(), 0) {
         return Err(refuse(SvgRefusal::Filters));
     }
     let (mut groups, mut deepest) = (0, 0);
@@ -146,14 +194,6 @@ pub(crate) fn rasterise(
     }
     if deepest > MAX_ISOLATION_DEPTH {
         return Err(refuse(SvgRefusal::TooDeep(deepest)));
-    }
-    let mut dashes = 0.0;
-    count_dashes(tree.root(), &mut dashes);
-    // A NaN is refused too.
-    if dashes.is_nan() || dashes > MAX_DASHES {
-        return Err(refuse(SvgRefusal::TooManyDashes(
-            dashes.min(u64::MAX as f64) as u64,
-        )));
     }
 
     let size = tree.size();
@@ -191,8 +231,6 @@ pub(crate) fn rasterise(
             h: raster.1,
         }));
     }
-    let mut pm = Pixmap::new(raster.0, raster.1).ok_or(ArtworkError::EmptyFrame)?;
-    pm.fill(Color::WHITE);
     // Scale and translate only, never rotate: a turned element is turned by
     // index when it is drawn.
     let t = Transform::from_row(
@@ -203,6 +241,16 @@ pub(crate) fn rasterise(
         shift.0 as f32,
         shift.1 as f32,
     );
+    let mut dashes = 0.0;
+    count_dashes(tree.root(), t, 0, &mut dashes);
+    // A NaN or extreme-scale curved dash is refused too.
+    if dashes.is_nan() || dashes > MAX_DASHES {
+        return Err(refuse(SvgRefusal::TooManyDashes(
+            dashes.min(u64::MAX as f64) as u64,
+        )));
+    }
+    let mut pm = Pixmap::new(raster.0, raster.1).ok_or(ArtworkError::EmptyFrame)?;
+    pm.fill(Color::WHITE);
     resvg::render(&tree, t, &mut pm.as_mut());
 
     // Rendered onto opaque white, every pixel stays opaque, so the
@@ -271,15 +319,84 @@ fn check_xml_depth(doc: &usvg::roxmltree::Document<'_>) -> Result<(), ArtworkErr
     Ok(())
 }
 
+/// Reject cyclic `href` / `xlink:href` chains on gradients (`g1 -> g2 -> g3 -> g2`
+/// lollipop cycles spin `usvg::HrefIter` forever because it checks only `curr`
+/// and `origin`).
+fn check_href_cycles(doc: &usvg::roxmltree::Document<'_>) -> Result<(), ArtworkError> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut by_id: HashMap<&str, Vec<usvg::roxmltree::Node<'_, '_>>> = HashMap::new();
+    let mut gradients = Vec::new();
+    for n in doc.descendants().filter(|n| n.is_element()) {
+        if let Some(id) = n.attribute("id")
+            && !id.is_empty()
+        {
+            by_id.entry(id).or_default().push(n);
+        }
+        if matches!(n.tag_name().name(), "linearGradient" | "radialGradient") {
+            gradients.push(n);
+        }
+    }
+    if gradients.is_empty() {
+        return Ok(());
+    }
+    let mut safe: HashSet<usvg::roxmltree::NodeId> = HashSet::new();
+    for start in gradients {
+        if safe.contains(&start.id()) {
+            continue;
+        }
+        // Iterative DFS tracking active path for cycle detection.
+        let mut on_path: HashSet<usvg::roxmltree::NodeId> = HashSet::new();
+        let mut stack: Vec<(usvg::roxmltree::Node<'_, '_>, bool)> = vec![(start, false)];
+        while let Some((node, leaving)) = stack.pop() {
+            if leaving {
+                on_path.remove(&node.id());
+                safe.insert(node.id());
+                continue;
+            }
+            if safe.contains(&node.id()) {
+                continue;
+            }
+            if !on_path.insert(node.id()) {
+                return Err(refuse(SvgRefusal::Xml(
+                    "circular gradient href reference".into(),
+                )));
+            }
+            stack.push((node, true));
+            for attr in node.attributes() {
+                if attr.name() == "href"
+                    && let Some(id) = attr.value().trim().strip_prefix('#')
+                    && let Some(targets) = by_id.get(id)
+                {
+                    for &target in targets {
+                        if on_path.contains(&target.id()) {
+                            return Err(refuse(SvgRefusal::Xml(
+                                "circular gradient href reference".into(),
+                            )));
+                        }
+                        if !safe.contains(&target.id()) {
+                            stack.push((target, false));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Bound expanded `<mask>` / `<clipPath>` / `<use>` reference traversal before
 /// handing `doc` to `usvg::Tree::from_xmltree`, whose post-processing walks
-/// `subroots` and `<use>` graphs without memoising shared DAG targets.
+/// `subroots` and `<use>` graphs without memoising shared DAG targets and only
+/// breaks 1- and 2-hop clip/mask cycles.
 fn check_clip_mask_dag(doc: &usvg::roxmltree::Document<'_>) -> Result<(), ArtworkError> {
     use std::collections::HashMap;
     // Allow headroom above MAX_ISOLATED for empty groups usvg will prune while
     // cutting off exponential shared-mask/clip/<use> DAGs before usvg traverses them.
     const MAX_CLIP_VISITS: usize = MAX_ISOLATED * 4;
     const MAX_TOTAL_VISITS: usize = 4_096;
+    const MAX_CSS_BLOCKS: usize = 4_096;
+    const MAX_CSS_RULES: usize = 2_048;
 
     // Track every element carrying each `id` (covering both last-wins, which
     // usvg's `doc.links` uses, and first-wins) so an earlier decoy element with
@@ -293,23 +410,119 @@ fn check_clip_mask_dag(doc: &usvg::roxmltree::Document<'_>) -> Result<(), Artwor
         }
     }
 
-    fn extract_url_ids<'a>(mut s: &'a str, out: &mut Vec<&'a str>) {
-        while let Some(pos) = s
-            .as_bytes()
-            .windows(4)
-            .position(|w| w.eq_ignore_ascii_case(b"url("))
-        {
-            s = &s[pos + 4..];
-            let Some(end) = s.find(')') else {
-                break;
-            };
-            let inner = s[..end].trim().trim_matches(|c| c == '\'' || c == '"');
-            if let Some(id) = inner.strip_prefix('#')
-                && !id.is_empty()
-            {
-                out.push(id);
+    fn is_css_ws(b: u8) -> bool {
+        matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'\x0C')
+    }
+
+    fn trim_css_ws(s: &str) -> &str {
+        s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n' | '\x0C'))
+    }
+
+    fn contains_inherit_token(s: &str) -> bool {
+        let bytes = s.as_bytes();
+        let needle = b"inherit";
+        if bytes.len() < needle.len() {
+            return false;
+        }
+        for i in 0..=bytes.len() - needle.len() {
+            if bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+                let left_ok = i == 0
+                    || !(bytes[i - 1].is_ascii_alphanumeric()
+                        || bytes[i - 1] == b'-'
+                        || bytes[i - 1] == b'_');
+                let right = i + needle.len();
+                let right_ok = right == bytes.len()
+                    || !(bytes[right].is_ascii_alphanumeric()
+                        || bytes[right] == b'-'
+                        || bytes[right] == b'_');
+                if left_ok && right_ok {
+                    return true;
+                }
             }
-            s = &s[end + 1..];
+        }
+        false
+    }
+
+    /// Extract `#id` targets from CSS/SVG `url(...)` functions while skipping
+    /// surrounding string literals and honouring quoted arguments containing `)`
+    /// or inner whitespace (matching `svgtypes::FuncIRI`).
+    fn extract_url_ids<'a>(s: &'a str, out: &mut Vec<&'a str>) {
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\'' || b == b'"' {
+                let quote = b;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 4 <= bytes.len() && bytes[i..i + 4].eq_ignore_ascii_case(b"url(") {
+                i += 4;
+                while i < bytes.len() && is_css_ws(bytes[i]) {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    break;
+                }
+                let raw = if bytes[i] == b'\'' || bytes[i] == b'"' {
+                    let quote = bytes[i];
+                    i += 1;
+                    let start = i;
+                    let mut end = None;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == quote {
+                            end = Some(i);
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    let Some(q_end) = end else {
+                        break;
+                    };
+                    // Advance to closing ')'.
+                    while i < bytes.len() && bytes[i] != b')' {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                    trim_css_ws(&s[start..q_end])
+                } else {
+                    let start = i;
+                    while i < bytes.len() && bytes[i] != b')' {
+                        i += 1;
+                    }
+                    if i >= bytes.len() {
+                        break;
+                    }
+                    let end = i;
+                    i += 1;
+                    trim_css_ws(&s[start..end])
+                };
+                if let Some(id) = raw.strip_prefix('#')
+                    && !id.is_empty()
+                {
+                    out.push(id);
+                }
+                continue;
+            }
+            i += 1;
         }
     }
 
@@ -322,26 +535,42 @@ fn check_clip_mask_dag(doc: &usvg::roxmltree::Document<'_>) -> Result<(), Artwor
     impl SimpleSelector {
         fn parse_rightmost(selector: &str) -> SimpleSelector {
             // Take the rightmost compound selector after the last combinator
-            // outside `[...]` and `(...)`.
+            // outside `[...]`, `(...)`, and string literals.
             let bytes = selector.as_bytes();
             let mut bracket = 0usize;
             let mut paren = 0usize;
+            let mut quote: Option<u8> = None;
             let mut split = 0usize;
-            for (i, &b) in bytes.iter().enumerate() {
+            let mut idx = 0;
+            while idx < bytes.len() {
+                let b = bytes[idx];
+                if let Some(q) = quote {
+                    if b == b'\\' && idx + 1 < bytes.len() {
+                        idx += 2;
+                        continue;
+                    }
+                    if b == q {
+                        quote = None;
+                    }
+                    idx += 1;
+                    continue;
+                }
                 match b {
+                    b'\'' | b'"' => quote = Some(b),
                     b'[' => bracket += 1,
                     b']' => bracket = bracket.saturating_sub(1),
                     b'(' => paren += 1,
                     b')' => paren = paren.saturating_sub(1),
-                    b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'+' | b'~'
+                    b' ' | b'\t' | b'\r' | b'\n' | b'\x0C' | b'>' | b'+' | b'~'
                         if bracket == 0 && paren == 0 =>
                     {
-                        split = i + 1;
+                        split = idx + 1;
                     }
                     _ => {}
                 }
+                idx += 1;
             }
-            let compound = selector[split..].trim();
+            let compound = trim_css_ws(&selector[split..]);
             let mut tag = None;
             let mut id = None;
             let mut classes = Vec::new();
@@ -386,22 +615,47 @@ fn check_clip_mask_dag(doc: &usvg::roxmltree::Document<'_>) -> Result<(), Artwor
                     }
                     b'[' => {
                         i += 1;
-                        while i < cb.len() && cb[i] != b']' {
-                            i += 1;
-                        }
-                        if i < cb.len() {
+                        let mut q: Option<u8> = None;
+                        while i < cb.len() {
+                            let b = cb[i];
+                            if let Some(qc) = q {
+                                if b == b'\\' && i + 1 < cb.len() {
+                                    i += 2;
+                                    continue;
+                                }
+                                if b == qc {
+                                    q = None;
+                                }
+                            } else if b == b'\'' || b == b'"' {
+                                q = Some(b);
+                            } else if b == b']' {
+                                i += 1;
+                                break;
+                            }
                             i += 1;
                         }
                     }
                     b':' => {
                         i += 1;
                         let mut p = 0usize;
+                        let mut q: Option<u8> = None;
                         while i < cb.len() {
-                            if cb[i] == b'(' {
+                            let b = cb[i];
+                            if let Some(qc) = q {
+                                if b == b'\\' && i + 1 < cb.len() {
+                                    i += 2;
+                                    continue;
+                                }
+                                if b == qc {
+                                    q = None;
+                                }
+                            } else if b == b'\'' || b == b'"' {
+                                q = Some(b);
+                            } else if b == b'(' {
                                 p += 1;
-                            } else if cb[i] == b')' {
+                            } else if b == b')' {
                                 p = p.saturating_sub(1);
-                            } else if p == 0 && matches!(cb[i], b'#' | b'.' | b'[' | b':') {
+                            } else if p == 0 && matches!(b, b'#' | b'.' | b'[' | b':') {
                                 break;
                             }
                             i += 1;
@@ -429,7 +683,10 @@ fn check_clip_mask_dag(doc: &usvg::roxmltree::Document<'_>) -> Result<(), Artwor
                     return false;
                 };
                 for cls in &self.classes {
-                    if !attr.split_whitespace().any(|c| c == cls) {
+                    if !attr
+                        .split([' ', '\t', '\r', '\n', '\x0C'])
+                        .any(|c| c == cls)
+                    {
                         return false;
                     }
                 }
@@ -441,36 +698,148 @@ fn check_clip_mask_dag(doc: &usvg::roxmltree::Document<'_>) -> Result<(), Artwor
     struct CssRule {
         selectors: Vec<SimpleSelector>,
         refs: Vec<String>,
+        inherits: bool,
     }
 
     fn strip_css_comments(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
-        let mut rest = s;
-        while let Some(start) = rest.find("/*") {
-            out.push_str(&rest[..start]);
-            rest = &rest[start + 2..];
-            match rest.find("*/") {
-                Some(end) => rest = &rest[end + 2..],
-                None => return out,
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    out.push_str(&s[i..i + 2]);
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                let ch = s[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
             }
+            if b == b'\'' || b == b'"' {
+                quote = Some(b);
+                out.push(b as char);
+                i += 1;
+                continue;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                if i + 1 < bytes.len() {
+                    i += 2;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
         }
-        out.push_str(rest);
         out
     }
 
-    fn parse_css_rules(css: &str, out: &mut Vec<CssRule>) {
-        // Iteratively parse `{ ... }` blocks; unwrap `@`-rules (e.g. `@media`)
-        // to inspect nested rules without recursion.
+    fn find_unquoted(s: &str, target: u8) -> Option<usize> {
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'\'' || b == b'"' {
+                quote = Some(b);
+            } else if b == target {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn split_selectors(prelude: &str) -> Vec<SimpleSelector> {
+        let bytes = prelude.as_bytes();
+        let mut out = Vec::new();
+        let mut start = 0;
+        let mut quote: Option<u8> = None;
+        let mut bracket = 0usize;
+        let mut paren = 0usize;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            } else {
+                match b {
+                    b'\'' | b'"' => quote = Some(b),
+                    b'[' => bracket += 1,
+                    b']' => bracket = bracket.saturating_sub(1),
+                    b'(' => paren += 1,
+                    b')' => paren = paren.saturating_sub(1),
+                    b',' if bracket == 0 && paren == 0 => {
+                        out.push(SimpleSelector::parse_rightmost(&prelude[start..i]));
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        out.push(SimpleSelector::parse_rightmost(&prelude[start..]));
+        out
+    }
+
+    fn parse_css_rules(css: &str, out: &mut Vec<CssRule>) -> Result<(), ArtworkError> {
+        // Iteratively parse `{ ... }` blocks while respecting CSS string
+        // literals; bound total blocks and rules to prevent quadratic DoS.
         let mut queue = vec![css];
+        let mut blocks_seen = 0usize;
         while let Some(mut s) = queue.pop() {
-            while let Some(open) = s.find('{') {
-                let prelude = s[..open].trim();
+            while let Some(open) = find_unquoted(s, b'{') {
+                blocks_seen += 1;
+                if blocks_seen > MAX_CSS_BLOCKS {
+                    return Err(refuse(SvgRefusal::TooManyGroups(MAX_ISOLATED + 1)));
+                }
+                let prelude = trim_css_ws(&s[..open]);
                 let after = &s[open + 1..];
-                // Find matching `}`.
+                let bytes = after.as_bytes();
                 let mut depth = 1usize;
+                let mut quote: Option<u8> = None;
                 let mut close = None;
-                for (i, b) in after.bytes().enumerate() {
-                    if b == b'{' {
+                let mut i = 0;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if let Some(q) = quote {
+                        if b == b'\\' && i + 1 < bytes.len() {
+                            i += 2;
+                            continue;
+                        }
+                        if b == q {
+                            quote = None;
+                        }
+                    } else if b == b'\'' || b == b'"' {
+                        quote = Some(b);
+                    } else if b == b'{' {
                         depth += 1;
                     } else if b == b'}' {
                         depth -= 1;
@@ -479,13 +848,18 @@ fn check_clip_mask_dag(doc: &usvg::roxmltree::Document<'_>) -> Result<(), Artwor
                             break;
                         }
                     }
+                    i += 1;
                 }
                 let Some(end) = close else {
                     // Unclosed block: conservatively treat remaining `url(#...)`
                     // as universal.
                     let mut raw_refs = Vec::new();
                     extract_url_ids(after, &mut raw_refs);
-                    if !raw_refs.is_empty() {
+                    let inherits = contains_inherit_token(after);
+                    if !raw_refs.is_empty() || inherits {
+                        if out.len() >= MAX_CSS_RULES {
+                            return Err(refuse(SvgRefusal::TooManyGroups(MAX_ISOLATED + 1)));
+                        }
                         out.push(CssRule {
                             selectors: vec![SimpleSelector {
                                 tag: None,
@@ -493,6 +867,7 @@ fn check_clip_mask_dag(doc: &usvg::roxmltree::Document<'_>) -> Result<(), Artwor
                                 classes: Vec::new(),
                             }],
                             refs: raw_refs.into_iter().map(str::to_string).collect(),
+                            inherits,
                         });
                     }
                     break;
@@ -505,19 +880,21 @@ fn check_clip_mask_dag(doc: &usvg::roxmltree::Document<'_>) -> Result<(), Artwor
                 }
                 let mut raw_refs = Vec::new();
                 extract_url_ids(body, &mut raw_refs);
-                if raw_refs.is_empty() {
+                let inherits = contains_inherit_token(body);
+                if raw_refs.is_empty() && !inherits {
                     continue;
                 }
-                let selectors: Vec<SimpleSelector> = prelude
-                    .split(',')
-                    .map(SimpleSelector::parse_rightmost)
-                    .collect();
+                if out.len() >= MAX_CSS_RULES {
+                    return Err(refuse(SvgRefusal::TooManyGroups(MAX_ISOLATED + 1)));
+                }
                 out.push(CssRule {
-                    selectors,
+                    selectors: split_selectors(prelude),
                     refs: raw_refs.into_iter().map(str::to_string).collect(),
+                    inherits,
                 });
             }
         }
+        Ok(())
     }
 
     let mut css_rules: Vec<CssRule> = Vec::new();
@@ -533,30 +910,78 @@ fn check_clip_mask_dag(doc: &usvg::roxmltree::Document<'_>) -> Result<(), Artwor
         }
         if !text.is_empty() {
             let cleaned = strip_css_comments(&text);
-            parse_css_rules(&cleaned, &mut css_rules);
+            parse_css_rules(&cleaned, &mut css_rules)?;
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn walk<'a, 'd>(
-        node: usvg::roxmltree::Node<'a, 'd>,
-        targets: &HashMap<&'a str, Vec<usvg::roxmltree::Node<'a, 'd>>>,
-        css_rules: &[CssRule],
-        stack: &mut Vec<usvg::roxmltree::NodeId>,
-        clip_visits: &mut usize,
-        total_visits: &mut usize,
-    ) -> Result<(), ArtworkError> {
-        let mut refs: Vec<&str> = Vec::new();
+    fn collect_direct_refs<'a>(
+        node: usvg::roxmltree::Node<'a, '_>,
+        css_rules: &'a [CssRule],
+        out: &mut Vec<&'a str>,
+    ) -> bool {
+        let mut inherits = false;
         for attr in ["mask", "clip-path", "style"] {
             if let Some(v) = node.attribute(attr) {
-                extract_url_ids(v, &mut refs);
+                extract_url_ids(v, out);
+                if contains_inherit_token(v) {
+                    inherits = true;
+                }
             }
         }
         for rule in css_rules {
             if rule.selectors.iter().any(|sel| sel.matches(node)) {
                 for r in &rule.refs {
-                    refs.push(r.as_str());
+                    out.push(r.as_str());
                 }
+                if rule.inherits {
+                    inherits = true;
+                }
+            }
+        }
+        inherits
+    }
+
+    enum Step<'a, 'd> {
+        Visit(usvg::roxmltree::Node<'a, 'd>, usize),
+        PopRef,
+    }
+
+    // Iterative traversal with an explicit heap stack so neither deep DOM
+    // nesting nor clip/mask/<use> indirection can overflow the thread stack.
+    let mut ref_stack: Vec<usvg::roxmltree::NodeId> = Vec::new();
+    let mut work: Vec<Step<'_, '_>> = vec![Step::Visit(doc.root_element(), 0)];
+    let mut clip_visits = 0usize;
+    let mut total_visits = 0usize;
+
+    while let Some(step) = work.pop() {
+        let (node, depth) = match step {
+            Step::PopRef => {
+                ref_stack.pop();
+                continue;
+            }
+            Step::Visit(n, d) => (n, d),
+        };
+        if depth > MAX_XML_DEPTH {
+            return Err(refuse(SvgRefusal::TooDeep(depth)));
+        }
+
+        let mut refs: Vec<&str> = Vec::new();
+        let mut inherits = collect_direct_refs(node, &css_rules, &mut refs);
+        // Resolve `clip-path="inherit"` / `mask="inherit"` up the ancestor chain
+        // so inherited clip/mask links cannot hide 3-hop cycles or DAGs.
+        if inherits {
+            let mut cur = node.parent_element();
+            let mut steps = 0usize;
+            while let Some(anc) = cur {
+                steps += 1;
+                if steps > MAX_XML_DEPTH {
+                    return Err(refuse(SvgRefusal::TooDeep(steps)));
+                }
+                inherits = collect_direct_refs(anc, &css_rules, &mut refs);
+                if !inherits {
+                    break;
+                }
+                cur = anc.parent_element();
             }
         }
         if node.tag_name().name() == "use" {
@@ -569,57 +994,106 @@ fn check_clip_mask_dag(doc: &usvg::roxmltree::Document<'_>) -> Result<(), Artwor
                 }
             }
         }
-        for id in refs {
+
+        // Push DOM children first (LIFO) so referenced targets are visited before
+        // moving on, matching depth-first order.
+        let children: Vec<_> = node
+            .children()
+            .filter(|c| {
+                c.is_element()
+                    && !matches!(
+                        c.tag_name().name(),
+                        "defs" | "clipPath" | "mask" | "style" | "symbol"
+                    )
+            })
+            .collect();
+        for child in children.into_iter().rev() {
+            work.push(Step::Visit(child, depth + 1));
+        }
+
+        for id in refs.into_iter().rev() {
             let Some(nodes) = targets.get(id) else {
                 continue;
             };
-            for &target in nodes {
-                if stack.contains(&target.id()) {
-                    continue;
+            for &target in nodes.iter().rev() {
+                // Any clip/mask/<use> cycle (including 3-hop cycles that usvg's
+                // 2-hop fix_recursive_links does not break) is refused upfront.
+                if ref_stack.contains(&target.id()) {
+                    return Err(refuse(SvgRefusal::TooManyGroups(MAX_ISOLATED + 1)));
                 }
-                *total_visits += 1;
-                if *total_visits > MAX_TOTAL_VISITS || stack.len() >= MAX_XML_DEPTH {
+                total_visits += 1;
+                if total_visits > MAX_TOTAL_VISITS || ref_stack.len() >= MAX_XML_DEPTH {
                     return Err(refuse(SvgRefusal::TooManyGroups(MAX_ISOLATED + 1)));
                 }
                 if matches!(target.tag_name().name(), "clipPath" | "mask") {
-                    *clip_visits += 1;
-                    if *clip_visits > MAX_CLIP_VISITS {
+                    clip_visits += 1;
+                    if clip_visits > MAX_CLIP_VISITS {
                         return Err(refuse(SvgRefusal::TooManyGroups(MAX_ISOLATED + 1)));
                     }
                 }
-                stack.push(target.id());
-                walk(target, targets, css_rules, stack, clip_visits, total_visits)?;
-                stack.pop();
+                work.push(Step::PopRef);
+                ref_stack.push(target.id());
+                work.push(Step::Visit(target, depth + 1));
             }
         }
-        for child in node.children().filter(|c| c.is_element()) {
-            if matches!(
-                child.tag_name().name(),
-                "defs" | "clipPath" | "mask" | "style" | "symbol"
-            ) {
-                continue;
-            }
-            walk(child, targets, css_rules, stack, clip_visits, total_visits)?;
-        }
-        Ok(())
     }
+    Ok(())
+}
 
-    let mut stack = Vec::new();
-    let mut clip_visits = 0usize;
-    let mut total_visits = 0usize;
-    walk(
-        doc.root_element(),
-        &targets,
-        &css_rules,
-        &mut stack,
-        &mut clip_visits,
-        &mut total_visits,
-    )
+/// Visit every clip-path and mask subroot attached to `g`, following arbitrarily
+/// deep `clip_path()` / `mask()` chains rather than stopping at depth 2 as
+/// `usvg::Group::subroots` does.
+fn visit_group_subroots(g: &usvg::Group, mut f: impl FnMut(&usvg::Group, usize, Transform)) {
+    let mut clip = g.clip_path();
+    let mut step = 0usize;
+    while let Some(c) = clip {
+        f(c.root(), step, c.transform());
+        clip = c.clip_path();
+        step += 1;
+        if step > MAX_ISOLATION_DEPTH + 2 {
+            break;
+        }
+    }
+    let mut mask = g.mask();
+    let mut step = 0usize;
+    while let Some(m) = mask {
+        f(m.root(), step, Transform::identity());
+        mask = m.mask();
+        step += 1;
+        if step > MAX_ISOLATION_DEPTH + 2 {
+            break;
+        }
+    }
+}
+
+fn has_nested_filter(g: &usvg::Group, depth: usize) -> bool {
+    if !g.filters().is_empty() {
+        return true;
+    }
+    if depth > MAX_ISOLATION_DEPTH + 2 {
+        return false;
+    }
+    for child in g.children() {
+        if let usvg::Node::Group(cg) = child {
+            if has_nested_filter(cg, depth + 1) {
+                return true;
+            }
+            let mut found = false;
+            visit_group_subroots(cg, |sg, step, _| {
+                if !found && has_nested_filter(sg, depth + 1 + step) {
+                    found = true;
+                }
+            });
+            if found {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Count the groups resvg must draw into a layer of their own, and how deeply
-/// they nest, including those inside clip paths and masks. Stops as soon as
-/// either cap is exceeded so shared mask/clip DAGs cannot blow up traversal.
+/// they nest, including those inside clip paths and masks at any chain depth.
 fn isolation(g: &usvg::Group, depth: usize, count: &mut usize, deepest: &mut usize) {
     if *count > MAX_ISOLATED || *deepest > MAX_ISOLATION_DEPTH {
         return;
@@ -638,37 +1112,66 @@ fn isolation(g: &usvg::Group, depth: usize, count: &mut usize, deepest: &mut usi
         if *count > MAX_ISOLATED || *deepest > MAX_ISOLATION_DEPTH {
             return;
         }
-        let child_depth = match child {
-            usvg::Node::Group(cg) => {
-                isolation(cg, depth, count, deepest);
-                depth + usize::from(cg.should_isolate())
+        if let usvg::Node::Group(cg) = child {
+            isolation(cg, depth, count, deepest);
+            let child_depth = depth + usize::from(cg.should_isolate());
+            if *count > MAX_ISOLATED || *deepest > MAX_ISOLATION_DEPTH {
+                return;
             }
-            _ => depth,
-        };
-        if *count > MAX_ISOLATED || *deepest > MAX_ISOLATION_DEPTH {
-            return;
+            visit_group_subroots(cg, |sg, step, _| {
+                if step > 0 {
+                    *count += 1;
+                    *deepest = (*deepest).max(child_depth + step);
+                }
+                isolation(sg, child_depth + step, count, deepest);
+            });
         }
-        child.subroots(|sg| isolation(sg, child_depth, count, deepest));
     }
 }
 
-/// Add up the dashes every dashed stroke will be cut into, as tiny-skia counts
-/// them: a path's length over its dash period, times the dashes in a period.
-/// Both are in the path's own units, so no transform changes the count. The
-/// length is each segment's control polygon, which is never shorter than the
-/// curve, so a count that passes here passes there.
-fn count_dashes(g: &usvg::Group, total: &mut f64) {
-    if total.is_nan() || *total > MAX_DASHES {
+fn transform_max_scale(t: Transform) -> f32 {
+    let s1 = t.sx.hypot(t.ky);
+    let s2 = t.kx.hypot(t.sy);
+    s1.max(s2)
+}
+
+fn path_has_curves(path: &usvg::tiny_skia_path::Path) -> bool {
+    use usvg::tiny_skia_path::PathSegment;
+    path.segments()
+        .any(|s| matches!(s, PathSegment::QuadTo(..) | PathSegment::CubicTo(..)))
+}
+
+/// Add up the dashes every dashed stroke will be cut into, and reject dashed
+/// curved paths under extreme transform scales that would cause tiny-skia's
+/// `ContourMeasureIter` to subdivide curves 2^20 times before `MAX_DASH_COUNT`.
+fn count_dashes(g: &usvg::Group, xf: Transform, depth: usize, total: &mut f64) {
+    if total.is_nan() || *total > MAX_DASHES || depth > MAX_ISOLATION_DEPTH + 4 {
         return;
     }
+    let xf = xf.pre_concat(g.transform());
     for child in g.children() {
         if total.is_nan() || *total > MAX_DASHES {
             return;
         }
         match child {
-            usvg::Node::Group(cg) => count_dashes(cg, total),
+            usvg::Node::Group(cg) => {
+                count_dashes(cg, xf, depth + 1, total);
+                if total.is_nan() || *total > MAX_DASHES {
+                    return;
+                }
+                visit_group_subroots(cg, |sg, _, sub_xf| {
+                    count_dashes(sg, xf.pre_concat(sub_xf), depth + 1, total);
+                });
+            }
             usvg::Node::Path(p) => {
                 if let Some(array) = p.stroke().and_then(|s| s.dasharray()) {
+                    if path_has_curves(p.data()) {
+                        let scale = transform_max_scale(xf);
+                        if !scale.is_finite() || scale > MAX_DASH_CURVE_SCALE {
+                            *total = MAX_DASHES + 1.0;
+                            return;
+                        }
+                    }
                     let period: f64 = array.iter().map(|&v| f64::from(v)).sum();
                     let per = (array.len() / 2) as f64;
                     *total += outline_length(p.data()) * per / period;
@@ -676,10 +1179,6 @@ fn count_dashes(g: &usvg::Group, total: &mut f64) {
             }
             _ => {}
         }
-        if total.is_nan() || *total > MAX_DASHES {
-            return;
-        }
-        child.subroots(|sg| count_dashes(sg, total));
     }
 }
 

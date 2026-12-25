@@ -108,15 +108,16 @@ struct State {
     received: Vec<Frame>,
     closed: bool,
     writes: usize,
+    raw_writes: Vec<Vec<u8>>,
     /// Every write from now on waits forever.
     hung: bool,
+    to_session: Option<mpsc::Sender<Vec<u8>>>,
 }
 
 /// Assertions and unsolicited injection, usable while the session runs.
 #[derive(Clone)]
 pub struct MockHandle {
     state: Arc<Mutex<State>>,
-    to_session: mpsc::Sender<Vec<u8>>,
 }
 
 impl MockHandle {
@@ -136,32 +137,46 @@ impl MockHandle {
         self.state.lock().unwrap().writes
     }
 
+    /// Raw byte buffers passed to each `Transport::write` call, in order.
+    pub fn raw_writes(&self) -> Vec<Vec<u8>> {
+        self.state.lock().unwrap().raw_writes.clone()
+    }
+
     pub fn is_closed(&self) -> bool {
         self.state.lock().unwrap().closed
     }
 
     /// Push a frame at the session that nothing asked for.
     pub fn inject(&self, frame: &Frame) {
-        if let Ok(bytes) = frame.encode() {
-            let _ = self.to_session.try_send(bytes);
+        if let Ok(bytes) = frame.encode()
+            && let Some(tx) = self.state.lock().unwrap().to_session.clone()
+        {
+            let _ = tx.try_send(bytes);
         }
     }
 
-    /// Drop the link mid-conversation.
+    /// Drop the link mid-conversation (subsequent writes fail with `Disconnected`).
     pub fn disconnect(&self) {
         self.state.lock().unwrap().closed = true;
     }
 
+    /// Close the inbound notification stream (EOF) as well as marking the
+    /// transport disconnected, simulating an OS disconnect ending the reader.
+    pub fn drop_reader(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.closed = true;
+        s.to_session = None;
+    }
+
     /// Make every later write wait forever, as a write to a device that went
-    /// away without the platform noticing might. The session's task then
-    /// waits with it, so a close queued behind that write never runs either.
+    /// away without the platform noticing might. `Session` bounds writes with
+    /// its write timeout and interrupts them immediately on `close()`.
     pub fn hang_writes(&self) {
         self.state.lock().unwrap().hung = true;
     }
 }
 
 pub struct MockTransport {
-    to_session: mpsc::Sender<Vec<u8>>,
     reader: Option<mpsc::Receiver<Vec<u8>>>,
     acc: Accumulator,
     responder: Responder,
@@ -174,13 +189,14 @@ pub struct MockTransport {
 impl MockTransport {
     pub fn new(responder: Responder) -> (MockTransport, MockHandle) {
         let (tx, rx) = mpsc::channel(super::READER_CHANNEL_CAPACITY);
-        let state = Arc::new(Mutex::new(State::default()));
+        let state = Arc::new(Mutex::new(State {
+            to_session: Some(tx),
+            ..State::default()
+        }));
         let handle = MockHandle {
             state: Arc::clone(&state),
-            to_session: tx.clone(),
         };
         let t = MockTransport {
-            to_session: tx,
             reader: Some(rx),
             acc: Accumulator::new(),
             responder,
@@ -218,6 +234,9 @@ impl MockTransport {
     }
 
     fn emit(&self, replies: &[Frame]) {
+        let Some(tx) = self.state.lock().unwrap().to_session.clone() else {
+            return;
+        };
         let mut bytes = Vec::new();
         for f in replies {
             match f.encode() {
@@ -230,18 +249,18 @@ impl MockTransport {
         }
         match self.fragmentation {
             Fragmentation::Coalesced => {
-                let _ = self.to_session.try_send(bytes);
+                let _ = tx.try_send(bytes);
             }
             Fragmentation::Whole => {
                 for f in replies {
                     if let Ok(b) = f.encode() {
-                        let _ = self.to_session.try_send(b);
+                        let _ = tx.try_send(b);
                     }
                 }
             }
             Fragmentation::Chunks(n) => {
                 for chunk in bytes.chunks(n.max(1)) {
-                    let _ = self.to_session.try_send(chunk.to_vec());
+                    let _ = tx.try_send(chunk.to_vec());
                 }
             }
         }
@@ -264,7 +283,11 @@ impl Transport for MockTransport {
                 max: self.max_write,
             });
         }
-        self.state.lock().unwrap().writes += 1;
+        {
+            let mut s = self.state.lock().unwrap();
+            s.writes += 1;
+            s.raw_writes.push(buf.to_vec());
+        }
         self.acc.push(buf);
         let mut requests = Vec::new();
         while let Some(ev) = self.acc.pop() {

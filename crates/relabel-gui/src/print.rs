@@ -130,6 +130,18 @@ const SPLIT_H: f32 = 96.0;
 /// The spacing between the two halves, in logical pixels (print.slint).
 const SPLIT_GAP: f32 = 8.0;
 
+/// Cache key for the last preview image buffers pushed to Slint so unchanged
+/// proofs skip RGB8 repainting and texture uploads while still refreshing text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PushedImage {
+    doc_id: u64,
+    rev: u64,
+    stamp: Option<u64>,
+    has_grey: bool,
+    box_px: (u32, u32),
+    dots_per_px: Option<u32>,
+}
+
 /// Everything `drive` needs, shared by every callback.
 pub struct Prints<H: PrintHost> {
     host: slint::Weak<H>,
@@ -155,6 +167,8 @@ pub struct Prints<H: PrintHost> {
     image_room: Cell<Option<f32>>,
     /// The box the image shown was fitted to, in physical pixels.
     image_box: Cell<Option<(u32, u32)>>,
+    /// Cache key for the last preview image buffers pushed to Slint.
+    pushed_image: Cell<Option<PushedImage>>,
 }
 
 /// Wire the Printer line and the print pane to a window whose canvas is wired
@@ -184,6 +198,7 @@ pub fn wire<H: PrintHost>(
         issues: Rc::new(VecModel::default()),
         image_room: Cell::new(None),
         image_box: Cell::new(None),
+        pushed_image: Cell::new(None),
     });
     host.set_preview_issues(ModelRc::from(prints.issues.clone()));
 
@@ -221,6 +236,9 @@ pub fn wire<H: PrintHost>(
             };
             match what {
                 0 => {
+                    if !prints.filing.borrow().previewing() {
+                        return;
+                    }
                     let primary = prints.printing.borrow().view().primary;
                     if let Some(p) = primary {
                         prints.drive(&host, p.cmd());
@@ -238,6 +256,9 @@ pub fn wire<H: PrintHost>(
                 // The job slot. What it holds is the machine's to say, never the
                 // face the button had when it was pressed.
                 2 => {
+                    if !prints.filing.borrow().previewing() {
+                        return;
+                    }
                     let cmd = prints.job_cmd();
                     prints.drive(&host, cmd);
                 }
@@ -251,6 +272,9 @@ pub fn wire<H: PrintHost>(
             let (Some(host), Ok(i)) = (prints.host.upgrade(), usize::try_from(i)) else {
                 return;
             };
+            if !prints.filing.borrow().previewing() {
+                return;
+            }
             prints.drive(&host, PrintCmd::Choose(i));
         });
     }
@@ -260,6 +284,9 @@ pub fn wire<H: PrintHost>(
             let Some(host) = prints.host.upgrade() else {
                 return;
             };
+            if !prints.filing.borrow().previewing() {
+                return;
+            }
             prints.drive(&host, PrintCmd::Copies(text.to_string()));
         });
     }
@@ -269,6 +296,9 @@ pub fn wire<H: PrintHost>(
             let Some(host) = prints.host.upgrade() else {
                 return;
             };
+            if !prints.filing.borrow().previewing() {
+                return;
+            }
             let by = if by < 0 { -1 } else { 1 };
             prints.drive(&host, PrintCmd::DensityStep(by));
         });
@@ -279,6 +309,9 @@ pub fn wire<H: PrintHost>(
             let Some(host) = prints.host.upgrade() else {
                 return;
             };
+            if !prints.filing.borrow().previewing() {
+                return;
+            }
             prints.drive(&host, PrintCmd::Density(text.to_string()));
         });
     }
@@ -288,6 +321,9 @@ pub fn wire<H: PrintHost>(
             let (Some(host), Ok(i)) = (prints.host.upgrade(), usize::try_from(i)) else {
                 return;
             };
+            if !prints.filing.borrow().previewing() {
+                return;
+            }
             prints.drive(&host, PrintCmd::LabelType(i));
         });
     }
@@ -496,10 +532,9 @@ impl<H: PrintHost> Prints<H> {
 
     fn is_stale(&self, doc: &Doc) -> bool {
         let generation = self.printing.borrow().generation();
-        self.proof
-            .borrow()
-            .as_ref()
-            .is_none_or(|p| p.rev != doc.revision() || p.generation != generation)
+        self.proof.borrow().as_ref().is_none_or(|p| {
+            p.doc_id != doc.doc_id() || p.rev != doc.revision() || p.generation != generation
+        })
     }
 
     fn reprove(&self, doc: &Doc) {
@@ -559,28 +594,57 @@ impl<H: PrintHost> Prints<H> {
         let grey = proof.grey.as_ref();
         let (box_w, box_h) = image_box(host.window(), grey.is_some(), self.image_room.get());
         self.image_box.set(Some((box_w, box_h)));
+        let box_px = (box_w, box_h);
+        if let Some(prev) = self.pushed_image.get()
+            && prev.doc_id == proof.doc_id
+            && prev.rev == proof.rev
+            && prev.stamp == proof.stamp
+            && prev.has_grey == grey.is_some()
+            && prev.box_px == box_px
+        {
+            // Pixels and dimensions are already pushed; refresh accessible text
+            // only, which can change when the connected printer changes.
+            host.set_preview_plane_says(proof.plane_says(prev.dots_per_px).as_str().into());
+            if grey.is_some() {
+                host.set_preview_grey_says(proof.grey_says(prev.dots_per_px).as_str().into());
+            }
+            return;
+        }
         match proof
             .plane
             .as_ref()
             .and_then(|plane| paint_fit(plane, box_w, box_h))
         {
             Some((painted, scale)) => {
+                let dots_per_px = Some(scale.dots_per_pixel());
                 host.set_preview_plane_px_w(painted.px_w);
                 host.set_preview_plane_px_h(painted.px_h);
                 host.set_preview_plane(painted.image);
-                let says = proof.plane_says(Some(scale.dots_per_pixel()));
+                let says = proof.plane_says(dots_per_px);
                 host.set_preview_plane_says(says.as_str().into());
                 // At the dots' own scale, never fitted on its own.
-                match grey.and_then(|g| paint_grey_at(&g.map, scale)) {
+                let has_grey = match grey.and_then(|g| paint_grey_at(&g.map, scale)) {
                     Some(painted) => {
                         host.set_preview_grey_px_w(painted.px_w);
                         host.set_preview_grey_px_h(painted.px_h);
                         host.set_preview_grey(painted.image);
-                        let says = proof.grey_says(Some(scale.dots_per_pixel()));
+                        let says = proof.grey_says(dots_per_px);
                         host.set_preview_grey_says(says.as_str().into());
+                        true
                     }
-                    None => clear_grey(host),
-                }
+                    None => {
+                        clear_grey(host);
+                        false
+                    }
+                };
+                self.pushed_image.set(Some(PushedImage {
+                    doc_id: proof.doc_id,
+                    rev: proof.rev,
+                    stamp: proof.stamp,
+                    has_grey,
+                    box_px,
+                    dots_per_px,
+                }));
             }
             None => {
                 host.set_preview_plane(slint::Image::default());
@@ -588,6 +652,14 @@ impl<H: PrintHost> Prints<H> {
                 host.set_preview_plane_px_h(0);
                 host.set_preview_plane_says(proof.plane_says(None).as_str().into());
                 clear_grey(host);
+                self.pushed_image.set(Some(PushedImage {
+                    doc_id: proof.doc_id,
+                    rev: proof.rev,
+                    stamp: proof.stamp,
+                    has_grey: false,
+                    box_px,
+                    dots_per_px: None,
+                }));
             }
         }
     }

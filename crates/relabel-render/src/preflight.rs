@@ -23,11 +23,13 @@ use crate::canvas::Canvas as Surface;
 use crate::datetime::CivilTime;
 use crate::document::{DmSize, Element, ElementId, ElementOrRaw, Label};
 use crate::error::RenderError;
+use crate::greymap::GreyMap;
 use crate::media::{self, GeometryFault, Keepout};
-use crate::rasterise::{Failure, rasterise_into_surface};
+use crate::rasterise::{Failure, preview_of, rasterise_into_surface};
 use crate::target::Target;
 use crate::template::{is_js_space, placeholders};
 use crate::text::TextClip;
+use relabel_proto::BitPlane;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
@@ -38,6 +40,10 @@ const MAX_ISSUE_NAME_CHARS: usize = 256;
 /// Cap retained per-row issues so a massive failing CSV stays bounded in memory
 /// while still guaranteeing `Preflight::refused()` stays exact.
 const MAX_ROW_ISSUES: usize = 10_000;
+
+/// Cap retained label-wide (`row: None`) issues so a single hostile `.relabel`
+/// file without a CSV cannot amplify into gigabytes of `Issue` structs.
+const MAX_STATIC_ISSUES: usize = 1_000;
 
 fn cap_name(s: &str) -> &str {
     match s.char_indices().nth(MAX_ISSUE_NAME_CHARS) {
@@ -295,6 +301,27 @@ pub fn preflight(
     target: &Target,
     now: CivilTime,
 ) -> Result<Preflight, RenderError> {
+    Ok(preflight_inner(label, data, target, now, false)?.0)
+}
+
+/// Run [`preflight`] for a single clock-only label and keep the folded grey map
+/// and 1-bit plane produced by the static render pass, avoiding a second full
+/// rasterisation when showing a print preview.
+pub fn preflight_preview(
+    label: &Label,
+    target: &Target,
+    now: CivilTime,
+) -> Result<(Preflight, Option<(GreyMap, BitPlane)>), RenderError> {
+    preflight_inner(label, None, target, now, true)
+}
+
+fn preflight_inner(
+    label: &Label,
+    data: Option<&Table>,
+    target: &Target,
+    now: CivilTime,
+    keep_preview: bool,
+) -> Result<(Preflight, Option<(GreyMap, BitPlane)>), RenderError> {
     let columns: &[String] = data.map_or(&[], |t| &t.columns);
     let mut column_count: HashMap<&str, usize> = HashMap::new();
     for c in columns {
@@ -308,6 +335,7 @@ pub fn preflight(
         .collect();
     let mut issues: Vec<Issue> = Vec::new();
     let mut row_issues = 0usize;
+    let mut static_issues = 0usize;
     let mut has_refuse = false;
     let mut raise = |row: Option<usize>, element: Option<ElementId>, kind, severity| {
         if row.is_some() {
@@ -315,6 +343,11 @@ pub fn preflight(
                 return;
             }
             row_issues += 1;
+        } else {
+            if static_issues >= MAX_STATIC_ISSUES && (severity != Severity::Refuse || has_refuse) {
+                return;
+            }
+            static_issues += 1;
         }
         if severity == Severity::Refuse {
             has_refuse = true;
@@ -386,7 +419,9 @@ pub fn preflight(
                 raise(
                     None,
                     None,
-                    IssueKind::UnreachableColumn { column: c.clone() },
+                    IssueKind::UnreachableColumn {
+                        column: crate::document::cap_preview(c, MAX_ISSUE_NAME_CHARS),
+                    },
                     Severity::Note,
                 );
             }
@@ -409,6 +444,7 @@ pub fn preflight(
         .rev()
         .map(|c| (loosely(c), c.as_str()))
         .collect();
+    let mut saw_symbol_refuse = false;
     for el in label.elements.iter().filter_map(ElementOrRaw::known) {
         let Some((template, symbol)) = template_of(el) else {
             continue;
@@ -442,14 +478,15 @@ pub fn preflight(
                     if p.key == "dt" {
                         shadowed = true;
                     } else if let Some(f) = p.filter.filter(|f| !f.is_empty())
+                        && filtered.len() < MAX_STATIC_ISSUES
                         && filtered.insert((p.key.to_string(), f.to_string()))
                     {
                         raise(
                             None,
                             Some(id),
                             IssueKind::FilterIgnored {
-                                key: p.key.to_string(),
-                                filter: f.to_string(),
+                                key: crate::document::cap_preview(p.key, MAX_ISSUE_NAME_CHARS),
+                                filter: crate::document::cap_preview(f, MAX_ISSUE_NAME_CHARS),
                             },
                             Severity::Note,
                         );
@@ -457,13 +494,21 @@ pub fn preflight(
                 }
                 None if p.key == "dt" => {}
                 None => {
-                    if shown && unresolved.insert(p.key.to_string()) {
-                        let near = loose.get(&loosely(p.key)).map(|c| c.to_string());
+                    if shown
+                        && (unresolved.len() < MAX_STATIC_ISSUES || (symbol && !saw_symbol_refuse))
+                        && unresolved.insert(p.key.to_string())
+                    {
+                        if symbol {
+                            saw_symbol_refuse = true;
+                        }
+                        let near = loose
+                            .get(&loosely(p.key))
+                            .map(|c| crate::document::cap_preview(c, MAX_ISSUE_NAME_CHARS));
                         raise(
                             None,
                             Some(id),
                             IssueKind::UnresolvedKey {
-                                key: p.key.to_string(),
+                                key: crate::document::cap_preview(p.key, MAX_ISSUE_NAME_CHARS),
                                 near,
                             },
                             if symbol {
@@ -517,18 +562,18 @@ pub fn preflight(
                     );
                     return 0;
                 }
-                let n = match times_column.map(|i| parse_times(&row[i])) {
+                match times_column.map(|i| parse_times(&row[i])) {
                     None => 1,
+                    Some(Ok(0)) => {
+                        raise(Some(r), None, IssueKind::Skipped, Severity::Note);
+                        0
+                    }
                     Some(Ok(n)) => n,
                     Some(Err(e)) => {
                         raise(Some(r), None, IssueKind::BadTimes(e), Severity::Refuse);
                         0
                     }
-                };
-                if n == 0 && times_column.is_some_and(|i| parse_times(&row[i]).is_ok()) {
-                    raise(Some(r), None, IssueKind::Skipped, Severity::Note);
                 }
-                n
             })
             .collect(),
     };
@@ -552,11 +597,15 @@ pub fn preflight(
 
     // 3. One render bound only to the clock, for everything no row can change.
     // Reuse a single Surface and TextEngine across the static pass and all CSV
-    // rows so neither the pixmap/zone buffers nor the embedded font collection
-    // are reallocated per row.
+    // rows so neither the surface buffers nor the embedded font collection are
+    // reallocated per row.
     let mut engine = None;
-    let mut surface = Surface::new(target)?;
-    let clock_bound = if has_dt_placeholder(label) {
+    let mut surface = Some(Surface::new(target)?);
+    let mut preview = None;
+    // Skip clock-only bind when a `dt` CSV column shadows `{dt}`: every element
+    // referencing `{dt}` is already in `varying` and bound per row in step 4.
+    let needs_clock_bind = has_dt_placeholder(label) && !column_count.contains_key("dt");
+    let clock_bound = if needs_clock_bind {
         match bind(label, &Bindings::clock_only(now)) {
             Ok(bound) => Some(bound),
             Err(e) => {
@@ -568,65 +617,74 @@ pub fn preflight(
     } else {
         None
     };
-    if !stop || clock_bound.is_some() || !has_dt_placeholder(label) {
+    if (!stop || clock_bound.is_some() || !needs_clock_bind)
+        && (!needs_clock_bind || clock_bound.is_some())
+    {
         let static_label = clock_bound.as_ref().unwrap_or(label);
-        if !has_dt_placeholder(label) || clock_bound.is_some() {
-            let r = rasterise_into_surface(static_label, target, &mut surface, &mut engine);
-            for id in r.off_canvas {
-                // The canvas would clip a symbol's bars, so it is refused;
-                // anything else is drawn as far as the edge.
-                let severity = if symbols.contains(&id) {
-                    Severity::Refuse
-                } else {
-                    Severity::Warn
-                };
-                raise(None, Some(id), IssueKind::OffCanvas, severity);
+        let r = rasterise_into_surface(
+            static_label,
+            target,
+            surface.as_mut().expect("surface allocated above"),
+            &mut engine,
+        );
+        for id in r.off_canvas {
+            // The canvas would clip a symbol's bars, so it is refused;
+            // anything else is drawn as far as the edge.
+            let severity = if symbols.contains(&id) {
+                Severity::Refuse
+            } else {
+                Severity::Warn
+            };
+            raise(None, Some(id), IssueKind::OffCanvas, severity);
+        }
+        for (id, k) in r.keepout {
+            // The same rule `OffCanvas` uses, and the table is `Keepout`'s
+            // own: a symbol whose dots the label will not carry refuses the
+            // run, and the tail and the inset only ever warn.
+            let severity = k.severity(symbols.contains(&id));
+            raise(None, Some(id), IssueKind::Keepout(k), severity);
+        }
+        for id in r.rotation_approximated {
+            raise(
+                None,
+                Some(id),
+                IssueKind::RotationApproximated,
+                Severity::Warn,
+            );
+        }
+        for (id, stored, drawn) in r.image_resampled {
+            raise(
+                None,
+                Some(id),
+                IssueKind::ImageResampled { stored, drawn },
+                Severity::Note,
+            );
+        }
+        for id in r.image_clipped {
+            raise(None, Some(id), IssueKind::ImageClipped, Severity::Warn);
+        }
+        for id in r.zone_shared {
+            raise(None, Some(id), IssueKind::ZoneShared, Severity::Note);
+        }
+        for kind in r.unimplemented {
+            raise(None, None, IssueKind::Unimplemented(kind), Severity::Refuse);
+        }
+        for kind in r.unrecognised {
+            raise(None, None, IssueKind::Unrecognised(kind), Severity::Refuse);
+        }
+        for (id, f) in r.failed {
+            if !varying.contains(&id) {
+                raise(None, Some(id), IssueKind::Failed(f), Severity::Refuse);
             }
-            for (id, k) in r.keepout {
-                // The same rule `OffCanvas` uses, and the table is `Keepout`'s
-                // own: a symbol whose dots the label will not carry refuses the
-                // run, and the tail and the inset only ever warn.
-                let severity = k.severity(symbols.contains(&id));
-                raise(None, Some(id), IssueKind::Keepout(k), severity);
+        }
+        for (id, c) in r.text_clipped {
+            if !varying.contains(&id) {
+                raise(None, Some(id), IssueKind::TextClipped(c), Severity::Warn);
             }
-            for id in r.rotation_approximated {
-                raise(
-                    None,
-                    Some(id),
-                    IssueKind::RotationApproximated,
-                    Severity::Warn,
-                );
-            }
-            for (id, stored, drawn) in r.image_resampled {
-                raise(
-                    None,
-                    Some(id),
-                    IssueKind::ImageResampled { stored, drawn },
-                    Severity::Note,
-                );
-            }
-            for id in r.image_clipped {
-                raise(None, Some(id), IssueKind::ImageClipped, Severity::Warn);
-            }
-            for id in r.zone_shared {
-                raise(None, Some(id), IssueKind::ZoneShared, Severity::Note);
-            }
-            for kind in r.unimplemented {
-                raise(None, None, IssueKind::Unimplemented(kind), Severity::Refuse);
-            }
-            for kind in r.unrecognised {
-                raise(None, None, IssueKind::Unrecognised(kind), Severity::Refuse);
-            }
-            for (id, f) in r.failed {
-                if !varying.contains(&id) {
-                    raise(None, Some(id), IssueKind::Failed(f), Severity::Refuse);
-                }
-            }
-            for (id, c) in r.text_clipped {
-                if !varying.contains(&id) {
-                    raise(None, Some(id), IssueKind::TextClipped(c), Severity::Warn);
-                }
-            }
+        }
+        if keep_preview {
+            let grey = surface.take().expect("surface allocated above").finish();
+            preview = Some(preview_of(static_label, target, grey));
         }
     }
 
@@ -639,6 +697,9 @@ pub fn preflight(
         && !stop
         && !varying.is_empty()
     {
+        let surface = surface
+            .as_mut()
+            .expect("keep_preview is false when data is Some");
         let mut only = Label::new(label.canvas.feed, label.canvas.head, label.canvas.dpmm);
         only.media = label.media.clone();
         only.canvas = label.canvas;
@@ -667,7 +728,7 @@ pub fn preflight(
                 }
             };
             surface.clear();
-            let report = rasterise_into_surface(&bound, target, &mut surface, &mut engine);
+            let report = rasterise_into_surface(&bound, target, surface, &mut engine);
             for (id, f) in report.failed {
                 raise(Some(r), Some(id), IssueKind::Failed(f), Severity::Refuse);
             }
@@ -686,5 +747,5 @@ pub fn preflight(
         .map(|(i, e)| (e.common().id, i))
         .collect();
     issues.sort_by_key(|i| (i.row, i.element.map(|id| order.get(&id).copied())));
-    Ok(Preflight { times, issues })
+    Ok((Preflight { times, issues }, preview))
 }

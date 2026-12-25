@@ -117,6 +117,9 @@ pub fn start(path: Option<&Path>) -> Started {
             }
             Err(e) => e.to_string(),
         },
+        Err(disk::ReadError::Missing) if has_trailing_sep(path) => {
+            "it names a folder, not a file".into()
+        }
         Err(disk::ReadError::Missing) if whole.parent().is_some_and(Path::is_dir) => {
             let (doc, note) = blank();
             return Started {
@@ -133,6 +136,13 @@ pub fn start(path: Option<&Path>) -> Started {
         path: None,
         note: format!("could not open {name}: {why}; {note}"),
     }
+}
+
+fn has_trailing_sep(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    bytes
+        .last()
+        .is_some_and(|&b| b == b'/' || (cfg!(windows) && b == b'\\'))
 }
 
 /// The document's state, as [`wire_window`] hands it back for a caller to read.

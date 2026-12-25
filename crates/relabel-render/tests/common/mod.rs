@@ -27,7 +27,7 @@ fn golden_path(name: &str) -> PathBuf {
 pub fn check(name: &str, plane: &BitPlane) {
     let path = golden_path(name);
     let got = pbm(plane);
-    if std::env::var_os("RELABEL_BLESS").is_some() {
+    if std::env::var_os("RELABEL_BLESS").is_some_and(|v| v == "1") {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &got).unwrap();
         return;

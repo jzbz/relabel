@@ -218,7 +218,9 @@ impl<H: slint::ComponentHandle + 'static> Chooser for NativeChooser<H> {
         // stops zenity starting at all, and Open, Save as and Add image would all
         // read as no dialog until it came back. Without one, the dialog starts
         // where it would with no folder asked for.
-        if let Some(folder) = folder.filter(|f| f.is_dir()) {
+        if let Some(folder) =
+            folder.filter(|f| f.is_dir() && std::fs::metadata(f.join(".")).is_ok())
+        {
             dialog = dialog.set_directory(folder);
         }
         if let Some(name) = name {

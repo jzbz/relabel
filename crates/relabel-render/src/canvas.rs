@@ -1,27 +1,22 @@
-//! The drawing surface, and the two paints allowed on it.
+//! The drawing surface, and the two paints for `tiny-skia` callers.
 //!
-//! # Why a pixmap and not a mask
+//! # Why a flat 1-byte luminance buffer
 //!
-//! `tiny_skia::Mask` is the obvious choice for a monochrome renderer - one byte
-//! per pixel, no colour to throw away - and it is the wrong one. It has no
-//! `fill_rect` and no `stroke_path`, so every rectangle would become a path,
-//! and paths take a different route through the rasteriser with different
-//! degenerate-bounds behaviour. A 32-bit buffer for a 320x96 label is 120 KB;
-//! the correctness is worth more than the memory.
+//! Every mark on a thermal label is monochrome grey coverage (0 = fully inked,
+//! 255 = bare paper), painted either as whole-dot axis-aligned rectangles or
+//! blended from an 8-bit [`Coverage`] buffer (text glyphs and artwork). Holding
+//! one byte per dot instead of a 32-bit RGBA `tiny_skia::Pixmap` cuts the
+//! surface's memory by four, makes rectangle fills a direct slice fill, and
+//! makes [`Canvas::finish`] zero-copy into [`GreyMap`].
 //!
 //! # Why every draw goes through a wrapper
 //!
-//! Three properties of the rasteriser matter here, and all three are lost if a
-//! call site talks to it directly:
-//!
-//! - **`fill_rect` silently degrades.** Given any transform that is not the
-//!   identity it converts the rectangle to a path and fills that instead, which
-//!   changes the snapping. So the transform is always the identity and geometry
-//!   is transformed by us, in whole dots, beforehand.
-//! - **Anti-aliasing defaults to on.** For a barcode module or a rule that is
-//!   wrong: a half-lit module is a scan failure. There are exactly two paints,
-//!   [`hard`](Canvas::hard) and [`soft`](Canvas::soft), and only glyph outlines
-//!   get the soft one.
+//! - **Whole-dot snapping is explicit.** Axis-aligned rules and rectangles fill
+//!   integer dot ranges directly in `i64`-clipped coordinates; callers never
+//!   rely on a path rasteriser's rounding.
+//! - **Anti-aliasing is opt-in.** For a barcode module or a rule a half-lit
+//!   edge is a scan failure. [`Canvas::hard`] and [`Canvas::soft`] remain
+//!   available for callers that rasterise outlines with `tiny-skia`.
 //! - **Rounding is a floor, not a round.** A caller passing a fractional dot has
 //!   usually made an arithmetic mistake, so this crate refuses fractions rather
 //!   than quietly flooring them.
@@ -31,10 +26,11 @@ use crate::document::Ink;
 use crate::error::RenderError;
 use crate::greymap::GreyMap;
 use crate::target::{MAX_TARGET_DOTS, Target};
-use tiny_skia::{Color, Paint, Pixmap, Rect, Shader, Transform};
+use tiny_skia::{Color, Paint, Shader};
 
 pub struct Canvas {
-    pixmap: Pixmap,
+    /// Ink luminance per dot: 0 is fully inked, 255 is bare paper.
+    px: Vec<u8>,
     /// Zone id per dot, painted alongside the ink. See [`crate::halftone`].
     zone: Vec<u8>,
     w: u16,
@@ -42,12 +38,7 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    /// A blank canvas the size of the target, white all over.
-    ///
-    /// White rather than transparent because the ground has to be opaque: with
-    /// an opaque ground and opaque ink every pixel ends up at alpha 255, so the
-    /// premultiplied red byte *is* the luminance and reading it back needs no
-    /// division and no colour conversion.
+    /// A blank canvas the size of the target, bare paper (255) all over.
     pub fn new(target: &Target) -> Result<Canvas, RenderError> {
         if target.width_px == 0 || target.height_px == 0 {
             return Err(RenderError::EmptyTarget {
@@ -62,15 +53,10 @@ impl Canvas {
                 max_dots: MAX_TARGET_DOTS,
             });
         }
-        let mut pixmap = Pixmap::new(u32::from(target.width_px), u32::from(target.height_px))
-            .ok_or(RenderError::EmptyTarget {
-                w: target.width_px,
-                h: target.height_px,
-            })?;
-        pixmap.fill(Color::WHITE);
+        let len = usize::from(target.width_px) * usize::from(target.height_px);
         Ok(Canvas {
-            pixmap,
-            zone: vec![0; usize::from(target.width_px) * usize::from(target.height_px)],
+            px: vec![255; len],
+            zone: vec![0; len],
             w: target.width_px,
             h: target.height_px,
         })
@@ -86,7 +72,7 @@ impl Canvas {
     /// Reset the canvas to bare paper and page zone 0 so a caller running many
     /// passes of the same target size can reuse one allocation.
     pub fn clear(&mut self) {
-        self.pixmap.fill(Color::WHITE);
+        self.px.fill(255);
         self.zone.fill(0);
     }
 
@@ -134,13 +120,15 @@ impl Canvas {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        let (x0, y0, x1, y1) = (x0 as i32, y0 as i32, x1 as i32, y1 as i32);
-        let Some(rect) = Rect::from_ltrb(x0 as f32, y0 as f32, x1 as f32, y1 as f32) else {
-            return;
+        let val = match ink {
+            Ink::Black => 0,
+            Ink::White => 255,
         };
-        // Identity, always. See the module note.
-        self.pixmap
-            .fill_rect(rect, &Canvas::hard(ink), Transform::identity(), None);
+        let stride = usize::from(self.w);
+        for yy in y0 as usize..y1 as usize {
+            let row = yy * stride;
+            self.px[row + x0 as usize..row + x1 as usize].fill(val);
+        }
     }
 
     /// Mark a rectangle of dots as belonging to a zone.
@@ -255,7 +243,6 @@ impl Canvas {
             return;
         }
         let stride = usize::from(self.w);
-        let data = self.pixmap.data_mut();
         for cy in y0..y1 {
             let sy = (cy - i64::from(y)) as usize;
             for cx in x0..x1 {
@@ -268,8 +255,7 @@ impl Canvas {
                     Some(_) => self.zone[i] == 0 || c > NEAR_PAPER,
                 };
                 if c > 0 {
-                    let l = blend(data[i * 4], c, ink);
-                    data[i * 4..i * 4 + 4].copy_from_slice(&[l, l, l, 255]);
+                    self.px[i] = blend(self.px[i], c, ink);
                 }
                 if claims {
                     self.zone[i] = zone;
@@ -279,22 +265,11 @@ impl Canvas {
     }
 
     /// Take the ink coverage, 0 meaning fully inked and 255 meaning bare paper.
-    ///
-    /// The pixmap is opaque throughout, so every pixel has alpha 255 and the
-    /// premultiplied red byte is already the luminance. No division, no
-    /// weighted sum, and nothing to get wrong about which luminance
-    /// coefficients apply - that question only arises when a colour image is
-    /// blitted in, and it is settled there.
     pub fn finish(self) -> GreyMap {
-        let src = self.pixmap.data();
-        let mut px = Vec::with_capacity(usize::from(self.w) * usize::from(self.h));
-        for chunk in src.as_chunks::<4>().0 {
-            px.push(chunk[0]);
-        }
         GreyMap {
             w: self.w,
             h: self.h,
-            px,
+            px: self.px,
             zone: self.zone,
         }
     }

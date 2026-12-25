@@ -102,6 +102,7 @@ pub const D11_FAMILY: &[u16] = &[
     514,  // D11S
     1536, // shares the D11 factory; absent from the published catalogue
     2304, // D110
+    2305, // D110 / Hi-D110
     2560, // D101
 ];
 
@@ -120,6 +121,7 @@ pub const B1_FAMILY: &[u16] = &[
 /// The fix is to send the copies as that many complete jobs.
 pub const ONE_PAGE_PER_JOB: &[u16] = &[
     2304, // D110
+    2305, // D110 / Hi-D110
     3586, // N1
 ];
 
@@ -136,19 +138,19 @@ pub fn copies_per_job(model_id: Option<u16>) -> Option<u16> {
 /// Pick the flow for a printer.
 ///
 /// `protocol` is the level negotiated at connect time: the `Connect` reply gives
-/// 0, 1 or "3 or more", and the `PrinterStatusData` read resolves the last of
+/// 0, 1 or "2 or better", and the `PrinterStatusData` read resolves the last of
 /// those into 3, 4 or 5.
 ///
-/// The fallback for an unrecognised model is deliberately not "the newest
-/// thing": [`PrintFlow::V4`] is what people are told to try first and it is
-/// reported working on a wide spread of hardware, so it is the default below
-/// protocol level 5.
+/// Models without a model-specific cap follow the generic ladder directly:
+/// `0 -> Base`, `1 -> Mid`, `2 -> High`, `3 -> V4`, and `4+ -> V5`. Model-specific
+/// families cap below that ladder (the D11 family stops at [`PrintFlow::High`]
+/// and the B1 family stops at [`PrintFlow::V4`]).
 pub fn select_flow(model_id: Option<u16>, protocol: u8) -> PrintFlow {
     match model_id {
         Some(id) if D11_FAMILY.contains(&id) => match protocol {
+            0 => PrintFlow::Base,
             1 => PrintFlow::Mid,
-            2 => PrintFlow::High,
-            _ => PrintFlow::Base,
+            _ => PrintFlow::High,
         },
         Some(id) if B1_FAMILY.contains(&id) => {
             if protocol >= 3 {
@@ -204,8 +206,15 @@ mod tests {
         assert_eq!(select_flow(Some(2560), 0), PrintFlow::Base, "D101 level 0");
         assert_eq!(select_flow(Some(2560), 1), PrintFlow::Mid, "D101 level 1");
         assert_eq!(select_flow(Some(2560), 2), PrintFlow::High, "D101 level 2");
+        assert_eq!(
+            select_flow(Some(2560), 3),
+            PrintFlow::High,
+            "D101 caps at High instead of downgrading to Base"
+        );
         assert_eq!(select_flow(Some(512), 0), PrintFlow::Base, "D11");
         assert_eq!(select_flow(Some(2304), 2), PrintFlow::High, "D110");
+        assert_eq!(select_flow(Some(2305), 2), PrintFlow::High, "D110 alt id");
+        assert_eq!(copies_per_job(Some(2305)), Some(1), "D110 alt id");
     }
 
     /// B1 below protocol 3 uses the two-byte form, not the seven-byte one.

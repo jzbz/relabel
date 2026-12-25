@@ -85,7 +85,7 @@ integer field:
 | D11 (512, 1536) | «u» | base | mid | high |
 | D110 (2304) | «t» | base | mid | high |
 | D101 (2560) | «s» | base | mid | high |
-| B1 (4096) | «l» | — level < 3 → mid — | | level ≥ 3 → **V4** |
+| B1 (4096) | «l» | — level < 3 → high — | | level ≥ 3 → **V4** |
 
 The task classes sit in a shallow hierarchy, and **`PrintStart` width is
 inherited from whichever base a task extends**:

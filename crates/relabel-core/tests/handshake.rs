@@ -200,3 +200,31 @@ async fn a_handshake_on_an_ended_session_fails_at_connect() {
     assert!(res.is_err(), "{res:?}");
     assert_eq!(steps, vec![HandshakeStep::Connect]);
 }
+
+/// Disconnect (0x00), FirmwareErrors (0x5A), unknown ConnectResult bytes, and
+/// empty 0xC2 replies must not be mistaken for ConnectedV3 (protocol 2).
+#[tokio::test(start_paused = true)]
+async fn non_connected_connect_results_do_not_assume_protocol_v2() {
+    for reply_data in [vec![0x00], vec![0x5A], vec![0x99], vec![]] {
+        let mut printer = identifying(512, None, true);
+        let payload_copy = reply_data.clone();
+        let (t, h) = MockTransport::new(Box::new(move |req: &Frame| {
+            if req.id == 0xC1 {
+                return vec![Frame::new(0xC2, payload_copy.clone())];
+            }
+            printer(req)
+        }));
+        let s = Session::start(Box::new(t));
+        let id = handshake(&s, &Timeouts::default()).await.unwrap();
+        assert_eq!(id.protocol, 0, "reply {reply_data:?}");
+        assert!(id.protocol_assumed, "reply {reply_data:?}");
+        assert!(
+            id.missing.contains(&"connect result"),
+            "reply {reply_data:?}"
+        );
+        assert!(
+            !h.received_ids().contains(&0xA5),
+            "must not query v2 status on reply {reply_data:?}"
+        );
+    }
+}

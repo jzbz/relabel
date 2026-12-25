@@ -157,10 +157,12 @@ printer_error_codes! {
 }
 
 impl PrinterErrorCode {
-    /// Whether this ends the job, or is advisory.
+    /// Whether the protocol treats this error as ending the job rather than
+    /// rejecting a single setting.
     ///
-    /// Only the "no support" family is recoverable in the sense that the job can
-    /// continue with a different value; everything else stops the print.
+    /// Note that `relabel-core`'s job engine stops on every `0xDB` error
+    /// unconditionally rather than branching on this helper; only the four
+    /// "no support" codes are classified as recoverable at the protocol level.
     pub fn is_fatal(self) -> bool {
         !matches!(
             self,

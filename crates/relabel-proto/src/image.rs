@@ -245,10 +245,13 @@ pub fn encode_page(plane: &BitPlane, head: &HeadSpec) -> Result<EncodedPage, Pro
     // the head width and is expected to fit the canvas to it, so an oversized
     // plane is a caller bug, and silently truncating a label is exactly the
     // failure this crate exists to avoid.
-    let cols_usize = stride * 8;
-    if head.printhead_px != 0 && cols_usize > usize::from(head.printhead_px) {
+    //
+    // Compare the actual dot width rather than the byte-padded `stride * 8`:
+    // 300-dpi printheads (e.g. 567, 591, 851, 1229 dots) are not multiples of 8,
+    // and rows are zero-padded on the right to the next whole byte.
+    if head.printhead_px != 0 && oriented_w > head.printhead_px {
         return Err(ProtoError::PageTooWide {
-            cols: u16::try_from(cols_usize).unwrap_or(u16::MAX),
+            cols: oriented_w,
             printhead_px: head.printhead_px,
         });
     }
@@ -258,7 +261,7 @@ pub fn encode_page(plane: &BitPlane, head: &HeadSpec) -> Result<EncodedPage, Pro
     if stride + 6 > crate::frame::MAX_PAYLOAD {
         return Err(ProtoError::PayloadTooLong(stride + 6));
     }
-    let cols = cols_usize as u16;
+    let cols = oriented_w;
     let rotated;
     let plane = match head.direction {
         PrintDirection::Top => plane,
@@ -578,5 +581,41 @@ mod tests {
         let page = encode_page(&plane, &HeadSpec::new(96, PrintDirection::Top)).unwrap();
         assert_eq!(page.frames.len(), 1);
         assert_eq!(page.frames[0].id, 0x84, "blank row with masked pad bits");
+    }
+
+    #[test]
+    fn non_byte_multiple_300dpi_heads_encode_full_width_and_refuse_one_over() {
+        // B1 Pro (567 dots) is representative of the 22 non-multiple-of-8 300-dpi heads.
+        let plane = solid(567, 2);
+        let page = encode_page(&plane, &HeadSpec::new(567, PrintDirection::Top)).unwrap();
+        assert_eq!(page.cols, 567);
+        assert_eq!(page.rows, 2);
+        assert_eq!(page.frames[0].data.len(), 6 + 71);
+
+        let too_wide = solid(568, 2);
+        assert_eq!(
+            encode_page(&too_wide, &HeadSpec::new(567, PrintDirection::Top)).unwrap_err(),
+            ProtoError::PageTooWide {
+                cols: 568,
+                printhead_px: 567
+            }
+        );
+
+        // Every catalogued model with a known head width encodes a full-head strip.
+        for model in crate::models::MODELS {
+            if model.printhead_px == 0 {
+                continue;
+            }
+            let (w, h) = match model.direction {
+                PrintDirection::Top => (model.printhead_px, 1),
+                PrintDirection::Left => (1, model.printhead_px),
+            };
+            let p = BitPlane::new(w, h);
+            let encoded = encode_page(&p, &HeadSpec::new(model.printhead_px, model.direction))
+                .unwrap_or_else(|e| {
+                    panic!("{} ({} px) failed: {e}", model.name, model.printhead_px)
+                });
+            assert_eq!(encoded.cols, model.printhead_px, "{}", model.name);
+        }
     }
 }

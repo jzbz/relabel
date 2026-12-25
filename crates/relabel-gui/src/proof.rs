@@ -60,12 +60,12 @@ use relabel_core::link::{Facts, NotPrintable};
 use relabel_core::session::wire_len;
 use relabel_proto::image::EncodedPage;
 use relabel_proto::{BitPlane, HeadSpec, PrintDirection, encode_page};
-use relabel_render::bind::{Bindings, bind, uses_clock};
+use relabel_render::bind::uses_clock;
 use relabel_render::datetime::CivilTime;
 use relabel_render::document::{DataBinding, KnownBinding};
-use relabel_render::preflight::{Issue, Preflight, Severity, preflight};
+use relabel_render::preflight::{Issue, Preflight, Severity, preflight_preview};
 use relabel_render::preview::{Scale, plane_stamp};
-use relabel_render::{GreyMap, Target, rasterise_preview};
+use relabel_render::{GreyMap, Target};
 
 /// How many rows the issue list shows. Past it, the last row counts the rest.
 pub const MAX_ROWS: usize = 8;
@@ -245,6 +245,8 @@ pub struct Greys {
 /// What would print, and why it would not.
 #[derive(Debug, Clone)]
 pub struct Proof {
+    /// `Doc::doc_id` of the opened document the proof was made for.
+    pub doc_id: u64,
     /// `Doc::revision` the proof was made at.
     pub rev: u64,
     /// The printer link's generation it was made at: `Printing::generation`.
@@ -278,6 +280,7 @@ pub fn prove(doc: &Doc, printer: Option<&Facts>, generation: u64) -> Proof {
     let label = doc.label();
     let target = *doc.target();
     let mut proof = Proof {
+        doc_id: doc.doc_id(),
         rev: doc.revision(),
         generation,
         target,
@@ -292,19 +295,23 @@ pub fn prove(doc: &Doc, printer: Option<&Facts>, generation: u64) -> Proof {
             .meta
             .authored_for
             .as_ref()
-            .and_then(|a| a.model.clone()),
+            .and_then(|a| a.model.as_deref())
+            .map(|m| crate::choose::clean_display(m, 64))
+            .filter(|m| !m.is_empty()),
     };
 
     // 1. What the editor does not print.
     match &label.data {
         Some(DataBinding::Known(KnownBinding::CsvFile(f))) => {
+            let mut comps = std::path::Path::new(&f.path).components();
             proof.stops.push(Stop::TakesRows {
                 file: f.path.clone(),
-                // relabel-cli `label.rs` `beside`, which refuses anything else.
-                beside: !f.path.is_empty()
-                    && std::path::Path::new(&f.path)
-                        .components()
-                        .all(|c| matches!(c, std::path::Component::Normal(_))),
+                // relabel-cli `label.rs` `beside`, which requires a single
+                // normal file-name component in the label's own directory.
+                beside: matches!(
+                    (comps.next(), comps.next()),
+                    (Some(std::path::Component::Normal(_)), None)
+                ),
             });
         }
         Some(DataBinding::Unknown(_)) => proof.stops.push(Stop::LaterData),
@@ -350,28 +357,19 @@ pub fn prove(doc: &Doc, printer: Option<&Facts>, generation: u64) -> Proof {
         return proof;
     }
 
-    // 3. Preflight, bound to the clock alone, as the command line checks a label
-    // with no rows.
-    let checked = match preflight(label, None, &target, epoch()) {
-        Ok(p) => p,
+    // 3 & 4. Preflight bound to the clock alone, keeping the folded grey map
+    // and 1-bit plane from the static pass rather than rasterising twice. A
+    // bind that fails is already one of preflight's refusals and draws nothing.
+    let (checked, preview) = match preflight_preview(label, &target, epoch()) {
+        Ok(res) => res,
         Err(e) => {
             proof.stops.push(Stop::RenderFailed(e.to_string()));
             return proof;
         }
     };
     proof.checked = Some(checked);
-
-    // 4. The plane, and the grey it was cut from, both after the fold. A bind
-    // that fails is already one of preflight's refusals, and draws nothing.
-    let Ok(bound) = bind(label, &Bindings::clock_only(epoch())) else {
+    let Some((grey, plane)) = preview else {
         return proof;
-    };
-    let (grey, plane, _) = match rasterise_preview(&bound, &target) {
-        Ok(drawn) => drawn,
-        Err(e) => {
-            proof.stops.push(Stop::RenderFailed(e.to_string()));
-            return proof;
-        }
     };
     proof.stamp = Some(plane_stamp(&plane, Scale::ONE));
     proof.grey = greys(grey, &plane);
@@ -673,6 +671,7 @@ mod tests {
     use super::*;
     use crate::make::{self, Kind};
     use relabel_core::link::mock;
+    use relabel_render::bind::{Bindings, bind};
     use relabel_render::document::{
         AuthoredFor, Common, CsvFile, Element, ElementId, ElementOrRaw, GlyphRaster, ImageHalftone,
         Label, RectDots, RectEl,
@@ -680,7 +679,7 @@ mod tests {
     use relabel_render::media::Bounds;
     use relabel_render::preview::grey_stamp;
     use relabel_render::target::Dpmm;
-    use relabel_render::{rasterise, rasterise_plane};
+    use relabel_render::{rasterise, rasterise_plane, rasterise_preview};
 
     const KITCHEN_SINK: &str =
         include_str!("../../relabel-render/tests/corpus/v1/kitchen-sink.relabel");
@@ -1202,6 +1201,7 @@ mod tests {
     fn a_data_file_not_beside_the_label_names_csv() {
         for (path, beside) in [
             ("items.csv", true),
+            ("sub/items.csv", false),
             ("../items.csv", false),
             ("/srv/items.csv", false),
             ("sub/../items.csv", false),
@@ -1598,5 +1598,21 @@ mod tests {
                 beside: true,
             }]
         );
+    }
+
+    #[test]
+    fn made_for_model_is_sanitized_in_facts_line_and_stops() {
+        let mut label = reference_label();
+        label.meta.authored_for = Some(AuthoredFor {
+            model: Some(format!("D110\n\u{202e}\x1b[31m{}", "X".repeat(120))),
+            head_px: 96,
+            dpi: 203,
+        });
+        let proof = prove(&open(label), Some(&d110_m()), 1);
+        let made = proof.made_for.as_deref().expect("sanitized model");
+        assert!(!made.contains('\n') && !made.contains('\u{202e}') && !made.contains('\x1b'));
+        assert!(made.chars().count() <= 64, "{made}");
+        let line = proof.facts_line(Some(D3_GAP));
+        assert!(!line.contains('\n') && !line.contains('\u{202e}') && !line.contains('\x1b'));
     }
 }

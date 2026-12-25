@@ -192,10 +192,12 @@ response_consts! {
 /// not implement the command at all.
 pub const UNIVERSAL_ERRORS: &[ResponseId] = &[ResponseId::PRINT_ERROR, ResponseId::NOT_SUPPORTED];
 
-/// Packets the printer sends unprompted, at any time.
+/// Packets the printer can send unprompted, at any time.
 ///
-/// These must never be mistaken for a reply. The session routes anything in this
-/// set to its event channel regardless of what request is outstanding.
+/// The session checks any explicit pending request expectation first (for
+/// example `0x86 PrinterCheckLine` waiting on `0xD3`), and routes unmatched
+/// frames in this set to its event channel so they are never mistaken for a
+/// reply to an unrelated request.
 ///
 /// `0xD3` is the printer's own count of rows it has received - relabel logs it,
 /// and it is the raw material for a genuine dropped-row check later. `0xE0` is

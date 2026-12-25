@@ -212,7 +212,12 @@ pub struct Shown {
     pub say: String,
 }
 
+/// Process-wide identity for each opened [`Doc`], so a newly opened document at
+/// revision 0 can never collide with a cached proof from a previous document.
+static NEXT_DOC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct Doc {
+    doc_id: u64,
     label: Label,
     target: Target,
     bounds: Bounds,
@@ -306,6 +311,7 @@ impl Doc {
         let direction = from_file.unwrap_or(fallback);
         let target = Target::for_label(head_px, feed_px, dpi, direction)?;
         Ok(Doc {
+            doc_id: NEXT_DOC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             bounds: Bounds::of(&label),
             next_id: held_ids(&label).max().map_or(1, |m| u64::from(m) + 1),
             label,
@@ -395,6 +401,11 @@ impl Doc {
     /// into a field and not yet finished.
     pub fn unsaved(&self) -> bool {
         self.dirty() || self.staged.is_some()
+    }
+
+    /// Process-unique identity of this opened document instance.
+    pub fn doc_id(&self) -> u64 {
+        self.doc_id
     }
 
     /// Which state the document is in, so a caller that let go of the keyboard -
@@ -1425,6 +1436,7 @@ impl Doc {
     fn push_new(&mut self, element: Element) {
         let id = element.common().id;
         let before = (self.label.clone(), self.rev);
+        self.label.drop_frame_strangers(id);
         self.label.elements.push(ElementOrRaw::Known(element));
         debug_assert!(
             {
@@ -1697,7 +1709,7 @@ fn kept_says(
 ) -> String {
     let (ih, it) = (&imported.halftone, imported.threshold);
     let (h, t) = (halftone.unwrap_or(ih), threshold.unwrap_or(it));
-    let spelt = ins::halftone_spelling(h);
+    let spelt = crate::choose::clean_display(ins::halftone_spelling(h), 64);
     let kept = match (halftone.is_some(), threshold.is_some()) {
         (false, false) => return import::chosen_says(imported),
         (true, true) => format!("kept {}", import::settings_says(h, t)),
@@ -1797,133 +1809,8 @@ pub fn rotation(deg: i32) -> Rot {
     Rot::from(deg)
 }
 
-struct ByteCount(usize);
-
-impl std::fmt::Write for ByteCount {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        self.0 = self.0.saturating_add(s.len());
-        Ok(())
-    }
-}
-
-fn approx_display_bytes(v: &impl std::fmt::Display) -> usize {
-    use std::fmt::Write;
-    let mut c = ByteCount(0);
-    let _ = write!(&mut c, "{v}");
-    c.0
-}
-
-fn approx_map_bytes<'a, V: std::fmt::Display + 'a>(
-    entries: impl IntoIterator<Item = (&'a String, &'a V)>,
-) -> usize {
-    let mut total = 0usize;
-    for (k, v) in entries {
-        total = total
-            .saturating_add(24 + k.len())
-            .saturating_add(approx_display_bytes(v));
-    }
-    total
-}
-
 fn approx_label_bytes(label: &Label) -> usize {
-    use relabel_render::document::{
-        Axis, DataBinding, DmSize, GlyphRaster, ImageFit, ImageHalftone, KnownBinding, MediaShape,
-        Repeat, TextAlign, TextWeight,
-    };
-
-    let mut total = 512usize.saturating_add(label.format.len());
-    total = total.saturating_add(label.meta.title.len());
-    if let Some(s) = &label.meta.created {
-        total = total.saturating_add(s.len());
-    }
-    if let Some(s) = &label.meta.modified {
-        total = total.saturating_add(s.len());
-    }
-    if let Some(s) = &label.meta.app {
-        total = total.saturating_add(s.len());
-    }
-    if let Some(a) = &label.meta.authored_for
-        && let Some(m) = &a.model
-    {
-        total = total.saturating_add(m.len());
-    }
-    if let MediaShape::Unknown(v) = &label.media.shape {
-        total = total.saturating_add(approx_display_bytes(v));
-    }
-    if let Some(tail) = &label.media.tail
-        && let Axis::Unknown(v) = &tail.axis
-    {
-        total = total.saturating_add(approx_display_bytes(v));
-    }
-    if let Some(fold) = &label.media.fold
-        && let Axis::Unknown(v) = &fold.axis
-    {
-        total = total.saturating_add(approx_display_bytes(v));
-    }
-    if let Repeat::Unknown(v) = &label.repeat {
-        total = total.saturating_add(approx_display_bytes(v));
-    }
-    match &label.data {
-        Some(DataBinding::Known(KnownBinding::CsvFile(f))) => {
-            total = total
-                .saturating_add(64 + f.path.len())
-                .saturating_add(approx_map_bytes(&f.unknown));
-        }
-        Some(DataBinding::Unknown(v)) => {
-            total = total.saturating_add(64 + approx_display_bytes(v));
-        }
-        None => {}
-    }
-    for el in &label.elements {
-        total = total.saturating_add(match el {
-            ElementOrRaw::Known(e) => {
-                let common = e.common();
-                let body = match e {
-                    Element::Text(t) => {
-                        let extra = match &t.align {
-                            TextAlign::Unknown(s) => s.len(),
-                            _ => 0,
-                        } + match &t.weight {
-                            TextWeight::Unknown(s) => s.len(),
-                            _ => 0,
-                        } + match &t.raster {
-                            GlyphRaster::Unknown(s) => s.len(),
-                            _ => 0,
-                        };
-                        t.text.len() + t.family.len() + extra
-                    }
-                    Element::Barcode(b) => b.data.len() + b.symbology.len(),
-                    Element::Qr(q) => q.data.len(),
-                    Element::DataMatrix(d) => {
-                        let extra = match &d.size {
-                            DmSize::Unknown(s) => s.len(),
-                            _ => 0,
-                        };
-                        d.data.len() + extra
-                    }
-                    Element::Image(i) => {
-                        let extra = match &i.fit {
-                            ImageFit::Unknown(s) => s.len(),
-                            _ => 0,
-                        } + match &i.halftone {
-                            Some(ImageHalftone::Unknown(s)) => s.len(),
-                            _ => 0,
-                        };
-                        i.png.len() + i.path.len() + extra
-                    }
-                    Element::Rect(_) | Element::Line(_) => 0,
-                };
-                256usize
-                    .saturating_add(common.name.len())
-                    .saturating_add(body)
-                    .saturating_add(approx_map_bytes(&common.unknown))
-            }
-            ElementOrRaw::Raw(v) => 64usize.saturating_add(approx_display_bytes(v)),
-        });
-    }
-    total = total.saturating_add(approx_map_bytes(&label.unknown));
-    total = total.saturating_add(label.strangers_approx_bytes());
-    total
+    label.approx_heap_bytes()
 }
 
 #[cfg(test)]
@@ -4458,5 +4345,48 @@ mod tests {
             relabel_render::document::MAX_ELEMENTS
         );
         assert!(d.import_check(None).is_err());
+    }
+
+    #[test]
+    fn reusing_a_deleted_id_does_not_resurrect_frame_strangers() {
+        let max_id = relabel_render::document::MAX_ELEMENT_ID;
+        let json = format!(
+            r#"{{
+                "format": "relabel-label",
+                "version": 1,
+                "media": {{ "feed_tenths_mm": 400, "head_tenths_mm": 120 }},
+                "canvas": {{ "feed": 320, "head": 96, "dpmm": {{ "num": 8, "den": 1 }} }},
+                "elements": [
+                    {{
+                        "type": "rect",
+                        "id": 1,
+                        "frame": {{ "feed": 8, "head": 8, "feed_len": 40, "head_len": 24, "future_anchor": "keep_off" }}
+                    }},
+                    {{
+                        "type": "rect",
+                        "id": {max_id},
+                        "frame": {{ "feed": 100, "head": 8, "feed_len": 20, "head_len": 20 }}
+                    }}
+                ]
+            }}"#
+        );
+        let l = Label::from_json(&json).unwrap();
+        let mut d = Doc::open(l, PrintDirection::Left).unwrap();
+        assert!(d.label().to_json().unwrap().contains("future_anchor"));
+        d.apply(Cmd::Delete { id: Some(1) });
+        // next_id started past MAX_ELEMENT_ID, so allocate_id reuses 1.
+        d.apply(Cmd::Create(make::Kind::Rect));
+        assert_eq!(d.selected(), Some(1));
+        assert!(
+            !d.label().to_json().unwrap().contains("future_anchor"),
+            "deleted element's frame strangers must not attach to a newly created element"
+        );
+    }
+
+    #[test]
+    fn each_opened_doc_has_a_distinct_doc_id() {
+        let a = doc();
+        let b = doc();
+        assert_ne!(a.doc_id(), b.doc_id());
     }
 }

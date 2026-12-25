@@ -269,27 +269,62 @@ pub fn binarise(g: &GreyMap, o: &BinariseOpts<'_>) -> BitPlane {
     if w == 0 || h == 0 {
         return plane;
     }
-    let n = w * h;
     let zone_id = |i: usize| g.zone.get(i).copied().unwrap_or(0);
+    let sample = |i: usize, z: Zone| {
+        let v = o.tone[usize::from(g.px.get(i).copied().unwrap_or(255))];
+        i16::from(if z.invert { 255 - v } else { v })
+    };
 
-    // A signed working copy with headroom, because diffused error pushes values
-    // below 0 and above 255 before they are quantised.
-    let mut buf: Vec<i16> = (0..n)
-        .map(|i| {
-            let z = zone_for(o.zones, zone_id(i));
-            let v = o.tone[usize::from(g.px.get(i).copied().unwrap_or(255))];
-            i16::from(if z.invert { 255 - v } else { v })
-        })
-        .collect();
+    // Fast path: when no configured zone diffuses error, threshold and Bayer8
+    // read straight from the grey map with zero working-buffer allocation.
+    let needs_diffusion = o
+        .zones
+        .iter()
+        .any(|z| kernel(z.halftone).is_some() && strength_fixed(z.strength) != 0);
+    if !needs_diffusion {
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let src = row + x;
+                let z = zone_for(o.zones, zone_id(src));
+                let old = i32::from(sample(src, z));
+                let ink = match z.halftone {
+                    Halftone::Bayer8 => old <= bayer_threshold(x, y, z.threshold),
+                    _ => old <= i32::from(z.threshold),
+                };
+                if ink {
+                    plane.set(x as u16, y as u16, true);
+                }
+            }
+        }
+        return plane;
+    }
+
+    // Every diffusion kernel reaches at most two rows ahead (`dy` in 0..=2), so
+    // a three-row rolling buffer holds all live signed headroom in `6 * w`
+    // bytes instead of a full `2 * w * h` frame copy.
+    const RING_ROWS: usize = 3;
+    let mut ring = vec![0i16; RING_ROWS * w];
+    let load_row = |y: usize, dst: &mut [i16]| {
+        let base = y * w;
+        for (x, slot) in dst.iter_mut().enumerate() {
+            let i = base + x;
+            *slot = sample(i, zone_for(o.zones, zone_id(i)));
+        }
+    };
+    for r in 0..h.min(RING_ROWS) {
+        load_row(r, &mut ring[r * w..(r + 1) * w]);
+    }
 
     for y in 0..h {
         let ltr = !o.serpentine || y % 2 == 0;
+        let cur_row = (y % RING_ROWS) * w;
         for i in 0..w {
             let x = if ltr { i } else { w - 1 - i };
             let src = y * w + x;
             let zid = zone_id(src);
             let z = zone_for(o.zones, zid);
-            let old = i32::from(buf[src]);
+            let old = i32::from(ring[cur_row + x]);
 
             let ink = match z.halftone {
                 Halftone::Bayer8 => old <= bayer_threshold(x, y, z.threshold),
@@ -308,6 +343,7 @@ pub fn binarise(g: &GreyMap, o: &BinariseOpts<'_>) -> BitPlane {
             }
             let err = old - if ink { 0 } else { 255 };
             for &(dx, dy, share) in k.taps {
+                debug_assert!((0..RING_ROWS as isize).contains(&dy));
                 let nx = if ltr {
                     x as isize + dx
                 } else {
@@ -317,16 +353,24 @@ pub fn binarise(g: &GreyMap, o: &BinariseOpts<'_>) -> BitPlane {
                 if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
                     continue;
                 }
-                let dst = ny as usize * w + nx as usize;
+                let ny = ny as usize;
+                let nx = nx as usize;
+                let dst = ny * w + nx;
                 // The fence. Error never leaves the zone it was generated in,
                 // which is what stops a photograph's dither landing in the
                 // anti-aliased edge of the text beside it.
                 if zone_id(dst) != zid {
                     continue;
                 }
+                let slot = (ny % RING_ROWS) * w + nx;
                 let add = err * share * s / (k.den * 1024);
-                buf[dst] = (i32::from(buf[dst]) + add).clamp(-255, 510) as i16;
+                ring[slot] = (i32::from(ring[slot]) + add).clamp(-255, 510) as i16;
             }
+        }
+        if y + RING_ROWS < h {
+            let next_y = y + RING_ROWS;
+            let slot_row = (next_y % RING_ROWS) * w;
+            load_row(next_y, &mut ring[slot_row..slot_row + w]);
         }
     }
     plane
@@ -624,5 +668,117 @@ mod tests {
         }];
         let p = binarise(&g, &BinariseOpts::with_zones(&zones));
         assert!(p.get(0, 0), "200 is ink at the page's threshold of 250");
+    }
+
+    #[test]
+    fn rolling_buffer_matches_full_frame_reference() {
+        fn full_frame_reference(g: &GreyMap, o: &BinariseOpts<'_>) -> BitPlane {
+            let (w, h) = (usize::from(g.w), usize::from(g.h));
+            let mut plane = BitPlane::new(g.w, g.h);
+            if w == 0 || h == 0 {
+                return plane;
+            }
+            let zone_id = |i: usize| g.zone.get(i).copied().unwrap_or(0);
+            let mut buf: Vec<i16> = (0..w * h)
+                .map(|i| {
+                    let z = zone_for(o.zones, zone_id(i));
+                    let v = o.tone[usize::from(g.px.get(i).copied().unwrap_or(255))];
+                    i16::from(if z.invert { 255 - v } else { v })
+                })
+                .collect();
+            for y in 0..h {
+                let ltr = !o.serpentine || y % 2 == 0;
+                for i in 0..w {
+                    let x = if ltr { i } else { w - 1 - i };
+                    let src = y * w + x;
+                    let zid = zone_id(src);
+                    let z = zone_for(o.zones, zid);
+                    let old = i32::from(buf[src]);
+                    let ink = match z.halftone {
+                        Halftone::Bayer8 => old <= bayer_threshold(x, y, z.threshold),
+                        _ => old <= i32::from(z.threshold),
+                    };
+                    if ink {
+                        plane.set(x as u16, y as u16, true);
+                    }
+                    let Some(k) = kernel(z.halftone) else {
+                        continue;
+                    };
+                    let s = strength_fixed(z.strength);
+                    if s == 0 {
+                        continue;
+                    }
+                    let err = old - if ink { 0 } else { 255 };
+                    for &(dx, dy, share) in k.taps {
+                        let nx = if ltr {
+                            x as isize + dx
+                        } else {
+                            x as isize - dx
+                        };
+                        let ny = y as isize + dy;
+                        if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
+                            continue;
+                        }
+                        let dst = ny as usize * w + nx as usize;
+                        if zone_id(dst) != zid {
+                            continue;
+                        }
+                        let add = err * share * s / (k.den * 1024);
+                        buf[dst] = (i32::from(buf[dst]) + add).clamp(-255, 510) as i16;
+                    }
+                }
+            }
+            plane
+        }
+
+        let zones = [
+            Zone::PAGE,
+            Zone {
+                halftone: Halftone::FloydSteinberg,
+                threshold: 112,
+                strength: 0.75,
+                invert: false,
+            },
+            Zone {
+                halftone: Halftone::Atkinson,
+                threshold: 140,
+                strength: 1.0,
+                invert: true,
+            },
+            Zone {
+                halftone: Halftone::Sierra3,
+                threshold: 128,
+                strength: 0.5,
+                invert: false,
+            },
+            Zone {
+                halftone: Halftone::Bayer8,
+                threshold: 160,
+                strength: 1.0,
+                invert: true,
+            },
+        ];
+        for (w, h) in [(1, 1), (7, 2), (11, 3), (19, 4), (48, 25)] {
+            let mut g = map(w, h, |x, y| {
+                ((u32::from(x) * 37 + u32::from(y) * 53) % 256) as u8
+            });
+            for y in 0..usize::from(h) {
+                for x in 0..usize::from(w) {
+                    g.zone[y * usize::from(w) + x] = ((x / 5 + y / 3) % zones.len()) as u8;
+                }
+            }
+            for serpentine in [false, true] {
+                let opts = BinariseOpts {
+                    tone: &IDENTITY,
+                    zones: &zones,
+                    serpentine,
+                };
+                assert_eq!(
+                    binarise(&g, &opts),
+                    full_frame_reference(&g, &opts),
+                    "{w}x{h} serpentine={serpentine}"
+                );
+            }
+        }
     }
 }

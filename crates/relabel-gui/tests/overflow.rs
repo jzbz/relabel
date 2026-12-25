@@ -26,10 +26,23 @@ relabel_gui::impl_view_host!(InsProbe);
 
 fn label() -> Label {
     let mut l = Label::new(320, 96, Dpmm::DPI_203);
-    // A filled rectangle far along the feed: at zoom 4 its left edge is
-    // 300 * 4 = 1200 device pixels into the canvas, well past a 709-pixel view.
-    let mut c = Common::new(
+    // One rectangle straddling the right edge of the 709-pixel view at zoom 4
+    // (feed 175..200 -> 700..800 px), so an unclipped canvas paints straight
+    // into the gap between the view and the inspector pane; and a second far
+    // rectangle (300..316) to verify Fit shows the far end of the label.
+    let mut edge = Common::new(
         1,
+        RectDots {
+            feed: 175,
+            head: 8,
+            feed_len: 25,
+            head_len: 24,
+        },
+    );
+    edge.rot = Rot::D0;
+    edge.name = "edge".into();
+    let mut far = Common::new(
+        2,
         RectDots {
             feed: 300,
             head: 8,
@@ -37,13 +50,20 @@ fn label() -> Label {
             head_len: 24,
         },
     );
-    c.rot = Rot::D0;
-    c.name = "far".into();
-    l.elements = vec![ElementOrRaw::Known(Element::Rect(RectEl {
-        common: c,
-        stroke_dots: 0,
-        radius_dots: 0,
-    }))];
+    far.rot = Rot::D0;
+    far.name = "far".into();
+    l.elements = vec![
+        ElementOrRaw::Known(Element::Rect(RectEl {
+            common: edge,
+            stroke_dots: 0,
+            radius_dots: 0,
+        })),
+        ElementOrRaw::Known(Element::Rect(RectEl {
+            common: far,
+            stroke_dots: 0,
+            radius_dots: 0,
+        })),
+    ];
     l
 }
 
@@ -116,6 +136,16 @@ fn a_label_wider_than_its_view_paints_nothing_between_the_view_and_the_pane() {
     let shot = ui.window().take_snapshot().expect("software draws");
     let port = by_id(&ui, "Designer::port").absolute_position();
     let pane = by_id(&ui, "Designer::inspector").absolute_position().x;
+    // Confirm the edge-straddling rectangle is actually inked right up to the
+    // viewport's right edge so a blank render cannot pass the gap check.
+    let inside = (
+        (port.x as u32 + 175 * 4)..(port.x as u32 + 177 * 4),
+        (port.y as u32 + 8 * 4)..(port.y as u32 + 32 * 4),
+    );
+    assert!(
+        ink(&shot, inside.0.clone(), inside.1.clone()) > 0,
+        "expected ink inside the right edge of the view at {inside:?}"
+    );
     // The shell's 12 px of spacing, right of the vertical scroll bar and left of the
     // pane, over the rows the canvas covers: 96 dots at zoom 4.
     let (gap, rows) = (

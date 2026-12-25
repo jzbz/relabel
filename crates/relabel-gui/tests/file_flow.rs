@@ -824,3 +824,47 @@ fn saving_a_future_label_keeps_every_stranger() {
     let again = Label::from_json(&text).unwrap().to_json().unwrap();
     assert_eq!(again, text);
 }
+
+#[test]
+fn invalid_staged_field_cancels_close_and_save_and_keeps_refusal() {
+    let (_dir, a) = with_a("invalid_staged_field");
+    let (ui, wired) = on_file(&a, Rc::new(Scripted::default()));
+    key(&ui, Key::Tab);
+    key(&ui, Key::F6);
+    key(&ui, Key::Tab);
+    type_text(ui.window(), "abc");
+    assert!(wired.canvas.borrow().doc().staged().is_some());
+
+    // Closing with invalid staged input keeps the window open and preserves the
+    // field refusal on the status line instead of silently closing.
+    close(&ui);
+    assert!(ui.window().is_visible(), "window must stay open on refusal");
+    assert!(
+        ui.get_status().contains("whole number"),
+        "expected field refusal on status line, got: {}",
+        ui.get_status()
+    );
+
+    // Same for Save: must keep the refusal visible rather than overwriting it
+    // with "no changes to save".
+    type_text(ui.window(), "xyz");
+    ctrl(&ui, "s");
+    assert!(
+        ui.get_status().contains("whole number"),
+        "expected field refusal on status line, got: {}",
+        ui.get_status()
+    );
+}
+
+#[test]
+fn a_trailing_separator_path_at_launch_is_not_offered_for_ctrl_s() {
+    let dir = tmp_dir("file_flow/trailing_sep");
+    let missing_dir_like = PathBuf::from(format!("{}/new-folder/", dir.display()));
+    let started = start(Some(&missing_dir_like));
+    assert_eq!(started.path, None);
+    assert!(
+        started.note.contains("could not open"),
+        "expected refusal note, got: {}",
+        started.note
+    );
+}

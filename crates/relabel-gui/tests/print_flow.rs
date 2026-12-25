@@ -2676,3 +2676,23 @@ fn the_settings_stay_inside_the_pane_in_smaller_windows() {
         }
     }
 }
+
+#[test]
+fn preview_callbacks_are_ignored_while_print_pane_is_closed() {
+    let (_dir, a) = with_a("closed_pane_callbacks");
+    let plug = Rc::new(HeldPlug::default());
+    let (ui, wired) = probe(&a, plug.clone());
+    connected(&ui, &plug, d110_m());
+    // Close the print pane cleanly.
+    activate(&ui, "Close");
+    assert!(!wired.filing.borrow().previewing());
+    let orders_before = plug.orders();
+    // Stale/AT invocations of preview callbacks while closed must be no-ops.
+    ui.invoke_preview_act(2);
+    ui.invoke_preview_act(0);
+    ui.invoke_preview_copies_edited("5".into());
+    ui.invoke_preview_density_stepped(1);
+    settle();
+    assert_eq!(plug.orders(), orders_before);
+    assert!(!wired.prints.busy());
+}

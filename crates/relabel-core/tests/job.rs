@@ -1373,3 +1373,104 @@ async fn oversized_page_frame_is_refused_before_sending_any_command() {
         handle.received_ids()
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn print_end_refusal_and_drop_after_run_failure_are_reported() {
+    fn ok_reply(req: &Frame) -> Vec<Frame> {
+        use relabel_proto::{Expect, RequestId};
+        match RequestId(req.id).expect() {
+            Expect::Nothing => vec![],
+            Expect::One(r) => vec![Frame::new(r.0, [0x01])],
+            Expect::Any(set) => vec![Frame::new(set[0].0, [0x01])],
+            Expect::InfoSubtype => {
+                let sub = req.data.first().copied().unwrap_or(0);
+                vec![Frame::new(0x40u8.wrapping_add(sub), [0x01])]
+            }
+        }
+    }
+
+    // 1. Bare [0x00] reply to PrintEnd fails the job instead of succeeding silently.
+    let (t, _h) = MockTransport::new(Box::new(|req: &Frame| match req.id {
+        0xA3 => vec![Frame::new(0xB3, [0x00, 0x01, 100, 100, 0, 0, 0, 0])],
+        0xF3 => vec![Frame::new(0xF4, [0x00])],
+        _ => ok_reply(req),
+    }));
+    let session = Session::start(Box::new(t));
+    let err = print(
+        &session,
+        PrintFlow::V5,
+        &[label()],
+        &PrintOptions::default(),
+        |_| {},
+    )
+    .await
+    .expect_err("PrintEnd [0x00] must not report Ok(())");
+    assert!(
+        matches!(err, JobError::Refused { step: "PrintEnd" }),
+        "{err:?}"
+    );
+
+    // 2. Empty EncodedPage is refused before transmitting any command.
+    let (t, h) = counting_printer();
+    let session = Session::start(Box::new(t));
+    let empty = EncodedPage {
+        rows: 0,
+        cols: 0,
+        frames: vec![],
+    };
+    let err = print(
+        &session,
+        PrintFlow::Base,
+        &[empty],
+        &PrintOptions::default(),
+        |_| {},
+    )
+    .await
+    .expect_err("empty page must be refused");
+    assert!(matches!(err, JobError::Session(_)), "{err:?}");
+    assert!(h.received_ids().is_empty());
+
+    // 3. accepted_step retries respect the overall job deadline.
+    let (t, _h) = MockTransport::new(Box::new(|req: &Frame| match req.id {
+        0x21 => vec![Frame::new(0x31, [0x00])],
+        _ => ok_reply(req),
+    }));
+    let session = Session::start(Box::new(t));
+    let mut opts = PrintOptions::default();
+    opts.timeouts.job = Duration::from_millis(350);
+    opts.timeouts.refusals = 20;
+    opts.timeouts.refusal_gap = Duration::from_millis(200);
+    let began = tokio::time::Instant::now();
+    let err = print(&session, PrintFlow::V5, &[label()], &opts, |_| {})
+        .await
+        .expect_err("retries should hit deadline");
+    assert!(matches!(err, JobError::DeadlineExceeded { .. }), "{err:?}");
+    assert!(began.elapsed() <= Duration::from_millis(600));
+
+    // 4. Transport failure on PrintEnd after an earlier non-transport failure surfaces the dead link.
+    let drop_slot: Arc<Mutex<Option<MockHandle>>> = Arc::default();
+    let drop_ref = Arc::clone(&drop_slot);
+    let (t, h) = MockTransport::new(Box::new(move |req: &Frame| match req.id {
+        0x01 => {
+            if let Some(h) = drop_ref.lock().unwrap().as_ref() {
+                h.disconnect();
+            }
+            vec![Frame::new(0x02, [0x00])]
+        }
+        _ => ok_reply(req),
+    }));
+    *drop_slot.lock().unwrap() = Some(h);
+    let session = Session::start(Box::new(t));
+    let mut opts = PrintOptions::default();
+    opts.timeouts.refusals = 1;
+    let err = print(&session, PrintFlow::V5, &[label()], &opts, |_| {})
+        .await
+        .expect_err("dead link during PrintEnd must surface");
+    assert!(
+        matches!(
+            err,
+            JobError::Session(SessionError::Transport(_) | SessionError::Ended)
+        ),
+        "expected transport/ended error, got {err:?}"
+    );
+}

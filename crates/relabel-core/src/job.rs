@@ -618,26 +618,41 @@ async fn accepted_step(
     wait: Duration,
     step: &'static str,
     t: &Timeouts,
+    started: Instant,
+    job_budget: Duration,
 ) -> Result<relabel_proto::Frame, JobError> {
     let attempts = t.refusals.max(1);
     for attempt in 1..=attempts {
-        let reply = session.request(frame.clone(), wait).await?;
+        check_deadline(started, job_budget)?;
+        let remaining = job_budget.saturating_sub(started.elapsed());
+        let reply = session.request(frame.clone(), wait.min(remaining)).await?;
         if reply.data != [0x00] {
             return Ok(reply);
         }
         if attempt < attempts {
-            tokio::time::sleep(t.refusal_gap).await;
+            check_deadline(started, job_budget)?;
+            let rem = job_budget.saturating_sub(started.elapsed());
+            tokio::time::sleep(t.refusal_gap.min(rem)).await;
         }
     }
     Err(JobError::Refused { step })
 }
 
-/// Validate every page's row packet wire lengths against the protocol frame
-/// ceiling and the session's single-write limit before sending setup or
-/// `PrintStart` frames.
+/// Validate every page's dimensions and row packet wire lengths against the
+/// protocol frame ceiling and the session's single-write limit before sending
+/// setup or `PrintStart` frames.
 fn check_page_frames(session: &Session, pages: &[EncodedPage]) -> Result<(), JobError> {
     let max = session.max_write();
     for page in pages {
+        if page.rows == 0 || page.cols == 0 || page.frames.is_empty() {
+            return Err(
+                crate::SessionError::from(relabel_proto::ProtoError::InvalidValue {
+                    what: "empty page",
+                    value: 0,
+                })
+                .into(),
+            );
+        }
         for frame in &page.frames {
             if frame.data.len() > relabel_proto::MAX_PAYLOAD {
                 return Err(
@@ -685,7 +700,19 @@ async fn one_job(
     after_print_end(session, flow).await;
 
     match (result, end) {
+        (Err(e), Err(end_err))
+            if !matches!(
+                e,
+                JobError::Session(crate::SessionError::Transport(_) | crate::SessionError::Ended)
+            ) && matches!(
+                end_err,
+                crate::SessionError::Transport(_) | crate::SessionError::Ended
+            ) =>
+        {
+            Err(end_err.into())
+        }
         (Err(e), _) => Err(e),
+        (Ok(()), Ok(reply)) if reply.data == [0x00] => Err(JobError::Refused { step: "PrintEnd" }),
         (Ok(()), Ok(_)) => Ok(()),
         (Ok(()), Err(e)) if !e.is_unsupported() => Err(e.into()),
         (Ok(()), Err(_)) => Ok(()),
@@ -718,8 +745,9 @@ async fn run(
     } else {
         [density, label_type]
     };
+    let budget = budget(t, pages.len());
     for (f, step, setting) in ordered {
-        match accepted_step(session, f, t.settings, step, t).await {
+        match accepted_step(session, f, t.settings, step, t, started, budget).await {
             Ok(_) => {}
             Err(JobError::Session(e)) if e.is_unsupported() => on_stage(Stage::Skipped(setting)),
             Err(e) => return Err(e),
@@ -732,7 +760,16 @@ async fn run(
         PrintFlow::V4 => payload::print_start::b1(total, opts.color),
         PrintFlow::V5 => payload::print_start::v4(total, opts.color, 0, 0),
     };
-    accepted_step(session, start, t.print_start, "PrintStart", t).await?;
+    accepted_step(
+        session,
+        start,
+        t.print_start,
+        "PrintStart",
+        t,
+        started,
+        budget,
+    )
+    .await?;
 
     // This flow's printers eat the first packet after PrintStart. Give them
     // something disposable so the one that gets eaten is not a real command.
@@ -744,7 +781,6 @@ async fn run(
     // Subscribe before uploading rows so coalesced PageEnd + PageIndex frames
     // and mid-upload 0xDB printer errors are queued instead of dropped.
     let mut events = session.events();
-    let budget = budget(t, pages.len());
     for page in pages {
         check_deadline(started, budget)?;
 

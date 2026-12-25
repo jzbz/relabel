@@ -239,13 +239,26 @@ fn a_copy_the_label_cuts_short_is_reported_and_the_rest_still_prints() {
 #[test]
 fn a_flip_the_label_cuts_short_turns_about_the_crease_and_loses_the_far_end() {
     let t = targets()[0];
-    let l = label(&feed_fold(200, 2), "\"flip\"", &ell());
+    // Include a mark near the crease (feed 150..180) alongside the far-end ell()
+    // so the truncated 120-dot flipped panel carries real ink while losing the far end.
+    let marks = format!("{}, {}", ell(), rect(3, 150, 12, 30, 16));
+    let l = label(&feed_fold(200, 2), "\"flip\"", &marks);
     let p = rasterise_plane(&l, &t).unwrap();
-    // 120 dots of room for a 200-dot panel: the destination dot next to the
-    // crease comes from the source dot next to it.
-    for d in 0..120 {
-        assert_eq!(dot(&p, &t, 200 + d, 40), dot(&p, &t, 199 - d, 55));
+    let mut inked_checked = 0usize;
+    for head in 0..96i32 {
+        for d in 0..120i32 {
+            let dst = dot(&p, &t, 200 + d, head);
+            let src = dot(&p, &t, 199 - d, 95 - head);
+            assert_eq!(dst, src, "mismatch at d={d}, head={head}");
+            if dst {
+                inked_checked += 1;
+            }
+        }
     }
+    assert!(
+        inked_checked > 0,
+        "flipped panel must contain non-blank dots"
+    );
 }
 
 #[test]

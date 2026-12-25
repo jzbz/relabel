@@ -139,7 +139,9 @@ pub(crate) fn rasterise_into_surface(
     let mut report = RenderReport::default();
 
     for kind in label.unrecognised() {
-        report.unrecognised.push(kind.to_string());
+        report
+            .unrecognised
+            .push(crate::document::cap_preview(kind, 256));
     }
 
     report.zone_shared = zone_plan(label, Zone::PAGE).1;
@@ -378,12 +380,23 @@ pub fn rasterise_preview(
     target: &Target,
 ) -> Result<(GreyMap, relabel_proto::BitPlane, RenderReport), RenderError> {
     let (grey, report) = rasterise(label, target)?;
+    let (grey, plane) = preview_of(label, target, grey);
+    Ok((grey, plane, report))
+}
+
+/// Turn an already-rasterised [`GreyMap`] into the folded `(grey, plane)` pair
+/// used by both [`rasterise_preview`] and [`crate::preflight::preflight_preview`].
+pub(crate) fn preview_of(
+    label: &Label,
+    target: &Target,
+    grey: GreyMap,
+) -> (GreyMap, relabel_proto::BitPlane) {
     let plane = plane_of(label, target, &grey);
     let grey = match media::plan(label) {
         Ok(Some(plan)) => media::repeat_grey(&grey, target, &plan),
         _ => grey,
     };
-    Ok((grey, plane, report))
+    (grey, plane)
 }
 
 /// Binarise, then repeat: one copy of that order, so the printing path and the

@@ -254,8 +254,8 @@ fn csv_gives_rows_to_a_label_whose_data_file_is_not_beside_it() {
     assert!(out.contains("nothing refused"), "{out}");
 }
 
-/// The size cap counts the bytes as they arrive: a character device reports no
-/// length to ask for.
+/// Non-regular files (devices and FIFOs) are refused without hanging or reading
+/// 64 MiB, and regular files past the cap are refused by size.
 #[cfg(unix)]
 #[test]
 fn a_file_without_end_is_refused() {
@@ -269,13 +269,24 @@ fn a_file_without_end_is_refused() {
         NOW,
     ]);
     assert_eq!(code, Some(1), "{out}{err}");
-    assert!(err.contains("longer than"), "{err}");
+    assert!(err.contains("not a regular file"), "{err}");
 
     let (code, out, err) = run(&["label", "/dev/zero", "--check"]);
     assert_eq!(code, Some(1), "{out}{err}");
-    assert!(err.contains("longer than"), "{err}");
+    assert!(err.contains("not a regular file"), "{err}");
 
     let (code, out, err) = run(&["print", "/dev/zero", "--dry-run"]);
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(err.contains("not a regular file"), "{err}");
+
+    // Oversized sparse regular file is refused immediately by metadata length.
+    let dir = scratch("oversized_regular_file_refused");
+    let huge = dir.join("huge.relabel");
+    std::fs::File::create(&huge)
+        .unwrap()
+        .set_len((64 << 20) + 1)
+        .unwrap();
+    let (code, out, err) = run(&["label", huge.to_str().unwrap(), "--check"]);
     assert_eq!(code, Some(1), "{out}{err}");
     assert!(err.contains("longer than"), "{err}");
 }
@@ -340,4 +351,27 @@ fn cli_error_messages_sanitise_control_and_bidi_in_label_paths() {
         !err.contains('\x1b') && !err.contains('\u{202e}'),
         "raw control or BiDi leaked to stderr: {err:?}"
     );
+    assert!(
+        err.contains("\\u{1b}") && err.contains("\\u{202e}"),
+        "expected escaped control and BiDi sequences in stderr: {err:?}"
+    );
+
+    // Nested subdirectories and Windows device names in data.path are refused.
+    for bad in ["sub/rows.csv", "CON.csv", "nul"] {
+        let f = dir.join("bad-binding.relabel");
+        std::fs::write(
+            &f,
+            format!(
+                r#"{{ "format": "relabel-label", "version": 1,
+                  "media": {{ "feed_tenths_mm": 400, "head_tenths_mm": 120 }},
+                  "canvas": {{ "feed": 320, "head": 96, "dpmm": {{ "num": 8, "den": 1 }} }},
+                  "data": {{ "kind": "csv_file", "path": "{bad}" }},
+                  "elements": [] }}"#
+            ),
+        )
+        .unwrap();
+        let (code, out, err) = run(&["label", f.to_str().unwrap(), "--check"]);
+        assert_eq!(code, Some(1), "{bad}: {out}{err}");
+        assert!(err.contains("not beside the label"), "{bad}: {err}");
+    }
 }

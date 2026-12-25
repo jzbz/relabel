@@ -563,14 +563,28 @@ fn element_count_and_id_bounds_and_writable_checks_hold() {
         Err(LoadError::MalformedElement { .. })
     ));
 
-    // 4. Control/BiDi chars in MalformedElement reason are sanitized.
+    // 4. Control/BiDi chars in MalformedElement reason and format tag are sanitized.
+    // Use an element whose `id` is a valid u32 and whose unknown-type or serde
+    // message embeds raw UTF-8 text from the JSON document (e.g. a bad variant).
     let hostile = r#"{
+        "format": "bad\u001b[31m\u202eformat", "version": 1,
+        "media": { "feed_tenths_mm": 400, "head_tenths_mm": 120 },
+        "canvas": { "feed": 320, "head": 96, "dpmm": { "num": 8, "den": 1 } },
+        "elements": []
+    }"#;
+    let err = Label::from_json(hostile).unwrap_err().to_string();
+    assert!(
+        !err.contains('\u{001b}') && !err.contains('\u{202e}') && err.contains("bad [31mformat"),
+        "{err:?}"
+    );
+    // And a MalformedElement whose unknown variant carries raw control/BiDi chars.
+    let hostile_el = r#"{
         "format": "relabel-label", "version": 1,
         "media": { "feed_tenths_mm": 400, "head_tenths_mm": 120 },
         "canvas": { "feed": 320, "head": 96, "dpmm": { "num": 8, "den": 1 } },
-        "elements": [{ "type": "rect", "id": "\u001b[31m\u202ebad", "frame": { "feed": 0, "head": 0, "feed_len": 10, "head_len": 10 } }]
+        "elements": [{ "type": "rect", "id": 1, "ink": "bad\u001b\u202e", "frame": { "feed": 0, "head": 0, "feed_len": 10, "head_len": 10 } }]
     }"#;
-    let err = Label::from_json(hostile).unwrap_err().to_string();
+    let err = Label::from_json(hostile_el).unwrap_err().to_string();
     assert!(
         !err.contains('\u{001b}') && !err.contains('\u{202e}'),
         "{err:?}"
@@ -970,6 +984,7 @@ fn a_damaged_binding_is_refused() {
     for bad in [
         serde_json::json!({ "kind": "csv_file", "path": 5 }),
         serde_json::json!({ "kind": "csv_file", "path": "a", "delimiter": "ab" }),
+        serde_json::json!({ "kind": "" }),
         serde_json::json!({ "path": "rows.csv" }),
         serde_json::json!("rows.csv"),
     ] {

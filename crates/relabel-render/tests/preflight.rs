@@ -566,16 +566,60 @@ fn a_hidden_element_that_cannot_bind_refuses_its_row() {
 #[test]
 fn preflight_caps_issue_name_length() {
     let mut l = variables();
-    if let Some(ElementOrRaw::Known(Element::Barcode(b))) = l.elements.get_mut(2) {
-        b.common.name = "n".repeat(10_000);
-    }
+    let Some(ElementOrRaw::Known(Element::Barcode(b))) = l.elements.get_mut(1) else {
+        panic!("expected Barcode at index 1 of variables.relabel");
+    };
+    b.common.name = "n".repeat(10_000);
     let rows = table(
         &["sku", "name"],
         &[&["THIS-SKU-IS-WAY-TOO-LONG-FOR-THE-LABEL-WIDTH", "A"]],
     );
     let p = preflight(&l, Some(&rows), &target(), n1()).unwrap();
     assert!(p.refused());
+    assert!(
+        p.issues.iter().any(|i| i.name.chars().count() == 256),
+        "expected truncated 256-char barcode name in issues: {:?}",
+        p.issues
+    );
     for i in &p.issues {
         assert!(i.name.chars().count() <= 256, "name len {}", i.name.len());
     }
+}
+
+#[test]
+fn preflight_caps_static_issues_and_preserves_refuse() {
+    let mut l = variables();
+    let keys: String = (0..3_000).map(|i| format!("{{k{i}}}")).collect();
+    if let Some(ElementOrRaw::Known(Element::Text(t))) = l.elements.get_mut(0) {
+        t.text = keys;
+    }
+    if let Some(ElementOrRaw::Known(Element::Barcode(b))) = l.elements.get_mut(1) {
+        b.data = "{missing_sku}".into();
+    }
+    let p = preflight(&l, None, &target(), n1()).unwrap();
+    assert!(p.refused(), "later symbol refusal must survive static cap");
+    assert!(
+        p.issues.len() <= 1_050,
+        "static issues should be bounded, got {}",
+        p.issues.len()
+    );
+}
+
+#[test]
+fn shadowed_dt_column_does_not_trigger_spurious_clock_only_refusal() {
+    let mut l = variables();
+    // Repeated {dt|YYYY-MM-DD HH:mm:ss} would exceed MAX_FIELD_BYTES if expanded
+    // with the clock, but a `dt` column containing empty strings shadows `{dt}`.
+    let repeated = "{dt|YYYY-MM-DD HH:mm:ss}".repeat(3_000);
+    l.elements.truncate(1);
+    if let Some(ElementOrRaw::Known(Element::Text(t))) = l.elements.get_mut(0) {
+        t.text = repeated;
+    }
+    let rows = table(&["dt"], &[&[""]]);
+    let p = preflight(&l, Some(&rows), &target(), n1()).unwrap();
+    assert!(
+        !p.refused(),
+        "shadowed dt column should not fail clock-only bind: {:?}",
+        p.issues
+    );
 }

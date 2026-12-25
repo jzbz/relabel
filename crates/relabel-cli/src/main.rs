@@ -37,16 +37,16 @@ struct Cli {
     #[arg(long, global = true)]
     device: Option<String>,
 
-    /// How long to scan for.
-    #[arg(long, global = true, default_value = "4")]
+    /// How long to scan for, in seconds (1..=300).
+    #[arg(long, global = true, default_value = "4", value_parser = clap::value_parser!(u64).range(1..=300))]
     scan_secs: u64,
 
     /// Dump the protocol log when the command finishes.
     #[arg(long, global = true)]
     trace: bool,
 
-    /// Milliseconds to wait between writes. Zero disables pacing.
-    #[arg(long, global = true)]
+    /// Milliseconds to wait between writes (0..=10000). Zero disables pacing.
+    #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(0..=10_000))]
     pace_ms: Option<u64>,
 
     #[command(subcommand)]
@@ -361,12 +361,15 @@ async fn run_cli() -> Result<()> {
     let mtu = transport.mtu();
     let session = Session::start(Box::new(transport));
 
-    let id = handshake(&session, &t).await?;
-    report_identity(&id, mtu);
-
-    let result = match prepared {
-        Some(p) => p.print(&session, &id).await,
-        None => run(&cli, &session, &id, &t).await,
+    let result = match handshake(&session, &t).await {
+        Ok(id) => {
+            report_identity(&id, mtu);
+            match prepared {
+                Some(p) => p.print(&session, &id).await,
+                None => run(&cli, &session, &id, &t).await,
+            }
+        }
+        Err(e) => Err(e.into()),
     };
 
     if cli.trace {
@@ -377,6 +380,7 @@ async fn run_cli() -> Result<()> {
             println!("{:>6}ms {dir} {:<22} {hex}", e.at_ms, e.name);
         }
     }
+    session.close().await;
     result
 }
 
@@ -439,12 +443,12 @@ async fn run(cli: &Cli, session: &Session, id: &Identity, t: &Timeouts) -> Resul
                 },
                 Err(e) => {
                     // Silence is a normal third state here, not a failure.
-                    println!("No tag information ({e}).");
+                    println!("No tag information ({}).", safe_terminal(&e.to_string()));
                     if id.rfid_broken() {
                         println!(
                             "This model's registry lists firmware {} as one where the tag read \
                              does not work, so this is the firmware rather than the roll.",
-                            id.software.as_deref().unwrap_or("?")
+                            safe_terminal(id.software.as_deref().unwrap_or("?"))
                         );
                     }
                 }
@@ -480,7 +484,7 @@ async fn run(cli: &Cli, session: &Session, id: &Identity, t: &Timeouts) -> Resul
                         .map(|b| format!("{b:02x}"))
                         .collect::<String>()
                 ),
-                Err(e) => println!("no reply: {e}"),
+                Err(e) => println!("no reply: {}", safe_terminal(&e.to_string())),
             }
             Ok(())
         }

@@ -372,6 +372,22 @@ async fn sleep_or_close(dur: Duration, closing: &mut watch::Receiver<bool>) -> b
     }
 }
 
+const MAX_HORIZON: Duration = Duration::from_secs(365 * 86_400);
+
+fn deadline_after(dur: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(dur.min(MAX_HORIZON))
+        .unwrap_or(now + Duration::from_secs(86_400))
+}
+
+async fn wait_pending_closed(pending: &mut Option<Pending>) {
+    if let Some(p) = pending.as_mut() {
+        p.reply.closed().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 struct Pending {
     expect: Expect,
     info_subtype: Option<u8>,
@@ -428,6 +444,13 @@ async fn run(
         // Fair select (not `biased;`) so a continuous flood of inbound
         // notifications cannot starve request timeouts or `Command::Close`.
         tokio::select! {
+            () = wait_pending_closed(&mut pending), if pending.is_some() => {
+                // Caller dropped its `Session::request` future before a reply
+                // arrived: drop the stale expectation so a subsequent reply
+                // routes to `events` instead of being swallowed.
+                pending = None;
+            }
+
             chunk = reader.recv() => {
                 let Some(chunk) = chunk else {
                     let _ = events.send(PrinterEvent::Disconnected);
@@ -480,7 +503,7 @@ async fn run(
                         // already queued, and a request still pending, is
                         // dropped on return, which its caller sees as Ended.
                         cmd.close();
-                        let _ = transport.close().await;
+                        let _ = tokio::time::timeout(DEFAULT_WRITE_TIMEOUT, transport.close()).await;
                         let _ = reply.send(());
                         return;
                     }
@@ -544,7 +567,7 @@ async fn run(
                                 break;
                             }
                             if !pace.is_zero() && i + 1 < writes.len() {
-                                let sleep = tokio::time::sleep_until(Instant::now() + pace);
+                                let sleep = tokio::time::sleep_until(deadline_after(pace));
                                 tokio::pin!(sleep);
                                 loop {
                                     if *closing.borrow() {
@@ -600,8 +623,14 @@ async fn run(
                         timeout,
                         reply,
                     } => {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        if pending.as_ref().is_some_and(|p| p.reply.is_closed()) {
+                            pending = None;
+                        }
                         record_out(&mut trace, started, id, &bytes);
-                        let deadline = Instant::now() + timeout;
+                        let deadline = deadline_after(timeout);
                         if let Err(e) =
                             write_bounded(transport.as_mut(), &bytes, timeout, &mut closing).await
                         {
@@ -610,6 +639,9 @@ async fn run(
                         }
                         if !pace.is_zero() && sleep_or_close(pace, &mut closing).await {
                             let _ = reply.send(Err(SessionError::Ended));
+                            continue;
+                        }
+                        if reply.is_closed() {
                             continue;
                         }
                         // A reply that beat this assignment is impossible: the
@@ -656,6 +688,11 @@ fn dispatch(
             return Some(code);
         }
         return None;
+    }
+
+    // Drop a stale expectation whose caller already cancelled `request()`.
+    if pending.as_ref().is_some_and(|p| p.reply.is_closed()) {
+        *pending = None;
     }
 
     // Match an explicit pending expectation first (e.g. 0x86 PrinterCheckLine

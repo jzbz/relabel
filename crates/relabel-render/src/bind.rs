@@ -124,7 +124,7 @@ pub fn parse_times(cell: &str) -> Result<u32, TimesError> {
         return Ok(1);
     }
     let refuse = || TimesError {
-        value: cell.to_string(),
+        value: crate::document::cap_preview(cell, 256),
     };
     let mut n: u32 = 0;
     for b in t.bytes() {

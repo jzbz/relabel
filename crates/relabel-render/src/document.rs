@@ -1315,13 +1315,32 @@ fn sanitize_error_text(s: &str) -> String {
     out
 }
 
+/// Truncate an untrusted diagnostic string to at most `max_chars` characters,
+/// appending `...` when truncated, so huge CSV cells or element tags cannot
+/// multiply into hundreds of megabytes via `Debug` formatting.
+pub(crate) fn cap_preview(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => {
+            let mut out = String::with_capacity(idx + 3);
+            out.push_str(&s[..idx]);
+            out.push_str("...");
+            out
+        }
+        None => s.to_string(),
+    }
+}
+
 /// Why a binding of a kind this build does not know cannot be carried along
 /// unread, if it cannot: it is a stranger's to keep only if it is an object
-/// naming a kind this build has never heard of. Checked on the way in and on
-/// the way out, because a label that saves and then will not load is worse
-/// than one that was never written.
+/// naming a non-empty kind this build has never heard of. Checked on the way in
+/// and on the way out, because a label that saves and then will not load is
+/// worse than one that was never written.
 fn damaged_binding(v: &Value) -> Option<String> {
-    match v.get("kind").and_then(Value::as_str) {
+    match v
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         None if !v.is_object() => Some("it is not an object".to_string()),
         None => Some("it has no kind".to_string()),
         Some(k) if KNOWN_BINDING_KINDS.contains(&k) => Some(sanitize_error_text(
@@ -1335,6 +1354,13 @@ fn damaged_binding(v: &Value) -> Option<String> {
 }
 
 impl Label {
+    /// Drop any preserved unknown fields attached to element `id`'s `frame`
+    /// object so reusing `id` for a brand-new element never resurrects fields
+    /// belonging to a previously deleted element.
+    pub fn drop_frame_strangers(&mut self, id: ElementId) {
+        self.strangers.0.remove(&Place::Frame(id));
+    }
+
     /// A blank label sized for a canvas.
     pub fn new(feed: i32, head: i32, dpmm: Dpmm) -> Label {
         Label {
@@ -1506,6 +1532,71 @@ impl Label {
         Ok(s)
     }
 
+    /// Like [`to_json`](Label::to_json), stopping serialisation immediately if
+    /// the output would exceed `max_bytes` (returning `Ok(None)`) instead of
+    /// buffering unbounded pretty-printed JSON in memory first.
+    pub fn to_json_capped(&self, max_bytes: usize) -> Result<Option<String>, LoadError> {
+        struct CappedBuf {
+            buf: Vec<u8>,
+            limit: usize,
+            exceeded: bool,
+        }
+        impl std::io::Write for CappedBuf {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if self.buf.len().saturating_add(data.len()) > self.limit {
+                    self.exceeded = true;
+                    return Err(std::io::Error::other("exceeded json byte cap"));
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        fn write_capped<T: Serialize>(val: &T, limit: usize) -> Result<Option<String>, LoadError> {
+            let mut w = CappedBuf {
+                buf: Vec::new(),
+                limit,
+                exceeded: false,
+            };
+            match serde_json::to_writer_pretty(&mut w, val) {
+                Ok(()) => Ok(Some(
+                    String::from_utf8(w.buf).expect("serde_json emits valid UTF-8"),
+                )),
+                Err(_) if w.exceeded => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        }
+
+        self.writable()?;
+        let limit = max_bytes.saturating_sub(1);
+        let Some(mut s) = write_capped(self, limit)? else {
+            return Ok(None);
+        };
+        if !self.strangers.0.is_empty() {
+            let ids = if self.strangers.has_frame_entries() {
+                self.frame_index()
+            } else {
+                std::collections::HashMap::new()
+            };
+            if self.strangers.live(self, &ids).next().is_some() {
+                let mut v: Value = serde_json::from_str(&s)?;
+                self.strangers.graft(self, &ids, &mut v);
+                let Some(grafted) = write_capped(&v, limit)? else {
+                    return Ok(None);
+                };
+                s = grafted;
+            }
+        }
+        if s.len().saturating_add(1) > max_bytes {
+            return Ok(None);
+        }
+        s.push('\n');
+        Ok(Some(s))
+    }
+
     /// Why [`to_json`](Label::to_json) would refuse this label, if it would:
     /// everything that would produce an unloadable file. An editor asks before
     /// it opens a save dialog, and says so when a label that will not save
@@ -1620,23 +1711,111 @@ impl Label {
     /// Approximate byte size of preserved nested unknown fields (`strangers`),
     /// for callers budgeting snapshot memory.
     pub fn strangers_approx_bytes(&self) -> usize {
-        use std::fmt::Write;
-        struct Count(usize);
-        impl Write for Count {
-            fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                self.0 = self.0.saturating_add(s.len());
-                Ok(())
-            }
-        }
         let mut total = 0usize;
         for keys in self.strangers.0.values() {
-            total = total.saturating_add(32);
-            for (k, v) in keys {
-                let mut c = Count(0);
-                let _ = write!(&mut c, "{v}");
-                total = total.saturating_add(24 + k.len()).saturating_add(c.0);
-            }
+            total = total
+                .saturating_add(32)
+                .saturating_add(approx_map_bytes(keys));
         }
+        total
+    }
+
+    /// Approximate heap byte footprint of this label, including embedded
+    /// artwork, unknown fields, and preserved nested strangers, computed
+    /// iteratively without JSON serialisation.
+    pub fn approx_heap_bytes(&self) -> usize {
+        let mut total = 512usize.saturating_add(self.format.len());
+        total = total.saturating_add(self.meta.title.len());
+        if let Some(s) = &self.meta.created {
+            total = total.saturating_add(s.len());
+        }
+        if let Some(s) = &self.meta.modified {
+            total = total.saturating_add(s.len());
+        }
+        if let Some(s) = &self.meta.app {
+            total = total.saturating_add(s.len());
+        }
+        if let Some(a) = &self.meta.authored_for
+            && let Some(m) = &a.model
+        {
+            total = total.saturating_add(m.len());
+        }
+        if let MediaShape::Unknown(v) = &self.media.shape {
+            total = total.saturating_add(approx_json_value_bytes(v));
+        }
+        if let Some(tail) = &self.media.tail
+            && let Axis::Unknown(v) = &tail.axis
+        {
+            total = total.saturating_add(approx_json_value_bytes(v));
+        }
+        if let Some(fold) = &self.media.fold
+            && let Axis::Unknown(v) = &fold.axis
+        {
+            total = total.saturating_add(approx_json_value_bytes(v));
+        }
+        if let Repeat::Unknown(v) = &self.repeat {
+            total = total.saturating_add(approx_json_value_bytes(v));
+        }
+        match &self.data {
+            Some(DataBinding::Known(KnownBinding::CsvFile(f))) => {
+                total = total
+                    .saturating_add(64usize.saturating_add(f.path.len()))
+                    .saturating_add(approx_map_bytes(&f.unknown));
+            }
+            Some(DataBinding::Unknown(v)) => {
+                total = total.saturating_add(64usize.saturating_add(approx_json_value_bytes(v)));
+            }
+            None => {}
+        }
+        for el in &self.elements {
+            total = total.saturating_add(match el {
+                ElementOrRaw::Known(e) => {
+                    let common = e.common();
+                    let body = match e {
+                        Element::Text(t) => {
+                            let extra = match &t.align {
+                                TextAlign::Unknown(s) => s.len(),
+                                _ => 0,
+                            } + match &t.weight {
+                                TextWeight::Unknown(s) => s.len(),
+                                _ => 0,
+                            } + match &t.raster {
+                                GlyphRaster::Unknown(s) => s.len(),
+                                _ => 0,
+                            };
+                            t.text.len() + t.family.len() + extra
+                        }
+                        Element::Barcode(b) => b.data.len() + b.symbology.len(),
+                        Element::Qr(q) => q.data.len(),
+                        Element::DataMatrix(d) => {
+                            let extra = match &d.size {
+                                DmSize::Unknown(s) => s.len(),
+                                _ => 0,
+                            };
+                            d.data.len() + extra
+                        }
+                        Element::Image(i) => {
+                            let extra = match &i.fit {
+                                ImageFit::Unknown(s) => s.len(),
+                                _ => 0,
+                            } + match &i.halftone {
+                                Some(ImageHalftone::Unknown(s)) => s.len(),
+                                _ => 0,
+                            };
+                            i.png.len() + i.path.len() + extra
+                        }
+                        Element::Rect(_) | Element::Line(_) => 0,
+                    };
+                    256usize
+                        .saturating_add(common.name.len())
+                        .saturating_add(body)
+                        .saturating_add(approx_map_bytes(&common.unknown))
+                }
+                ElementOrRaw::Raw(v) => 64usize.saturating_add(approx_json_value_bytes(v)),
+            });
+        }
+        total = total.saturating_add(approx_map_bytes(&self.unknown));
+        total = total.saturating_add(self.strangers_approx_bytes());
         total
     }
 
@@ -1666,6 +1845,42 @@ impl Label {
         }
         index
     }
+}
+
+fn approx_json_value_bytes(root: &Value) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        total = total.saturating_add(std::mem::size_of::<Value>());
+        match v {
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            Value::String(s) => {
+                total = total.saturating_add(s.len());
+            }
+            Value::Array(items) => {
+                total = total.saturating_add(24);
+                stack.extend(items.iter());
+            }
+            Value::Object(map) => {
+                total = total.saturating_add(48);
+                for (k, val) in map {
+                    total = total.saturating_add(24usize.saturating_add(k.len()));
+                    stack.push(val);
+                }
+            }
+        }
+    }
+    total
+}
+
+fn approx_map_bytes(map: &Map<String, Value>) -> usize {
+    let mut total = 0usize;
+    for (k, v) in map {
+        total = total
+            .saturating_add(24usize.saturating_add(k.len()))
+            .saturating_add(approx_json_value_bytes(v));
+    }
+    total
 }
 
 #[cfg(test)]

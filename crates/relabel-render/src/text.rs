@@ -37,11 +37,12 @@
 //!
 //! # Fonts
 //!
-//! Embedded, and nothing else: fontique's system backend is compiled out, so a
-//! label rasterises identically on every machine. That makes several failures
-//! silent in parley - no font, a font with no generic family mapped, a
-//! character the face has no glyph for - and each is turned into an error here,
-//! naming the characters where there are any to name.
+//! Embedded, and nothing else: `CollectionOptions { system_fonts: false, .. }`
+//! disables system font lookup at runtime so a label rasterises identically on
+//! every machine. That makes several failures silent in parley - no font, a
+//! font with no generic family mapped, a character the face has no glyph for -
+//! and each is turned into an error here, naming the characters where there are
+//! any to name.
 
 use crate::coverage::Coverage;
 use crate::document::{GlyphRaster, TextAlign, TextWeight};

@@ -504,11 +504,11 @@ pub(crate) fn classify(s: &Stats, resampled: bool, svg: bool) -> (ImageHalftone,
 /// holds no ink and never stands. Nothing joins unless `px`, `inked` and
 /// `strokes` each hold `w` by `h` bytes.
 pub fn join_thin_strokes(w: u32, h: u32, px: &mut [u8], inked: &[u8], strokes: &[u8]) -> u64 {
-    let (w, h) = (i64::from(w), i64::from(h));
     let dots = px.len();
-    if dots as u64 != (w * h) as u64 || inked.len() != dots || strokes.len() != dots {
+    if dots as u64 != u64::from(w) * u64::from(h) || inked.len() != dots || strokes.len() != dots {
         return 0;
     }
+    let (w, h) = (i64::from(w), i64::from(h));
     let index = |x: i64, y: i64| {
         if x >= 0 && y >= 0 && x < w && y < h {
             Some((y * w + x) as usize)
@@ -821,8 +821,15 @@ fn raster(
     // and one holding only its headers would cost a full decode first. A last scan
     // that is whole and lacks only the end marker looks the same until it is
     // decoded, so it is refused too, and the sentence says only what was found.
-    if format == ImageFormat::Jpeg && jpeg_ends_early(bytes) {
-        return Err(ArtworkError::JpegEndsEarly);
+    if format == ImageFormat::Jpeg {
+        if jpeg_ends_early(bytes) {
+            return Err(ArtworkError::JpegEndsEarly);
+        }
+        if jpeg_has_excessive_extended_xmp(bytes) {
+            return Err(ArtworkError::Decode(
+                "too many extended XMP segments in JPEG".into(),
+            ));
+        }
     }
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
@@ -831,6 +838,11 @@ fn raster(
     reader.limits(limits.clone());
     let mut dec = reader.into_decoder().map_err(image_error)?;
     let (w, h) = dec.dimensions();
+    if w == 0 || h == 0 {
+        return Err(ArtworkError::Decode(
+            "the image has zero width or height".into(),
+        ));
+    }
     if u64::from(w) * u64::from(h) > MAX_PIXELS {
         return Err(ArtworkError::TooManyPixels { w, h });
     }
@@ -846,6 +858,9 @@ fn raster(
             .unwrap_or(false),
         _ => false,
     };
+    if format == ImageFormat::WebP && animated {
+        check_animated_webp(bytes, &mut limits)?;
+    }
     // `decode()` makes this reservation; `into_decoder()`, which reading the
     // orientation needs, does not - and without it, a header alone can make
     // the decoder allocate gigabytes and abort the process.
@@ -870,14 +885,14 @@ fn raster(
     if dec.icc_profile().map_err(image_error)?.is_some() {
         notes.push(ImportNote::IccProfileIgnored);
     }
-    let mut img = DynamicImage::from_decoder(dec).map_err(image_error)?;
-    img.apply_orientation(orientation);
-
-    let (iw, ih) = img.dimensions();
+    let img = DynamicImage::from_decoder(dec).map_err(image_error)?;
+    let (raw_w, raw_h) = img.dimensions();
     let (lin, stats) = linear_grey(&img);
     drop(img);
-    let src = Lin::from_raw(iw, ih, lin)
+    let mut src = Lin::from_raw(raw_w, raw_h, lin)
         .ok_or_else(|| ArtworkError::Decode("the pixel count did not match the size".into()))?;
+    apply_orientation_lin(&mut src, orientation);
+    let (iw, ih) = src.dimensions();
     // Where the source's ink goes is wanted only if this is line art, which
     // the halftone choice resampled or not can already tell.
     let line_art = classify(&stats, true, false).0 == ImageHalftone::Threshold;
@@ -911,6 +926,27 @@ fn raster(
     })
 }
 
+fn apply_orientation_lin(src: &mut Lin, orientation: Orientation) {
+    match orientation {
+        Orientation::NoTransforms => {}
+        Orientation::Rotate90 => *src = imageops::rotate90(src),
+        Orientation::Rotate180 => imageops::rotate180_in_place(src),
+        Orientation::Rotate270 => *src = imageops::rotate270(src),
+        Orientation::FlipHorizontal => imageops::flip_horizontal_in_place(src),
+        Orientation::FlipVertical => imageops::flip_vertical_in_place(src),
+        Orientation::Rotate90FlipH => {
+            let mut rotated = imageops::rotate90(src);
+            imageops::flip_horizontal_in_place(&mut rotated);
+            *src = rotated;
+        }
+        Orientation::Rotate270FlipH => {
+            let mut rotated = imageops::rotate270(src);
+            imageops::flip_horizontal_in_place(&mut rotated);
+            *src = rotated;
+        }
+    }
+}
+
 /// Every pixel as linear light over white paper, and the statistics the
 /// halftone choice needs. Straight RGBA8, one pixel at a time, so no second
 /// copy of the whole image is made; a 16-bit source loses its low byte, which
@@ -919,11 +955,43 @@ fn linear_grey(img: &DynamicImage) -> (Vec<f32>, Stats) {
     let (w, h) = img.dimensions();
     let mut lin = Vec::with_capacity(w as usize * h as usize);
     let mut stats = Stats::default();
-    for (_, _, Rgba([r, g, b, a])) in img.pixels() {
-        let y = luma601(r, g, b);
-        let alpha = f32::from(a) / 255.0;
-        stats.add(y, a);
-        lin.push(to_linear(y) * alpha + (1.0 - alpha));
+    match img {
+        DynamicImage::ImageLuma8(buf) => {
+            for &y in buf.as_raw() {
+                stats.add(y, 255);
+                lin.push(to_linear(y));
+            }
+        }
+        DynamicImage::ImageLumaA8(buf) => {
+            for &[y, a] in buf.as_raw().as_chunks::<2>().0 {
+                let alpha = f32::from(a) / 255.0;
+                stats.add(y, a);
+                lin.push(to_linear(y) * alpha + (1.0 - alpha));
+            }
+        }
+        DynamicImage::ImageRgb8(buf) => {
+            for &[r, g, b] in buf.as_raw().as_chunks::<3>().0 {
+                let y = luma601(r, g, b);
+                stats.add(y, 255);
+                lin.push(to_linear(y));
+            }
+        }
+        DynamicImage::ImageRgba8(buf) => {
+            for &[r, g, b, a] in buf.as_raw().as_chunks::<4>().0 {
+                let y = luma601(r, g, b);
+                let alpha = f32::from(a) / 255.0;
+                stats.add(y, a);
+                lin.push(to_linear(y) * alpha + (1.0 - alpha));
+            }
+        }
+        _ => {
+            for (_, _, Rgba([r, g, b, a])) in img.pixels() {
+                let y = luma601(r, g, b);
+                let alpha = f32::from(a) / 255.0;
+                stats.add(y, a);
+                lin.push(to_linear(y) * alpha + (1.0 - alpha));
+            }
+        }
     }
     (lin, stats)
 }
@@ -956,6 +1024,9 @@ fn shape(
     line_art: bool,
 ) -> Result<Shaped, ArtworkError> {
     let (iw, ih) = src.dimensions();
+    if iw == 0 || ih == 0 {
+        return Err(ArtworkError::EmptyFrame);
+    }
     let (fw, fh) = match want {
         Want::Within(max) => {
             let (w, h) = shrink((iw, ih), max);
@@ -1412,25 +1483,115 @@ fn transpose<P: Pixel>(src: &Buf<P>) -> Buf<P> {
 /// stuffed zero nor a restart. Anything after the end marker is not looked at.
 /// False for markers that cannot be read, which the decoder then judges itself:
 /// only running out of bytes is ending early.
-fn jpeg_ends_early(b: &[u8]) -> bool {
-    let mut i = 2;
-    loop {
-        match b.get(i) {
-            None => return true,
-            Some(0xFF) => {}
-            Some(_) => return false,
+/// Guard against `image-webp` 0.2.5's animated `ANMF -> ALPH -> VP8` decoder
+/// allocating `frame_width * frame_height * 4` independently of the VP8X
+/// canvas size and panicking in `fill_rgba` when the VP8 bitstream dimensions
+/// disagree with the `ANMF` header.
+fn check_animated_webp(bytes: &[u8], limits: &mut Limits) -> Result<(), ArtworkError> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return Ok(());
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let fourcc = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let payload_start = pos + 8;
+        let Some(payload_end) = payload_start.checked_add(size) else {
+            return Err(ArtworkError::Decode("truncated WebP chunk".into()));
+        };
+        if payload_end > bytes.len() {
+            return Err(ArtworkError::Decode("truncated WebP chunk".into()));
         }
-        // Fill bytes before the marker.
+        if fourcc == b"ANMF" {
+            let p = &bytes[payload_start..payload_end];
+            if p.len() < 16 {
+                return Err(ArtworkError::Decode("truncated WebP ANMF header".into()));
+            }
+            let fw = 1 + (u32::from(p[6]) | (u32::from(p[7]) << 8) | (u32::from(p[8]) << 16));
+            let fh = 1 + (u32::from(p[9]) | (u32::from(p[10]) << 8) | (u32::from(p[11]) << 16));
+            if fw > MAX_SIDE || fh > MAX_SIDE {
+                return Err(ArtworkError::SideTooLong);
+            }
+            if u64::from(fw) * u64::from(fh) > MAX_PIXELS {
+                return Err(ArtworkError::TooManyPixels { w: fw, h: fh });
+            }
+            limits
+                .reserve(u64::from(fw) * u64::from(fh) * 4)
+                .map_err(image_error)?;
+
+            // Check the first frame's bitstream dimensions against ANMF header.
+            let mut sub = 16usize;
+            while sub + 8 <= p.len() {
+                let s_fourcc = &p[sub..sub + 4];
+                let s_size =
+                    u32::from_le_bytes([p[sub + 4], p[sub + 5], p[sub + 6], p[sub + 7]]) as usize;
+                let s_start = sub + 8;
+                let Some(s_end) = s_start.checked_add(s_size) else {
+                    break;
+                };
+                if s_end > p.len() {
+                    break;
+                }
+                if s_fourcc == b"VP8 " && s_size >= 10 {
+                    let vp8 = &p[s_start..s_end];
+                    if (vp8[0] & 1) == 0 && vp8[3..6] == [0x9d, 0x01, 0x2a] {
+                        let vw = u32::from(u16::from_le_bytes([vp8[6], vp8[7]]) & 0x3fff);
+                        let vh = u32::from(u16::from_le_bytes([vp8[8], vp8[9]]) & 0x3fff);
+                        if (vw, vh) != (fw, fh) {
+                            return Err(ArtworkError::Decode(
+                                "animated WebP frame dimensions do not match VP8 bitstream".into(),
+                            ));
+                        }
+                    }
+                    break;
+                }
+                if s_fourcc != b"ALPH" {
+                    break;
+                }
+                sub = s_end.saturating_add(s_size & 1);
+            }
+            break;
+        }
+        pos = payload_end.saturating_add(size & 1);
+    }
+    Ok(())
+}
+
+/// Find the next JPEG marker byte starting at `i`, skipping stray non-`0xFF`
+/// bytes and `0xFF 0x00` fill pairs the same way `zune-jpeg` (`strict_mode = false`)
+/// does so a single stray byte after SOI cannot bypass pre-decode guards.
+fn next_jpeg_marker(b: &[u8], mut i: usize) -> Option<(u8, usize)> {
+    while i < b.len() {
+        let rel = b[i..].iter().position(|&x| x == 0xFF)?;
+        i += rel;
         while b.get(i + 1) == Some(&0xFF) {
             i += 1;
         }
-        let Some(&marker) = b.get(i + 1) else {
+        let &marker = b.get(i + 1)?;
+        if marker == 0x00 {
+            i += 2;
+            continue;
+        }
+        return Some((marker, i + 2));
+    }
+    None
+}
+
+fn jpeg_ends_early(b: &[u8]) -> bool {
+    let mut i = 2;
+    loop {
+        let Some((marker, next)) = next_jpeg_marker(b, i) else {
             return true;
         };
-        i += 2;
+        i = next;
         match marker {
             0xD9 => return false,
-            0x01 | 0xD0..=0xD7 => continue,
+            0x01 | 0xD0..=0xD8 => continue,
             _ => {}
         }
         let Some(len) = b.get(i..i + 2) else {
@@ -1465,6 +1626,38 @@ fn jpeg_ends_early(b: &[u8]) -> bool {
     }
 }
 
+/// Cap Adobe Extended XMP APP1 segments before handing bytes to `zune-jpeg`,
+/// which re-sorts and scans every segment after every marker (`O(N^2)`).
+fn jpeg_has_excessive_extended_xmp(b: &[u8]) -> bool {
+    const PREFIX: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
+    const MAX_EXTENDED_XMP: usize = 64;
+    let mut i = 2;
+    let mut count = 0usize;
+    while let Some((marker, next)) = next_jpeg_marker(b, i) {
+        i = next;
+        match marker {
+            0xD9 | 0xDA => break,
+            0x01 | 0xD0..=0xD8 => continue,
+            _ => {}
+        }
+        let Some(len_bytes) = b.get(i..i + 2) else {
+            break;
+        };
+        let len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+        if len < 2 || i + len > b.len() {
+            break;
+        }
+        if marker == 0xE1 && b[i + 2..i + len].starts_with(PREFIX) {
+            count += 1;
+            if count > MAX_EXTENDED_XMP {
+                return true;
+            }
+        }
+        i += len;
+    }
+    false
+}
+
 /// The coefficient store a progressive JPEG's decoder allocates before it
 /// reads any scan: two bytes per coefficient, for every component, over the
 /// frame padded to whole 16-dot blocks - an upper bound, since subsampled
@@ -1472,31 +1665,29 @@ fn jpeg_ends_early(b: &[u8]) -> bool {
 /// for markers that cannot be read, which the decoder then refuses itself.
 fn progressive_jpeg_bytes(b: &[u8]) -> Option<u64> {
     let mut i = 2;
-    while i + 4 <= b.len() {
-        if b[i] != 0xFF {
+    while let Some((marker, next)) = next_jpeg_marker(b, i) {
+        i = next;
+        match marker {
+            0xD9 | 0xDA => return None,
+            0x01 | 0xD0..=0xD8 => continue,
+            _ => {}
+        }
+        let len_bytes = b.get(i..i + 2)?;
+        let len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+        if len < 2 {
             return None;
         }
-        let marker = b[i + 1];
-        if marker == 0xFF {
-            i += 1;
-            continue;
-        }
-        if matches!(marker, 0x01 | 0xD0..=0xD8) {
-            i += 2;
-            continue;
-        }
-        let len = usize::from(u16::from_be_bytes([b[i + 2], b[i + 3]]));
         if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
             if !matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE) {
                 return None;
             }
-            let f = b.get(i + 4..i + 10)?;
+            let f = b.get(i + 2..i + 8)?;
             let h = u64::from(u16::from_be_bytes([f[1], f[2]]));
             let w = u64::from(u16::from_be_bytes([f[3], f[4]]));
             let pad = |v: u64| v.div_ceil(16) * 16;
             return Some(pad(w) * pad(h) * u64::from(f[5]) * 2);
         }
-        i += 2 + len;
+        i = i.checked_add(len)?;
     }
     None
 }
@@ -1511,7 +1702,8 @@ fn progressive_jpeg_bytes(b: &[u8]) -> Option<u64> {
 pub fn from_stored(png: &str, limit: u64) -> Result<Artwork, ArtworkError> {
     // Room for base64 of an uncompressed PNG of `limit` grey dots, with its
     // overheads: anything longer holds more than any frame here could use.
-    let max_len = 4 * (8 * limit + (1 << 20)).div_ceil(3);
+    let alloc = limit.saturating_mul(8);
+    let max_len = alloc.saturating_add(1 << 20).div_ceil(3).saturating_mul(4);
     if png.len() as u64 > max_len {
         return Err(ArtworkError::StoredTooLong { bytes: png.len() });
     }
@@ -1530,7 +1722,7 @@ pub fn from_stored(png: &str, limit: u64) -> Result<Artwork, ArtworkError> {
     let mut limits = Limits::default();
     limits.max_image_width = Some(crate::text::MAX_SIDE);
     limits.max_image_height = Some(crate::text::MAX_SIDE);
-    limits.max_alloc = Some(8 * limit);
+    limits.max_alloc = Some(alloc);
     let dec =
         PngDecoder::with_limits(Cursor::new(&bytes[..]), limits.clone()).map_err(image_error)?;
     let (w, h) = dec.dimensions();
