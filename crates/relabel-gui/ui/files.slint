@@ -1,4 +1,5 @@
-import { Button, LineEdit, Palette } from "std-widgets.slint";
+import { LineEdit } from "std-widgets.slint";
+import { Theme, StudioButton, SectionCard, Divider } from "theme.slint";
 import { SizePreset } from "types.slint";
 
 // The two popups the file commands open inside the window: the question about
@@ -35,10 +36,13 @@ export component UnsavedQuestion inherits PopupWindow {
     }
 
     Rectangle {
-        background: Palette.background;
+        background: Theme.surface-bg;
         border-width: 1px;
-        border-color: Palette.border;
-        border-radius: 4px;
+        border-color: Theme.border-strong;
+        border-radius: Theme.r-lg;
+        drop-shadow-blur: 22px;
+        drop-shadow-offset-y: 6px;
+        drop-shadow-color: Theme.shadow-popup;
         accessible-role: AccessibleRole.groupbox;
         accessible-label: "Unsaved changes";
 
@@ -55,46 +59,87 @@ export component UnsavedQuestion inherits PopupWindow {
             }
 
             layout := VerticalLayout {
-                padding: 16px;
-                spacing: 12px;
-                Text {
-                    text: root.question;
-                    wrap: word-wrap;
-                    accessible-role: AccessibleRole.text;
-                    accessible-label: "Question";
-                    accessible-value: root.question;
-                    // Announced as it appears: the keyboard lands on Save, and a
-                    // button's own name does not say what is being asked.
-                    accessible-live-region: AccessibleLiveness.polite;
+                spacing: 0px;
+
+                // Header band
+                Rectangle {
+                    background: Theme.surface-subtle;
+                    border-top-left-radius: Theme.r-lg;
+                    border-top-right-radius: Theme.r-lg;
+                    HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        padding-top: 13px;
+                        padding-bottom: 11px;
+                        Text {
+                            text: "Unsaved changes";
+                            font-weight: 600;
+                            color: Theme.ink;
+                            accessible-role: AccessibleRole.none;
+                        }
+                    }
                 }
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: end;
-                    // Each described by the question, so a screen reader that
-                    // reads the button the keyboard is on reads what it answers.
-                    save := Button {
-                        text: "Save";
-                        primary: true;
-                        accessible-description: root.question;
-                        clicked => {
-                            root.close();
-                            root.reply(0);
-                        }
+                Divider {}
+
+                // Question body
+                VerticalLayout {
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    padding-top: 14px;
+                    padding-bottom: 16px;
+                    Text {
+                        text: root.question;
+                        color: Theme.ink;
+                        wrap: word-wrap;
+                        accessible-role: AccessibleRole.text;
+                        accessible-label: "Question";
+                        accessible-value: root.question;
+                        // Announced as it appears: the keyboard lands on Save, and a
+                        // button's own name does not say what is being asked.
+                        accessible-live-region: AccessibleLiveness.polite;
                     }
-                    Button {
-                        text: "Don't save";
-                        accessible-description: root.question;
-                        clicked => {
-                            root.close();
-                            root.reply(1);
+                }
+                Divider {}
+
+                // Footer actions
+                Rectangle {
+                    background: Theme.surface-subtle;
+                    border-bottom-left-radius: Theme.r-lg;
+                    border-bottom-right-radius: Theme.r-lg;
+                    HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        padding-top: 11px;
+                        padding-bottom: 12px;
+                        spacing: 8px;
+                        alignment: end;
+                        // Each described by the question, so a screen reader that
+                        // reads the button the keyboard is on reads what it answers.
+                        save := StudioButton {
+                            text: "Save";
+                            primary: true;
+                            description: root.question;
+                            clicked => {
+                                root.close();
+                                root.reply(0);
+                            }
                         }
-                    }
-                    Button {
-                        text: "Cancel";
-                        accessible-description: root.question;
-                        clicked => {
-                            root.close();
-                            root.reply(2);
+                        StudioButton {
+                            text: "Don't save";
+                            danger: true;
+                            description: root.question;
+                            clicked => {
+                                root.close();
+                                root.reply(1);
+                            }
+                        }
+                        StudioButton {
+                            text: "Cancel";
+                            description: root.question;
+                            clicked => {
+                                root.close();
+                                root.reply(2);
+                            }
                         }
                     }
                 }
@@ -138,7 +183,7 @@ export component NewLabelPane inherits PopupWindow {
     private property <bool> feed-left: false;
 
     close-policy: PopupClosePolicy.no-auto-close;
-    width: 480px;
+    width: 488px;
     height: layout.preferred-height;
 
     // A TextInput selects itself on focus only when Tab brought the keyboard (and
@@ -174,10 +219,13 @@ export component NewLabelPane inherits PopupWindow {
     }
 
     Rectangle {
-        background: Palette.background;
+        background: Theme.surface-bg;
         border-width: 1px;
-        border-color: Palette.border;
-        border-radius: 4px;
+        border-color: Theme.border-strong;
+        border-radius: Theme.r-lg;
+        drop-shadow-blur: 22px;
+        drop-shadow-offset-y: 6px;
+        drop-shadow-color: Theme.shadow-popup;
         accessible-role: AccessibleRole.groupbox;
         accessible-label: "New label";
 
@@ -200,131 +248,218 @@ export component NewLabelPane inherits PopupWindow {
             }
 
             layout := VerticalLayout {
-                padding: 16px;
-                spacing: 10px;
-                Text {
-                    text: "New label";
-                    font-weight: 600;
-                    // The group box already announces it.
-                    accessible-role: AccessibleRole.none;
+                spacing: 0px;
+
+                // Header band
+                Rectangle {
+                    background: Theme.surface-subtle;
+                    border-top-left-radius: Theme.r-lg;
+                    border-top-right-radius: Theme.r-lg;
+                    HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        padding-top: 13px;
+                        padding-bottom: 11px;
+                        spacing: 9px;
+                        Rectangle {
+                            width: 24px;
+                            height: 24px;
+                            border-radius: 6px;
+                            background: Theme.accent-tint;
+                            border-width: 1px;
+                            border-color: Theme.accent-border;
+                            accessible-role: AccessibleRole.none;
+                            Image {
+                                x: 5px;
+                                y: 5px;
+                                width: 14px;
+                                height: 14px;
+                                source: @image-url("icons/label.svg");
+                                colorize: Theme.accent;
+                                image-fit: contain;
+                                accessible-role: AccessibleRole.none;
+                            }
+                        }
+                        Text {
+                            text: "New label";
+                            font-weight: 600;
+                            color: Theme.ink;
+                            vertical-alignment: center;
+                            // The group box already announces it.
+                            accessible-role: AccessibleRole.none;
+                        }
+                    }
                 }
-                HorizontalLayout {
-                    spacing: 6px;
-                    Text {
-                        text: root.printer;
-                        wrap: word-wrap;
-                        horizontal-stretch: 1;
-                        vertical-alignment: center;
-                        accessible-role: AccessibleRole.text;
-                        accessible-label: "Printer";
-                        accessible-value: root.printer;
-                    }
-                    Button {
-                        text: "\u{2039}";
-                        accessible-label: "Previous model";
-                        accessible-description: "selects the previous printer model in the registry";
-                        clicked => {
-                            root.feed-left = true;
-                            root.cycle-model(-1, feed.text);
-                        }
-                    }
-                    Button {
-                        text: "\u{203a}";
-                        accessible-label: "Next model";
-                        accessible-description: "selects the next printer model in the registry";
-                        clicked => {
-                            root.feed-left = true;
-                            root.cycle-model(1, feed.text);
-                        }
-                    }
-                }
-                // Read-only, for the reason at the top of this component.
-                Text {
-                    text: root.across;
-                    wrap: word-wrap;
-                    accessible-role: AccessibleRole.text;
-                    accessible-label: "Across the head";
-                    accessible-value: root.across;
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: "Along the feed (mm)";
-                        vertical-alignment: center;
-                        accessible-role: AccessibleRole.none;
-                    }
-                    feed := LineEdit {
-                        accessible-label: "Along the feed, in millimetres";
-                        accessible-description: root.about;
-                        placeholder-text: "for example 40";
-                        // Also how a length written by an assistive technology
-                        // arrives (fluent/lineedit.slint:16).
-                        edited(text) => {
-                            root.feed-edited(text);
-                        }
-                        accepted(text) => {
-                            root.create();
-                        }
-                        changed has-focus => {
-                            if (self.has-focus && root.feed-left) {
-                                root.feed-left = false;
-                                self.select-all();
+                Divider {}
+
+                // Body
+                VerticalLayout {
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    padding-top: 14px;
+                    padding-bottom: 14px;
+                    spacing: 12px;
+
+                    // Target printer & printhead spec card
+                    SectionCard {
+                        VerticalLayout {
+                            padding: 11px;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: root.printer;
+                                    font-weight: 500;
+                                    color: Theme.ink;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                    accessible-role: AccessibleRole.text;
+                                    accessible-label: "Printer";
+                                    accessible-value: root.printer;
+                                }
+                                StudioButton {
+                                    compact: true;
+                                    text: "\u{2039}";
+                                    label: "Previous model";
+                                    description: "selects the previous printer model in the registry";
+                                    clicked => {
+                                        root.feed-left = true;
+                                        root.cycle-model(-1, feed.text);
+                                    }
+                                }
+                                StudioButton {
+                                    compact: true;
+                                    text: "\u{203a}";
+                                    label: "Next model";
+                                    description: "selects the next printer model in the registry";
+                                    clicked => {
+                                        root.feed-left = true;
+                                        root.cycle-model(1, feed.text);
+                                    }
+                                }
+                            }
+                            // Read-only, for the reason at the top of this component.
+                            Text {
+                                text: root.across;
+                                color: Theme.ink-muted;
+                                wrap: word-wrap;
+                                accessible-role: AccessibleRole.text;
+                                accessible-label: "Across the head";
+                                accessible-value: root.across;
                             }
                         }
                     }
-                }
-                Text {
-                    text: root.note;
-                    wrap: word-wrap;
-                    accessible-role: AccessibleRole.text;
-                    accessible-label: "Along the feed";
-                    accessible-value: root.note;
-                    // A refusal has no other channel, and blocks nothing.
-                    accessible-live-region: AccessibleLiveness.polite;
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: start;
-                    for p in root.presets: Button {
-                        text: p.text;
-                        accessible-label: p.name;
-                        accessible-description: p.says;
-                        clicked => {
-                            root.take(p.token);
+
+                    // Length input & readout
+                    VerticalLayout {
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                text: "Along the feed (mm)";
+                                color: Theme.ink-muted;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                                accessible-role: AccessibleRole.none;
+                            }
+                            feed := LineEdit {
+                                horizontal-stretch: 1;
+                                accessible-label: "Along the feed, in millimetres";
+                                accessible-description: root.about;
+                                placeholder-text: "for example 40";
+                                // Also how a length written by an assistive technology
+                                // arrives (fluent/lineedit.slint:16).
+                                edited(text) => {
+                                    root.feed-edited(text);
+                                }
+                                accepted(text) => {
+                                    root.create();
+                                }
+                                changed has-focus => {
+                                    if (self.has-focus && root.feed-left) {
+                                        root.feed-left = false;
+                                        self.select-all();
+                                    }
+                                }
+                            }
+                        }
+                        Text {
+                            text: root.note;
+                            color: Theme.ink;
+                            font-weight: 500;
+                            wrap: word-wrap;
+                            accessible-role: AccessibleRole.text;
+                            accessible-label: "Along the feed";
+                            accessible-value: root.note;
+                            // A refusal has no other channel, and blocks nothing.
+                            accessible-live-region: AccessibleLiveness.polite;
                         }
                     }
-                }
-                Text {
-                    text: root.hint;
-                    wrap: word-wrap;
-                    color: Palette.foreground.transparentize(35%);
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: end;
-                    Button {
-                        text: "Make ruler";
-                        accessible-description: "creates a millimetre calibration ruler for this printer";
-                        clicked => {
-                            root.close();
-                            root.make-ruler();
+
+                    // Roll presets
+                    if root.presets.length > 0: HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        for p in root.presets: StudioButton {
+                            compact: true;
+                            text: p.text;
+                            label: p.name;
+                            description: p.says;
+                            clicked => {
+                                root.take(p.token);
+                            }
                         }
                     }
-                    Button {
-                        text: "Create";
-                        primary: true;
-                        // What Create makes, as the note says it.
-                        accessible-description: root.note;
-                        clicked => {
-                            root.create();
-                        }
+
+                    Text {
+                        text: root.hint;
+                        wrap: word-wrap;
+                        color: Theme.ink-subtle;
                     }
-                    Button {
-                        text: "Cancel";
-                        accessible-description: "keeps the open label";
-                        clicked => {
-                            root.close();
-                            root.cancel();
+                }
+
+                Divider {}
+
+                // Footer bar
+                Rectangle {
+                    background: Theme.surface-subtle;
+                    border-bottom-left-radius: Theme.r-lg;
+                    border-bottom-right-radius: Theme.r-lg;
+                    HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        padding-top: 11px;
+                        padding-bottom: 12px;
+                        spacing: 8px;
+                        StudioButton {
+                            text: "Make ruler";
+                            description: "creates a millimetre calibration ruler for this printer";
+                            clicked => {
+                                root.close();
+                                root.make-ruler();
+                            }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            accessible-role: AccessibleRole.none;
+                        }
+                        StudioButton {
+                            text: "Create";
+                            primary: true;
+                            // What Create makes, as the note says it.
+                            description: root.note;
+                            clicked => {
+                                root.create();
+                            }
+                        }
+                        StudioButton {
+                            text: "Cancel";
+                            description: "keeps the open label";
+                            clicked => {
+                                root.close();
+                                root.cancel();
+                            }
                         }
                     }
                 }

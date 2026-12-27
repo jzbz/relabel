@@ -1,8 +1,9 @@
 import { ZoomButton } from "zoom.slint";
+import { Theme } from "theme.slint";
 import { Tool } from "types.slint";
 
 // The edit bar: one button for each kind an operator can add, and one that deletes
-// the selection.
+// the selection, housed in a unified elevated toolbar tray.
 //
 // The add buttons come from a model pushed once from `make::Kind`, so a face, the
 // name it announces and the chord it describes are spelled once, in Rust, beside
@@ -11,19 +12,41 @@ import { Tool } from "types.slint";
 // the surface to the first element. The default action is the assistive
 // technology's route to each, and the only one to Delete element, because Slint
 // has no delete action (i-slint-compiler typeregister.rs:257-283).
-export component EditBar {
+export component EditBar inherits Rectangle {
     in property <[Tool]> tools;
     callback add(token: int);
     callback delete-selected();
+
+    horizontal-stretch: 0;
+    min-height: 28px;
+    max-height: 28px;
+    background: Theme.surface-bg;
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: 7px;
+
     HorizontalLayout {
-        spacing: 4px;
+        padding-left: 2px;
+        padding-right: 2px;
+        spacing: 2px;
+        alignment: start;
         for tool in root.tools: ZoomButton {
+            grouped: true;
             text: tool.text;
             name: tool.name;
             keys: tool.keys;
             clicked => { root.add(tool.token); }
         }
+        if root.tools.length > 0: Rectangle {
+            y: 6px;
+            width: 1px;
+            height: 16px;
+            background: Theme.border-subtle;
+            accessible-role: AccessibleRole.none;
+        }
         ZoomButton {
+            grouped: true;
+            danger: true;
             text: "Delete";
             name: "Delete element";
             keys: "Delete";
@@ -32,11 +55,10 @@ export component EditBar {
     }
 }
 
-// The File bar: New, Open, Save, Save as, Print and About, from a model pushed once
-// from `filing::Want`, for the edit bar's reason. ZoomButtons for its reason too:
-// the six chords reach them from anywhere, so none costs a Tab stop on the way to
-// the canvas, and the default action is the assistive technology's route.
-export component FileBar {
+// The File bar: New, Open, Save, Save as, Print, About, Label, and Printer, from
+// a model pushed once from `filing::Want`, housed in an elevated toolbar tray
+// with Print highlighted as the primary indigo action pill.
+export component FileBar inherits Rectangle {
     in property <[Tool]> tools;
     callback command(token: int);
     // A button's height whether or not the model has arrived: a window whose files
@@ -44,10 +66,20 @@ export component FileBar {
     // take a share of the column's height from the view.
     min-height: 28px;
     max-height: 28px;
+    background: root.tools.length > 0 ? Theme.surface-bg : transparent;
+    border-width: root.tools.length > 0 ? 1px : 0px;
+    border-color: Theme.border;
+    border-radius: 7px;
+
     HorizontalLayout {
-        spacing: 4px;
+        padding-left: root.tools.length > 0 ? 2px : 0px;
+        padding-right: root.tools.length > 0 ? 2px : 0px;
+        spacing: 2px;
         alignment: start;
         for tool in root.tools: ZoomButton {
+            grouped: true;
+            // Token 4 is `filing::Want::Preview` ("Print"), styled as the focal action.
+            accent: tool.token == 4;
             text: tool.text;
             name: tool.name;
             keys: tool.keys;

@@ -1,4 +1,5 @@
 import { Designer, DefaultWindow } from "shell.slint";
+import { Theme } from "theme.slint";
 import { ElRow, InsSlot, Tool, Grips, SizePreset, IssueRow, ChoiceRow, MediaForm } from "types.slint";
 
 // Only what the compiled root exports becomes a Rust type.
@@ -235,6 +236,7 @@ export component AppWindow inherits Window {
     // unsaved mark follows every edit, undo and save.
     in property <string> doc-title: "relabel";
     title: root.doc-title;
+    background: Theme.window-bg;
     // From the shell's global, which the test probe is sized from too.
     preferred-width: DefaultWindow.width;
     preferred-height: DefaultWindow.height;

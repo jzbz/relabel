@@ -1,4 +1,5 @@
 import { Designer, DefaultWindow } from "../shell.slint";
+import { Theme } from "../theme.slint";
 import { ElRow, InsSlot, Tool, Grips, SizePreset, IssueRow, ChoiceRow, MediaForm } from "../types.slint";
 
 export { ElRow, InsSlot, Tool, Grips, SizePreset, IssueRow, ChoiceRow, MediaForm, DefaultWindow }
@@ -251,7 +252,7 @@ export component InsProbe inherits Window {
     in property <length> probe-height: DefaultWindow.height;
     width: root.probe-width;
     height: root.probe-height;
-    background: #ffffff;
+    background: Theme.window-bg;
 
     shell := Designer {
         // A component with no base of its own is placed at its preferred size

@@ -1,0 +1,265 @@
+import { Palette } from "std-widgets.slint";
+
+// Design tokens and reusable studio primitives for relabel.
+//
+// Palette DNA drawn from the application icon (desktop/bz.jz.relabel.svg):
+// archival thermal paper, cool technical drafting mat, crisp deep ink, and
+// restrained precision indigo-cobalt accents. Automatically follows the
+// platform's light/dark colour scheme through `Palette.color-scheme`.
+export global Theme {
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    // --- Surfaces ---
+    // Light window-bg keeps sum(r,g,b) well above 600 so overflow pixel checks
+    // never confuse chrome with label ink, while giving crisp separation behind
+    // elevated pure-white studio cards.
+    out property <color> window-bg: root.dark ? #12151b : #f1f4f8;
+    out property <color> surface-bg: root.dark ? #1b2029 : #ffffff;
+    out property <color> surface-subtle: root.dark ? #161a22 : #f7f9fc;
+    out property <color> recessed-bg: root.dark ? #0e1117 : #e7ecf3;
+    out property <color> mat-bg: root.dark ? #0d1016 : #e5eaf2;
+    out property <color> paper-edge: root.dark ? #3a4457 : #c4cddb;
+
+    // --- Controls ---
+    out property <color> control-bg: root.dark ? #232a37 : #ffffff;
+    out property <color> control-hover: root.dark ? #2c3546 : #f2f5fa;
+    out property <color> control-press: root.dark ? #343f54 : #e4ebf5;
+    out property <color> control-disabled-bg: root.dark ? #1a1f28 : #f4f6f9;
+
+    // --- Borders ---
+    out property <color> border: root.dark ? #2d3647 : #d4dce7;
+    out property <color> border-strong: root.dark ? #3f4c63 : #bcc6d6;
+    out property <color> border-subtle: root.dark ? #232a37 : #e4e9f1;
+
+    // --- Typography / Ink ---
+    out property <color> ink: root.dark ? #edf1f7 : #141923;
+    out property <color> ink-muted: root.dark ? #9aa6ba : #4e5a6d;
+    out property <color> ink-subtle: root.dark ? #717e94 : #78859a;
+    out property <color> ink-disabled: root.dark ? #556074 : #a0abb9;
+
+    // --- Precision Indigo-Cobalt Accent ---
+    out property <color> accent: root.dark ? #3466d6 : #2453b5;
+    out property <color> accent-hover: root.dark ? #4275e6 : #1d4496;
+    out property <color> accent-press: root.dark ? #2955b8 : #173678;
+    out property <color> accent-text: root.dark ? #6fa1ff : #2453b5;
+    out property <color> accent-fg: #ffffff;
+    out property <color> accent-tint: root.dark ? #5b8ef722 : #2453b514;
+    out property <color> accent-tint-hover: root.dark ? #5b8ef736 : #2453b522;
+    out property <color> accent-border: root.dark ? #5b8ef777 : #2453b555;
+
+    // --- Semantic Status Tones ---
+    out property <color> ok: root.dark ? #34d399 : #0e8a52;
+    out property <color> ok-tint: root.dark ? #34d39920 : #0e8a5216;
+    out property <color> ok-border: root.dark ? #34d39955 : #0e8a5248;
+
+    out property <color> warn: root.dark ? #fbbf24 : #b45309;
+    out property <color> warn-tint: root.dark ? #fbbf241f : #d9770615;
+    out property <color> warn-border: root.dark ? #fbbf2455 : #d9770655;
+
+    out property <color> danger: root.dark ? #f87171 : #c81e1e;
+    out property <color> danger-tint: root.dark ? #f8717120 : #dc262614;
+    out property <color> danger-hover: root.dark ? #f8717133 : #dc262624;
+    out property <color> danger-border: root.dark ? #f8717160 : #dc262655;
+
+    // --- Shadows & Radii ---
+    out property <color> shadow-popup: root.dark ? #00000078 : #0d162626;
+    out property <color> shadow-card: root.dark ? #00000044 : #0d16260f;
+    out property <length> r-sm: 6px;
+    out property <length> r-md: 8px;
+    out property <length> r-lg: 11px;
+}
+
+// A crisp, keyboard-focusable studio button for dialogs and panes.
+// Supports neutral, primary (indigo-cobalt), subtle (tinted), and danger tones,
+// with accessible name/description, Space/Return activation, and clear focus ring.
+export component StudioButton inherits Rectangle {
+    in property <string> text;
+    in property <string> label: "";
+    in property <string> description: "";
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> compact: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    private property <length> h-pad: root.compact ? 9px : 13px;
+    private property <length> btn-h: root.compact ? 26px : 30px;
+
+    horizontal-stretch: 0;
+    min-width: Math.max(root.compact ? 28px : 58px, face.preferred-width + 2 * root.h-pad);
+    min-height: root.btn-h;
+    max-height: root.btn-h;
+    border-radius: Theme.r-sm;
+    border-width: scope.has-focus ? 2px : 1px;
+    border-color: !root.enabled
+        ? Theme.border-subtle
+        : scope.has-focus
+            ? (root.primary ? #93b4ff : Theme.accent)
+            : root.primary
+                ? Theme.accent
+                : root.danger
+                    ? Theme.danger-border
+                    : (touch.has-hover ? Theme.border-strong : Theme.border);
+    background: !root.enabled
+        ? Theme.control-disabled-bg
+        : root.primary
+            ? (touch.pressed ? Theme.accent-press : touch.has-hover ? Theme.accent-hover : Theme.accent)
+            : root.danger
+                ? (touch.pressed ? Theme.danger-hover : touch.has-hover ? Theme.danger-hover : Theme.danger-tint)
+                : (touch.pressed ? Theme.control-press : touch.has-hover ? Theme.control-hover : Theme.control-bg);
+
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.label != "" ? root.label : root.text;
+    accessible-description: root.description;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
+    forward-focus: scope;
+
+    scope := FocusScope {
+        enabled: root.enabled;
+        focus-on-tab-navigation: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == Key.Space)) {
+                root.clicked();
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+    }
+
+    face := Text {
+        x: root.h-pad;
+        width: Math.max(0px, parent.width - 2 * root.h-pad);
+        height: parent.height;
+        text: root.text;
+        font-weight: root.primary ? 600 : 500;
+        color: !root.enabled
+            ? Theme.ink-disabled
+            : root.primary
+                ? Theme.accent-fg
+                : root.danger
+                    ? Theme.danger
+                    : Theme.ink;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: AccessibleRole.none;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+    }
+}
+
+// A recessed pill rail holding `SegmentedItem` choices.
+export component SegmentedRail inherits Rectangle {
+    background: Theme.recessed-bg;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    @children
+}
+
+// One mutually exclusive option inside a `SegmentedRail`.
+export component SegmentedItem inherits Rectangle {
+    in property <string> text;
+    in property <string> label: "";
+    in property <string> description: "";
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    min-width: Math.max(36px, face.preferred-width + 18px);
+    min-height: 24px;
+    max-height: 24px;
+    border-radius: 5px;
+    border-width: scope.has-focus ? 2px : (root.active ? 1px : 0px);
+    border-color: scope.has-focus
+        ? Theme.accent
+        : (root.active ? Theme.border : transparent);
+    background: root.active
+        ? Theme.surface-bg
+        : (touch.pressed ? Theme.control-press : touch.has-hover ? Theme.control-hover : transparent);
+    drop-shadow-blur: root.active ? 3px : 0px;
+    drop-shadow-offset-y: root.active ? 1px : 0px;
+    drop-shadow-color: root.active ? Theme.shadow-card : transparent;
+
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.label != "" ? root.label : root.text;
+    accessible-description: root.description != ""
+        ? root.description
+        : (root.active ? "selected" : "selects this option");
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
+    forward-focus: scope;
+
+    scope := FocusScope {
+        enabled: root.enabled;
+        focus-on-tab-navigation: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == Key.Space)) {
+                root.clicked();
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+    }
+
+    face := Text {
+        x: 8px;
+        width: Math.max(0px, parent.width - 16px);
+        height: parent.height;
+        text: root.text;
+        font-weight: root.active ? 600 : 400;
+        color: !root.enabled
+            ? Theme.ink-disabled
+            : root.active
+                ? Theme.accent-text
+                : (touch.has-hover ? Theme.ink : Theme.ink-muted);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: AccessibleRole.none;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+    }
+}
+
+// A subtle recessed card used to group related fields and actions inside panes.
+export component SectionCard inherits Rectangle {
+    background: Theme.surface-subtle;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    border-radius: Theme.r-md;
+    @children
+}
+
+// Quiet hairline rule for separating header, body, and footer bands.
+export component Divider inherits Rectangle {
+    height: 1px;
+    background: Theme.border-subtle;
+}

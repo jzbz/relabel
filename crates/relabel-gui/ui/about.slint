@@ -1,4 +1,5 @@
-import { AboutSlint, Button, Palette } from "std-widgets.slint";
+import { AboutSlint } from "std-widgets.slint";
+import { Theme, StudioButton } from "theme.slint";
 
 // One of relabel's lines: plain text, read under its own name, and the value
 // read is the text drawn. A Tab stop only while `stop` is set, which the pane sets
@@ -12,11 +13,12 @@ import { AboutSlint, Button, Palette } from "std-widgets.slint";
 component AboutLine inherits Rectangle {
     in property <string> name;
     in property <string> text;
-    in property <brush> ink: Palette.foreground;
+    in property <brush> ink: Theme.ink;
     in property <bool> stop;
 
+    border-radius: 4px;
     border-width: line-focus.has-focus ? 1px : 0px;
-    border-color: Palette.accent-background;
+    border-color: Theme.accent;
     accessible-role: AccessibleRole.text;
     accessible-label: root.name;
     accessible-value: shown.text;
@@ -52,15 +54,9 @@ component AboutLine inherits Rectangle {
 // level menu of the Application"
 // (packaging/licenses/LicenseRef-Slint-Royalty-free-2.0.md:25). relabel has no
 // menu bar; this pane opens from the File bar, its top level, which is read as
-// that menu (THIRD-PARTY.md says so, and that the reading is relabel's own). The licence names the widget itself, so it is
-// imported, never redrawn, and nothing here sets or covers any part of it.
-//
-// A popup in the file popups' one place, for their reasons (files.slint): no-auto-
-// close, so a click elsewhere reaches nothing and no chord acts on the document
-// behind it; Escape closes it through its own FocusScope; Tab goes round inside
-// it; and the handler that ends it closes it before it calls out. Slint 1.19 has no
-// dialog role (i-slint-common enums.rs:467-535), so it is a group box named for
-// what it is.
+// that menu (THIRD-PARTY.md says so, and that the reading is relabel's own). The
+// licence names the widget itself, so it is imported, never redrawn, and nothing
+// here sets or covers any part of it.
 export component AboutPane inherits PopupWindow {
     in property <string> version;
     in property <string> copyright;
@@ -82,7 +78,7 @@ export component AboutPane inherits PopupWindow {
     callback closed();
 
     close-policy: PopupClosePolicy.no-auto-close;
-    width: 440px;
+    width: 452px;
     height: Math.min(layout.preferred-height, root.room);
 
     // Close has the keyboard, so Return and Escape both close, and a screen reader
@@ -142,10 +138,13 @@ export component AboutPane inherits PopupWindow {
     }
 
     Rectangle {
-        background: Palette.background;
+        background: Theme.surface-bg;
         border-width: 1px;
-        border-color: Palette.border;
-        border-radius: 4px;
+        border-color: Theme.border-strong;
+        border-radius: Theme.r-lg;
+        drop-shadow-blur: 22px;
+        drop-shadow-offset-y: 6px;
+        drop-shadow-color: Theme.shadow-popup;
         accessible-role: AccessibleRole.groupbox;
         accessible-label: "About relabel";
 
@@ -208,18 +207,26 @@ export component AboutPane inherits PopupWindow {
                         width: body.width;
                         height: Math.max(body.height, self.min-height);
                         spacing: root.gap;
-                        heading := Text {
-                            text: "relabel";
-                            font-weight: 600;
-                            // The group box already announces it.
-                            accessible-role: AccessibleRole.none;
+                        heading := HorizontalLayout {
+                            spacing: 8px;
+                            Image {
+                                width: 20px;
+                                height: 20px;
+                                source: @image-url("../desktop/bz.jz.relabel.svg");
+                                image-fit: contain;
+                                accessible-role: AccessibleRole.none;
+                            }
+                            Text {
+                                text: "relabel";
+                                font-weight: 700;
+                                color: Theme.ink;
+                                vertical-alignment: center;
+                                // The group box already announces it.
+                                accessible-role: AccessibleRole.none;
+                            }
                         }
-                        // relabel's lines (AboutLine), the part of the pane that
-                        // gives way first when the window is short: they scroll, by
-                        // the arrows and the page keys (above), the pointer, or Tab,
-                        // which while they do not all fit stops on each and brings it
-                        // into view. Where they fit, nothing acts on any of them and
-                        // Close is the only Tab stop.
+                        // relabel's lines (AboutLine), housed in a soft card tint,
+                        // scrolling smoothly when short windows require it.
                         lines := Flickable {
                             vertical-stretch: 1;
                             min-height: root.squeezed ? texts.preferred-height : root.lines-least;
@@ -227,73 +234,61 @@ export component AboutPane inherits PopupWindow {
                             max-height: texts.preferred-height;
                             content-width: self.width;
                             content-height: texts.preferred-height;
-                            texts := VerticalLayout {
+                            texts := Rectangle {
                                 width: parent.width;
                                 height: self.preferred-height;
-                                spacing: 4px;
-                                AboutLine {
-                                    name: "Version";
-                                    text: root.version;
-                                    stop: root.clipped;
-                                }
-                                AboutLine {
-                                    name: "Copyright";
-                                    text: root.copyright;
-                                    stop: root.clipped;
-                                }
-                                AboutLine {
-                                    name: "Licence";
-                                    text: root.licence;
-                                    stop: root.clipped;
-                                }
-                                AboutLine {
-                                    name: "Repository";
-                                    text: root.repository;
-                                    stop: root.clipped;
-                                }
-                                AboutLine {
-                                    name: "Third-party notices";
-                                    text: root.notices;
-                                    stop: root.clipped;
-                                }
-                                AboutLine {
-                                    name: "Trademark";
-                                    text: root.trademark;
-                                    ink: Palette.foreground.transparentize(35%);
-                                    stop: root.clipped;
+                                background: Theme.surface-subtle;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+                                border-radius: Theme.r-md;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 4px;
+                                    AboutLine {
+                                        name: "Version";
+                                        text: root.version;
+                                        stop: root.clipped;
+                                    }
+                                    AboutLine {
+                                        name: "Copyright";
+                                        text: root.copyright;
+                                        ink: Theme.ink-muted;
+                                        stop: root.clipped;
+                                    }
+                                    AboutLine {
+                                        name: "Licence";
+                                        text: root.licence;
+                                        ink: Theme.ink-muted;
+                                        stop: root.clipped;
+                                    }
+                                    AboutLine {
+                                        name: "Repository";
+                                        text: root.repository;
+                                        ink: Theme.accent-text;
+                                        stop: root.clipped;
+                                    }
+                                    AboutLine {
+                                        name: "Third-party notices";
+                                        text: root.notices;
+                                        ink: Theme.ink-muted;
+                                        stop: root.clipped;
+                                    }
+                                    AboutLine {
+                                        name: "Trademark";
+                                        text: root.trademark;
+                                        ink: Theme.ink-subtle;
+                                        stop: root.clipped;
+                                    }
                                 }
                             }
                         }
-                        // The widget takes all of its parent's height as its
-                        // preferred height (about-slint.slint:7-8), which inside
-                        // this layout would be the layout's own, and the pane is as
-                        // tall as the layout wants: a loop. So it sits in a box of a
-                        // height of its own, as wide as the pane, and fills it.
-                        // Inside, its line takes the height it needs and its logo the
-                        // rest, at least 48 px (about-slint.slint:17-28), and keeps
-                        // its shape: 156 px leaves the logo about the 97 px its SVG
-                        // is drawn at. While the pane is squeezed the box is shorter
-                        // where the room is (`badge-height`), never below the
-                        // widget's own least. The line, and the click that opens
-                        // slint.dev, are the widget's own. That click is the
-                        // pointer's alone - the widget has no focus or action of its
-                        // own - and the address it opens is in the line a screen
-                        // reader reads.
-                        //
-                        // A Tab stop only while everything above Close scrolls, for
-                        // the lines' reason (AboutLine): a widget scrolled wholly
-                        // away is hidden to a screen reader, and Tab brings it into
-                        // view. The FocusScope lies beneath the widget, so it covers
-                        // none of it and takes none of its clicks, and is no taller
-                        // than the part that scrolls, so Tab brings as much of the
-                        // widget as fits into view from its top: tried headless, Tab
-                        // lost the keyboard at a stop taller than the part that
-                        // scrolls and wholly out of view. Its border is the box's,
-                        // drawn beneath the widget, which paints no background.
+                        // Unaltered Slint AboutSlint widget, as required by Slint's
+                        // royalty-free licence.
                         Rectangle {
                             height: root.badge-height;
+                            border-radius: Theme.r-sm;
                             border-width: badge-focus.has-focus ? 1px : 0px;
-                            border-color: Palette.accent-background;
+                            border-color: Theme.accent;
                             accessible-role: AccessibleRole.groupbox;
                             accessible-label: "About Slint";
                             forward-focus: badge-focus;
@@ -314,10 +309,10 @@ export component AboutPane inherits PopupWindow {
                 }
                 buttons := HorizontalLayout {
                     alignment: end;
-                    close := Button {
+                    close := StudioButton {
                         text: "Close";
                         primary: true;
-                        accessible-description: "returns to the label";
+                        description: "returns to the label";
                         clicked => {
                             root.close();
                             root.closed();

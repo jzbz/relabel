@@ -991,7 +991,17 @@ macro_rules! impl_print_host {
     ($win:ty, $issue:path, $choice:path) => {
         impl $crate::rows::IssueItem for $issue {
             fn of(text: &str) -> $issue {
-                $issue { text: text.into() }
+                let tone = if text.starts_with("Refused:") {
+                    2
+                } else if text.starts_with("Warning:") {
+                    1
+                } else {
+                    0
+                };
+                $issue {
+                    text: text.into(),
+                    tone,
+                }
             }
             fn text(&self) -> &str {
                 self.text.as_str()

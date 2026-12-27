@@ -1,4 +1,5 @@
 import { ElRow, Grips } from "types.slint";
+import { Theme } from "theme.slint";
 
 // The label as dots, with a frame round every element the operator can move.
 //
@@ -195,6 +196,23 @@ export component LabelCanvas {
             property <length> sight-right: self.view-right - 1phx;
             property <length> sight-bottom: self.view-bottom - 1phx;
 
+            // Crisp physical thermal-paper edge and subtle elevation shadow
+            // strictly outside the label plane so interior paper pixels remain
+            // untouched pure white.
+            if root.plane-px-w > 0 && root.plane-px-h > 0: Rectangle {
+                x: -1phx;
+                y: -1phx;
+                width: root.plane-px-w * 1phx + 2phx;
+                height: root.plane-px-h * 1phx + 2phx;
+                background: #ffffff;
+                border-width: 1phx;
+                border-color: Theme.paper-edge;
+                drop-shadow-blur: 10px;
+                drop-shadow-offset-y: 3px;
+                drop-shadow-color: Theme.shadow-card;
+                accessible-role: none;
+            }
+
             Image {
                 x: 0phx;
                 y: 0phx;
@@ -246,14 +264,16 @@ export component LabelCanvas {
                 // display scale - 1px would be two pixels at 2x and one and a
                 // quarter at 1.25x.
                 background: root.selected == row.id
-                    ? (row.keepout == 0 ? #1a6dd41f : #d418181f)
-                    : #00000000;
+                    ? (row.keepout == 0 ? #2453b518 : #dc26261c)
+                    : (grab.has-hover ? #2453b50d : #00000000);
                 border-width: root.selected == row.id ? 2phx : 1phx;
                 border-color: row.keepout != 0
-                    ? #d41818
+                    ? #dc2626
                     : (root.selected == row.id
-                        ? #1a6dd4
-                        : (row.locked ? #8a8a8a : #33333388));
+                        ? #2453b5
+                        : (grab.has-hover
+                            ? #2453b5aa
+                            : (row.locked ? #94a3b8aa : #47556966)));
 
                 accessible-role: list-item;
                 accessible-item-index: i;
@@ -585,9 +605,10 @@ export component LabelCanvas {
                     y: parent.at-y - parent.y;
                     width: parent.size;
                     height: parent.size;
-                    background: #ffffff;
-                    border-width: 1phx;
-                    border-color: #1a6dd4;
+                    border-radius: 2px;
+                    background: parent.has-hover || parent.pressed ? #2453b5 : #ffffff;
+                    border-width: 1.5px;
+                    border-color: #2453b5;
                     accessible-role: none;
                 }
             }
@@ -616,9 +637,10 @@ export component LabelCanvas {
                     y: parent.at-y - parent.y;
                     width: parent.size;
                     height: parent.size;
-                    background: #ffffff;
-                    border-width: 1phx;
-                    border-color: #1a6dd4;
+                    border-radius: 2px;
+                    background: parent.has-hover || parent.pressed ? #2453b5 : #ffffff;
+                    border-width: 1.5px;
+                    border-color: #2453b5;
                     accessible-role: none;
                 }
             }
@@ -647,9 +669,10 @@ export component LabelCanvas {
                     y: parent.at-y - parent.y;
                     width: parent.size;
                     height: parent.size;
-                    background: #ffffff;
-                    border-width: 1phx;
-                    border-color: #1a6dd4;
+                    border-radius: 2px;
+                    background: parent.has-hover || parent.pressed ? #2453b5 : #ffffff;
+                    border-width: 1.5px;
+                    border-color: #2453b5;
                     accessible-role: none;
                 }
             }

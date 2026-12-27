@@ -7,6 +7,7 @@ import { MediaPane } from "media.slint";
 import { PreviewPane } from "print.slint";
 import { PrinterPane } from "printer.slint";
 import { AboutPane } from "about.slint";
+import { Theme } from "theme.slint";
 import { ElRow, InsSlot, Tool, Grips, SizePreset, IssueRow, ChoiceRow, MediaForm } from "types.slint";
 
 // The size the application opens at, which its probe is fixed at too, so the two
@@ -32,7 +33,8 @@ export global DefaultWindow {
 // could not be tested: the test probe is what is compiled with debug info, and a
 // probe that restated this would drift from it. Both windows are a thin `Window`
 // round this component, so they run the same code.
-export component Designer {
+export component Designer inherits Rectangle {
+    background: Theme.window-bg;
     // --- the canvas, forwarded unchanged ---
     in property <image> plane <=> canvas.plane;
     in property <int> plane-px-w <=> canvas.plane-px-w;
@@ -654,25 +656,59 @@ export component Designer {
 
                     // A row of its own, above the edit bar, so neither bar's buttons
                     // give way to the other's. DefaultWindow grows by exactly this row,
-                    // which the File bar holds at a button's height: the Printer line
+                    // which the File bar holds at a button's height: the Printer pill
                     // beside it is one line and elides, so it neither widens the column
                     // nor makes the row taller.
                     HorizontalLayout {
-                        spacing: 12px;
+                        spacing: 8px;
                         file-bar := FileBar {
                             horizontal-stretch: 0;
                             command(token) => { root.file-command(token); }
                         }
-                        // Plain text: not live, since the status line announces a
-                        // connect once, and not a Tab stop, since nothing acts on it.
-                        Text {
+                        // Status pill showing the connected printer or idle state.
+                        Rectangle {
                             horizontal-stretch: 1;
-                            text: root.printer-line;
-                            vertical-alignment: center;
-                            overflow: elide;
-                            accessible-role: AccessibleRole.text;
-                            accessible-label: "Printer";
-                            accessible-value: root.printer-line;
+                            min-height: 28px;
+                            max-height: 28px;
+                            background: root.printer-line == ""
+                                ? transparent
+                                : (root.printer-pane-connected ? Theme.ok-tint : Theme.surface-bg);
+                            border-width: root.printer-line == "" ? 0px : 1px;
+                            border-color: root.printer-pane-connected ? Theme.ok-border : Theme.border;
+                            border-radius: 7px;
+
+                            HorizontalLayout {
+                                padding-left: 9px;
+                                padding-right: 10px;
+                                spacing: 7px;
+                                if root.printer-line != "": VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 7px;
+                                        height: 7px;
+                                        border-radius: 4px;
+                                        background: root.printer-pane-connected
+                                            ? Theme.ok
+                                            : root.printer-pane-scanning
+                                                ? Theme.warn
+                                                : Theme.ink-subtle;
+                                        accessible-role: AccessibleRole.none;
+                                    }
+                                }
+                                // Plain text: not live, since the status line announces a
+                                // connect once, and not a Tab stop, since nothing acts on it.
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.printer-line;
+                                    color: root.printer-pane-connected ? Theme.ink : Theme.ink-muted;
+                                    font-weight: root.printer-pane-connected ? 500 : 400;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    accessible-role: AccessibleRole.text;
+                                    accessible-label: "Printer";
+                                    accessible-value: root.printer-line;
+                                }
+                            }
                         }
                     }
 
@@ -680,7 +716,7 @@ export component Designer {
                     // column and none from the pane. One row, the edit bar first: the
                     // zoom readout is the part that elides when the column is narrow.
                     HorizontalLayout {
-                        spacing: 12px;
+                        spacing: 8px;
                         edit-bar := EditBar {
                             add(kind) => { root.add-kind(kind); }
                             delete-selected => { root.remove-selected(); }
@@ -737,7 +773,7 @@ export component Designer {
                             port := Rectangle {
                                 width: 100%;
                                 height: 100%;
-                                background: #f4f4f4;
+                                background: Theme.mat-bg;
                                 // Clipped here rather than by the window, so an oversized
                                 // plane does not paint under the fields beside it.
                                 clip: true;
@@ -808,10 +844,23 @@ export component Designer {
                             offset: root.pan-y;
                             to(at) => { root.pan-to(root.pan-x, at); }
                         }
+                        // Crisp non-interactive hairline framing the drafting mat without
+                        // shifting `port` or the canvas dot grid by even a fraction of a pixel.
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: wheel.width;
+                            height: wheel.height;
+                            background: transparent;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            accessible-role: AccessibleRole.none;
+                        }
                     }
                 }
 
                 inspector := Inspector {
+                    mod-key: root.mod-key;
                     field-edited(f, v) => { root.field-edited(f, v); }
                     field-commit() => { root.field-commit(); }
                     field-stepped(f, b) => { root.field-stepped(f, b); }
@@ -834,10 +883,19 @@ export component Designer {
                 visible: false;
                 accessible-role: AccessibleRole.none;
             }
+            Rectangle {
+                x: 0px;
+                y: -4px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.border-subtle;
+                accessible-role: AccessibleRole.none;
+            }
             Text {
                 width: parent.width;
                 height: parent.height;
                 text: root.status;
+                color: Theme.ink-muted;
                 wrap: word-wrap;
                 // Elided past two lines on screen (textlayout/sharedparley.rs:945); the
                 // whole sentence is still the value the live region announces.

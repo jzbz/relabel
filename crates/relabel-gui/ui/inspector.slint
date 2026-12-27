@@ -1,4 +1,5 @@
-import { LineEdit, Palette } from "std-widgets.slint";
+import { LineEdit } from "std-widgets.slint";
+import { Theme, Divider } from "theme.slint";
 import { InsSlot } from "types.slint";
 
 // One slot of the inspector, in one of four shapes.
@@ -136,6 +137,7 @@ component Slot inherits Rectangle {
                 x: 0px;
                 height: parent.height;
                 text: root.spec.label;
+                color: Theme.ink-muted;
                 vertical-alignment: center;
                 // The name is announced by the shape beside it, once. A second
                 // node would say it twice.
@@ -237,6 +239,7 @@ component Slot inherits Rectangle {
 
                         Text {
                             text: root.spec.unit;
+                            color: Theme.ink-subtle;
                             vertical-alignment: center;
                             // Exactly as wide as the field it follows, whatever the
                             // unit says, so the unit column is one width for every
@@ -291,6 +294,7 @@ component Slot inherits Rectangle {
 
                     Text {
                         text: root.spec.unit;
+                        color: Theme.ink-subtle;
                         vertical-alignment: center;
                         // Exactly as wide as the field, for the number's reason.
                         width: word-edit.min-width;
@@ -315,6 +319,7 @@ component Slot inherits Rectangle {
                 HorizontalLayout {
                     Text {
                         text: root.spec.value;
+                        color: Theme.ink;
                         vertical-alignment: center;
                         // Asks for no width of its own, so a long sentence is
                         // elided inside the pane rather than widening it.
@@ -372,17 +377,24 @@ component Slot inherits Rectangle {
                         Rectangle {
                             y: (parent.height - self.height) / 2;
                             height: 28px;
-                            border-radius: 4px;
+                            border-radius: Theme.r-sm;
                             border-width: press.has-focus ? 2px : 1px;
-                            border-color: press.has-focus ? Palette.accent-background : Palette.border;
-                            background: touch.pressed ? Palette.alternate-background : Palette.control-background;
-                            opacity: root.spec.read-only ? 0.6 : 1.0;
+                            border-color: press.has-focus
+                                ? Theme.accent
+                                : (touch.has-hover ? Theme.border-strong : Theme.border);
+                            background: touch.pressed
+                                ? Theme.control-press
+                                : touch.has-hover
+                                    ? Theme.control-hover
+                                    : Theme.control-bg;
+                            opacity: root.spec.read-only ? 0.55 : 1.0;
                             Text {
-                                x: 4px;
-                                width: parent.width - 8px;
+                                x: 6px;
+                                width: parent.width - 12px;
                                 height: parent.height;
                                 text: root.spec.face;
-                                color: Palette.control-foreground;
+                                font-weight: 500;
+                                color: Theme.ink;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -391,6 +403,7 @@ component Slot inherits Rectangle {
                             // The keyboard first, so the button pressed is the one
                             // the keyboard is on afterwards, as with any button.
                             touch := TouchArea {
+                                mouse-cursor: root.spec.read-only ? MouseCursor.not-allowed : MouseCursor.pointer;
                                 clicked => {
                                     press.focus();
                                     root.act(root.spec.field);
@@ -401,6 +414,7 @@ component Slot inherits Rectangle {
 
                     Text {
                         text: root.spec.value;
+                        color: Theme.ink-muted;
                         vertical-alignment: center;
                         // For the read row's reason: a long summary is elided
                         // inside the pane rather than widening it.
@@ -427,12 +441,46 @@ component Slot inherits Rectangle {
 // and shrinks: `VecModel::set_vec` emits a model reset, and a reset drops the
 // repeater instance holding the keyboard focus - the defect
 // `tests/focus_after_undo.rs` already pins for the canvas.
+component ShortcutHint inherits HorizontalLayout {
+    in property <string> action;
+    in property <string> keys;
+    spacing: 8px;
+    Text {
+        text: root.action;
+        color: Theme.ink-muted;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+        accessible-role: AccessibleRole.none;
+    }
+    Rectangle {
+        background: Theme.surface-bg;
+        border-width: 1px;
+        border-color: Theme.border;
+        border-radius: 4px;
+        min-height: 20px;
+        accessible-role: AccessibleRole.none;
+        HorizontalLayout {
+            padding-left: 6px;
+            padding-right: 6px;
+            Text {
+                text: root.keys;
+                color: Theme.ink;
+                font-size: 11px;
+                font-weight: 500;
+                vertical-alignment: center;
+                accessible-role: AccessibleRole.none;
+            }
+        }
+    }
+}
+
 export component Inspector inherits Rectangle {
     in property <[InsSlot]> slots;
     in property <string> heading;
     // Nothing selected. The whole pane leaves the accessibility tree and the Tab
     // order rather than offering fields that edit nothing.
     in property <bool> shown;
+    in property <string> mod-key: "Control";
 
     callback field-edited(field: int, value: string);
     callback field-commit();
@@ -510,8 +558,122 @@ export component Inspector inherits Rectangle {
         }
     }
 
+    // Calm decorative empty-state studio card shown while no element is selected.
+    // Positioned at (0, 0) matching parent size so it never alters the inspector's
+    // constant layout width, and marked `AccessibleRole.none` throughout so the
+    // accessibility tree stays identical when nothing is selected.
+    empty-card := Rectangle {
+        visible: !root.shown;
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: Theme.surface-bg;
+        border-width: 1px;
+        border-color: Theme.border;
+        border-radius: Theme.r-lg;
+        drop-shadow-blur: 8px;
+        drop-shadow-offset-y: 2px;
+        drop-shadow-color: Theme.shadow-card;
+        accessible-role: AccessibleRole.none;
+
+        VerticalLayout {
+            padding: 24px;
+            spacing: 14px;
+            alignment: center;
+
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 44px;
+                    height: 44px;
+                    border-radius: 11px;
+                    background: Theme.accent-tint;
+                    border-width: 1px;
+                    border-color: Theme.accent-border;
+                    accessible-role: AccessibleRole.none;
+                    Image {
+                        x: 11px;
+                        y: 11px;
+                        width: 22px;
+                        height: 22px;
+                        source: @image-url("icons/label.svg");
+                        colorize: Theme.accent;
+                        image-fit: contain;
+                        accessible-role: AccessibleRole.none;
+                    }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 4px;
+                Text {
+                    text: "No element selected";
+                    font-weight: 600;
+                    color: Theme.ink;
+                    horizontal-alignment: center;
+                    accessible-role: AccessibleRole.none;
+                }
+                Text {
+                    text: "Click an element on the label or press Tab to inspect and edit its properties.";
+                    color: Theme.ink-muted;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.none;
+                }
+            }
+
+            Rectangle {
+                background: Theme.surface-subtle;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                border-radius: Theme.r-md;
+                accessible-role: AccessibleRole.none;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 7px;
+                    Text {
+                        text: "Shortcuts";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Theme.ink-subtle;
+                        accessible-role: AccessibleRole.none;
+                    }
+                    ShortcutHint {
+                        action: "Add text";
+                        keys: (root.mod-key == "Command" ? "\u{2318}" : "Ctrl+") + "Shift+T";
+                    }
+                    ShortcutHint {
+                        action: "Duplicate / Lock";
+                        keys: (root.mod-key == "Command" ? "\u{2318}D / \u{2318}L" : "Ctrl+D / Ctrl+L");
+                    }
+                    ShortcutHint {
+                        action: "Label & media";
+                        keys: (root.mod-key == "Command" ? "\u{2318}" : "Ctrl+") + "Shift+G";
+                    }
+                    ShortcutHint {
+                        action: "Printer & RFID";
+                        keys: (root.mod-key == "Command" ? "\u{2318}" : "Ctrl+") + "Shift+D";
+                    }
+                    ShortcutHint {
+                        action: "Print preview";
+                        keys: (root.mod-key == "Command" ? "\u{2318}P" : "Ctrl+P");
+                    }
+                }
+            }
+        }
+    }
+
     pane := Rectangle {
         visible: root.shown;
+        background: Theme.surface-bg;
+        border-width: 1px;
+        border-color: Theme.border;
+        border-radius: Theme.r-lg;
+        drop-shadow-blur: 8px;
+        drop-shadow-offset-y: 2px;
+        drop-shadow-color: Theme.shadow-card;
         // There is no form or panel role worth having; `groupbox` is the honest
         // one, and its description is what the canvas calls this element, so a
         // reader entering the pane hears what it is about to edit.
@@ -529,15 +691,34 @@ export component Inspector inherits Rectangle {
             spacing: 3px;
             alignment: start;
 
-            Text {
-                text: root.heading;
-                // Asks for no width of its own, for the same reason as a read
-                // row: a long name is elided rather than widening the pane.
-                preferred-width: 0px;
-                overflow: elide;
-                accessible-role: AccessibleRole.text;
-                accessible-label: "Selected element";
-                accessible-value: root.heading;
+            HorizontalLayout {
+                spacing: 7px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        border-radius: 4px;
+                        background: Theme.accent;
+                        accessible-role: AccessibleRole.none;
+                    }
+                }
+                Text {
+                    text: root.heading;
+                    font-weight: 600;
+                    color: Theme.ink;
+                    // Asks for no width of its own, for the same reason as a read
+                    // row: a long name is elided rather than widening the pane.
+                    preferred-width: 0px;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                    accessible-role: AccessibleRole.text;
+                    accessible-label: "Selected element";
+                    accessible-value: root.heading;
+                }
+            }
+            Divider {
+                accessible-role: AccessibleRole.none;
             }
 
             // Sixteen, because the widest kind - a Text element - needs

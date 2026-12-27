@@ -991,6 +991,11 @@ impl<H: PrintHost> Prints<H> {
     fn show_job(&self, host: &H) {
         let view = self.view();
         host.set_printer_line(view.printer_line.as_str().into());
+        {
+            let p = self.printing.borrow();
+            host.set_printer_pane_connected(p.facts().is_some());
+            host.set_printer_pane_scanning(p.waiting());
+        }
         if self.filing.borrow().previewing() {
             push_job(host, &view);
         }
@@ -1008,6 +1013,11 @@ impl<H: PrintHost> Prints<H> {
     fn show(&self, host: &H, focus: Option<Focus>) {
         let view = self.view();
         host.set_printer_line(view.printer_line.as_str().into());
+        {
+            let p = self.printing.borrow();
+            host.set_printer_pane_connected(p.facts().is_some());
+            host.set_printer_pane_scanning(p.waiting());
+        }
         if self.filing.borrow().printer_open() {
             self.push_printer_pane(host);
         }

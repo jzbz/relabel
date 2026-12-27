@@ -1,17 +1,14 @@
-import { Button, LineEdit, TextEdit, Palette } from "std-widgets.slint";
+import { LineEdit, TextEdit } from "std-widgets.slint";
+import { Theme, StudioButton, SegmentedRail, SegmentedItem, SectionCard, Divider } from "theme.slint";
 import { ChoiceRow } from "types.slint";
-
-component TabButton inherits Button {
-    in property <bool> active;
-    primary: root.active;
-}
 
 // Printer, Devices & Protocol Log popup.
 //
 // Three tabs in one accessible popup sharing the popups' one place (`filing`):
-//   0: Devices (BLE scan, Show all devices toggle, discovered & saved printers)
+//   0: Devices (BLE scan, Show all devices toggle, discovered & saved printers,
+//      USB & Classic Bluetooth serial ports)
 //   1: Printer & RFID (Identity, live display-only heartbeat state, read-only
-//      RFID tag & roll learning, settings & maintenance actions)
+//      RFID tag & roll learning, settings, maintenance & M5 protocol overrides)
 //   2: Protocol log (recent TX/RX frames, Refresh log, Copy log)
 export component PrinterPane inherits PopupWindow {
     in property <length> room: 520px;
@@ -82,10 +79,13 @@ export component PrinterPane inherits PopupWindow {
     }
 
     Rectangle {
-        background: Palette.background;
+        background: Theme.surface-bg;
         border-width: 1px;
-        border-color: Palette.border;
-        border-radius: 4px;
+        border-color: Theme.border-strong;
+        border-radius: Theme.r-lg;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 6px;
+        drop-shadow-color: Theme.shadow-popup;
         accessible-role: AccessibleRole.groupbox;
         accessible-label: "Printer, devices and protocol log";
 
@@ -102,564 +102,811 @@ export component PrinterPane inherits PopupWindow {
             }
 
             VerticalLayout {
-                padding: 16px;
-                spacing: 8px;
+                spacing: 0px;
 
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: "Printer, devices and protocol log";
-                        font-weight: 600;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                        accessible-role: AccessibleRole.none;
-                    }
-                    TabButton {
-                        text: "Devices";
-                        active: root.tab == 0;
-                        accessible-description: "Bluetooth scanning, saved printers and serial ports";
-                        clicked => { root.tab = 0; }
-                    }
-                    TabButton {
-                        text: "Printer & RFID";
-                        active: root.tab == 1;
-                        accessible-description: "connected printer identity, live state, read-only RFID and maintenance actions";
-                        clicked => { root.tab = 1; }
-                    }
-                    TabButton {
-                        text: "Protocol log";
-                        active: root.tab == 2;
-                        accessible-description: "wire frames sent and received, for bug reports";
-                        clicked => {
-                            root.tab = 2;
-                            root.refresh-trace();
-                        }
-                    }
-                }
+                // Header band: icon badge, title, live status, and segmented tab switcher
+                Rectangle {
+                    background: Theme.surface-subtle;
+                    border-top-left-radius: Theme.r-lg;
+                    border-top-right-radius: Theme.r-lg;
 
-                Text {
-                    text: root.status-line;
-                    wrap: word-wrap;
-                    color: Palette.foreground.transparentize(25%);
-                    accessible-role: AccessibleRole.text;
-                    accessible-label: "Printer summary";
-                    accessible-value: root.status-line;
-                }
+                    VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-top: 9px;
+                        padding-bottom: 8px;
+                        spacing: 4px;
 
-                // --- Tab 0: Devices ---
-                if root.tab == 0: Flickable {
-                    vertical-stretch: 1;
-                    content-width: self.width;
-                    content-height: tab0-inner.preferred-height;
-                    tab0-inner := HorizontalLayout {
-                        width: parent.width;
-                        padding: 4px;
-                        spacing: 14px;
-
-                        // Left column: Bluetooth Low Energy & saved printers.
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 8px;
-
-                            Text {
-                                text: root.step-line;
-                                wrap: word-wrap;
-                                accessible-role: AccessibleRole.text;
-                                accessible-label: "Connection status";
-                                accessible-value: root.step-line;
-                            }
-
-                            HorizontalLayout {
-                                spacing: 6px;
-                                Button {
-                                    text: "Scan BLE";
-                                    primary: !root.connected && !root.scanning;
-                                    enabled: !root.scanning && !root.connected;
-                                    accessible-description: "scans for nearby Bluetooth Low Energy label printers";
-                                    clicked => { root.scan-ble(); }
-                                }
-                                Button {
-                                    text: root.show-all ? "Show all devices: on" : "Show all devices: off";
-                                    primary: root.show-all;
-                                    accessible-description: "toggles whether BLE scans list every Bluetooth device or only likely printers";
-                                    clicked => { root.toggle-show-all(); }
-                                }
-                                if root.connected || root.scanning: Button {
-                                    text: root.scanning ? "Stop waiting" : "Disconnect";
-                                    accessible-description: root.scanning ? "stops the scan or connection attempt" : "closes the link to the connected printer";
-                                    clicked => { root.stop-or-disconnect(); }
-                                }
-                            }
-
-                            Text {
-                                text: "Bluetooth devices found";
-                                font-weight: 600;
-                                accessible-role: AccessibleRole.none;
-                            }
-                            if root.ble-devices.length == 0: Text {
-                                text: "No Bluetooth devices listed yet. Press Scan BLE to search.";
-                                color: Palette.foreground.transparentize(35%);
-                                wrap: word-wrap;
-                                accessible-role: AccessibleRole.none;
-                            }
-                            for dev[i] in root.ble-devices: Button {
-                                text: dev.text;
-                                accessible-description: dev.says;
-                                clicked => { root.connect-ble(i); }
-                            }
-
-                            Text {
-                                text: "Saved printers";
-                                font-weight: 600;
-                                accessible-role: AccessibleRole.none;
-                            }
-                            if root.saved-printers.length == 0: Text {
-                                text: "No saved printers yet. Printers you connect to are remembered here.";
-                                color: Palette.foreground.transparentize(35%);
-                                wrap: word-wrap;
-                                accessible-role: AccessibleRole.none;
-                            }
-                            for saved[i] in root.saved-printers: HorizontalLayout {
-                                spacing: 8px;
-                                Text {
-                                    text: saved.text;
-                                    vertical-alignment: center;
-                                    horizontal-stretch: 1;
-                                    accessible-role: AccessibleRole.text;
-                                    accessible-label: "Saved printer";
-                                    accessible-value: saved.text;
-                                }
-                                Button {
-                                    text: "Forget";
-                                    accessible-label: "Forget " + saved.text;
-                                    accessible-description: "removes this printer from the saved list";
-                                    clicked => { root.forget-saved(i); }
-                                }
-                            }
-                        }
-
-                        // Right column: USB Serial & Classic Bluetooth serial ports.
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 8px;
-
-                            HorizontalLayout {
-                                spacing: 8px;
-                                Text {
-                                    text: "Serial (USB & Bluetooth Classic)";
-                                    font-weight: 600;
-                                    vertical-alignment: center;
-                                    horizontal-stretch: 1;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 26px;
+                                    height: 26px;
+                                    border-radius: 6px;
+                                    background: root.connected ? Theme.ok-tint : Theme.accent-tint;
+                                    border-width: 1px;
+                                    border-color: root.connected ? Theme.ok-border : Theme.accent-border;
                                     accessible-role: AccessibleRole.none;
-                                }
-                                Button {
-                                    text: "Scan serial";
-                                    accessible-description: "enumerates USB serial and paired Classic Bluetooth serial ports";
-                                    clicked => { root.scan-serial(); }
-                                }
-                            }
-                            Text {
-                                text: root.serial-note;
-                                wrap: word-wrap;
-                                color: Palette.foreground.transparentize(30%);
-                                accessible-role: AccessibleRole.none;
-                            }
-                            if root.serial-ports.length == 0: Text {
-                                text: "No serial ports listed. Press Scan serial or enter a path below.";
-                                color: Palette.foreground.transparentize(35%);
-                                wrap: word-wrap;
-                                accessible-role: AccessibleRole.none;
-                            }
-                            for sp[i] in root.serial-ports: Button {
-                                text: sp.text;
-                                enabled: !root.connected && !root.scanning;
-                                accessible-description: sp.says;
-                                clicked => { root.connect-serial(i); }
-                            }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                serial-path-edit := LineEdit {
-                                    horizontal-stretch: 1;
-                                    placeholder-text: "/dev/ttyUSB0, /dev/cu.usbserial, COM4";
-                                    accessible-label: "Serial port path";
-                                    accepted => { root.connect-serial-path(self.text); }
-                                }
-                                Button {
-                                    text: "Connect serial";
-                                    enabled: !root.connected && !root.scanning;
-                                    accessible-description: "connects directly to the typed serial port path";
-                                    clicked => { root.connect-serial-path(serial-path-edit.text); }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // --- Tab 1: Printer & RFID ---
-                if root.tab == 1: Flickable {
-                    vertical-stretch: 1;
-                    content-width: self.width;
-                    content-height: tab1-inner.preferred-height;
-                    tab1-inner := HorizontalLayout {
-                        width: parent.width;
-                        padding: 4px;
-                        spacing: 14px;
-
-                        // Left column: Identity, live state & read-only RFID.
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 6px;
-
-                            HorizontalLayout {
-                                spacing: 8px;
-                                Text {
-                                    text: "Identity";
-                                    font-weight: 600;
-                                    vertical-alignment: center;
-                                    horizontal-stretch: 1;
-                                    accessible-role: AccessibleRole.none;
-                                }
-                                if root.connected: Button {
-                                    text: "Refresh";
-                                    accessible-description: "re-reads battery, auto-shutdown and live heartbeat state";
-                                    clicked => { root.refresh-state(); }
-                                }
-                            }
-                            Text {
-                                text: root.identity-text;
-                                wrap: word-wrap;
-                                accessible-role: AccessibleRole.text;
-                                accessible-label: "Printer identity";
-                                accessible-value: root.identity-text;
-                            }
-
-                            Text {
-                                text: "Live state (display-only)";
-                                font-weight: 600;
-                                accessible-role: AccessibleRole.none;
-                            }
-                            Text {
-                                text: root.state-text;
-                                wrap: word-wrap;
-                                accessible-role: AccessibleRole.text;
-                                accessible-label: "Printer state";
-                                accessible-value: root.state-text;
-                            }
-
-                            Text {
-                                text: "Consumables (RFID, read-only)";
-                                font-weight: 600;
-                                accessible-role: AccessibleRole.none;
-                            }
-                            Text {
-                                text: root.rfid-note;
-                                wrap: word-wrap;
-                                color: Palette.foreground.transparentize(30%);
-                                accessible-role: AccessibleRole.none;
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                Button {
-                                    text: "Read RFID tag";
-                                    enabled: root.connected;
-                                    accessible-description: "reads the loaded roll's RFID tag without writing anything";
-                                    clicked => { root.read-rfid(); }
-                                }
-                                if root.can-remember-roll: Button {
-                                    text: "Remember roll size";
-                                    accessible-description: "saves the open label's physical dimensions for this RFID barcode";
-                                    clicked => { root.remember-roll(); }
-                                }
-                            }
-                            Text {
-                                text: root.rfid-text;
-                                wrap: word-wrap;
-                                accessible-role: AccessibleRole.text;
-                                accessible-label: "RFID tag";
-                                accessible-value: root.rfid-text;
-                            }
-                        }
-
-                        // Right column: Settings & maintenance actions.
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 6px;
-
-                            Text {
-                                text: "Auto-shutdown";
-                                font-weight: 600;
-                                accessible-role: AccessibleRole.none;
-                            }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                Button {
-                                    text: "15 min";
-                                    enabled: root.connected;
-                                    accessible-description: "sets printer auto-shutdown to 15 minutes";
-                                    clicked => { root.printer-action(3, 1); }
-                                }
-                                Button {
-                                    text: "30 min";
-                                    enabled: root.connected;
-                                    accessible-description: "sets printer auto-shutdown to 30 minutes";
-                                    clicked => { root.printer-action(3, 2); }
-                                }
-                                Button {
-                                    text: "45 min";
-                                    enabled: root.connected;
-                                    accessible-description: "sets printer auto-shutdown to 45 minutes";
-                                    clicked => { root.printer-action(3, 3); }
-                                }
-                                Button {
-                                    text: "60 min";
-                                    enabled: root.connected;
-                                    accessible-description: "sets printer auto-shutdown to 60 minutes";
-                                    clicked => { root.printer-action(3, 4); }
-                                }
-                            }
-
-                            Text {
-                                text: "Sounds";
-                                font-weight: 600;
-                                accessible-role: AccessibleRole.none;
-                            }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                Button {
-                                    text: "BT on";
-                                    accessible-label: "Bluetooth sound on";
-                                    enabled: root.connected;
-                                    accessible-description: "enables the printer's Bluetooth chime";
-                                    clicked => { root.printer-action(4, 1); }
-                                }
-                                Button {
-                                    text: "BT off";
-                                    accessible-label: "Bluetooth sound off";
-                                    enabled: root.connected;
-                                    accessible-description: "disables the printer's Bluetooth chime";
-                                    clicked => { root.printer-action(4, 0); }
-                                }
-                                Button {
-                                    text: "Power on";
-                                    accessible-label: "Power sound on";
-                                    enabled: root.connected;
-                                    accessible-description: "enables the printer's power chime";
-                                    clicked => { root.printer-action(5, 1); }
-                                }
-                                Button {
-                                    text: "Power off";
-                                    accessible-label: "Power sound off";
-                                    enabled: root.connected;
-                                    accessible-description: "disables the printer's power chime";
-                                    clicked => { root.printer-action(5, 0); }
-                                }
-                            }
-
-                            Text {
-                                text: "Maintenance";
-                                font-weight: 600;
-                                accessible-role: AccessibleRole.none;
-                            }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                Button {
-                                    text: "Test page";
-                                    enabled: root.connected;
-                                    accessible-description: "asks the printer to print its built-in test page";
-                                    clicked => { root.printer-action(0, 0); }
-                                }
-                                Button {
-                                    text: "Calibrate";
-                                    enabled: root.connected;
-                                    accessible-description: "runs positioning calibration; on a B1 this ejects roughly 15 cm of paper";
-                                    clicked => { root.printer-action(1, 0); }
-                                }
-                                Button {
-                                    text: "Reset settings";
-                                    enabled: root.connected;
-                                    accessible-description: "resets the printer's stored settings to factory defaults";
-                                    clicked => { root.printer-action(2, 0); }
-                                }
-                            }
-                            Text {
-                                text: root.calibration-warning;
-                                wrap: word-wrap;
-                                color: Palette.foreground.transparentize(30%);
-                                accessible-role: AccessibleRole.none;
-                            }
-
-                            Text {
-                                text: "Protocol & head overrides (M5)";
-                                font-weight: 600;
-                                accessible-role: AccessibleRole.none;
-                            }
-                            if root.overrides-banner != "": Text {
-                                text: root.overrides-banner;
-                                font-weight: 600;
-                                wrap: word-wrap;
-                                accessible-role: AccessibleRole.text;
-                                accessible-label: "Active overrides";
-                                accessible-value: root.overrides-banner;
-                            }
-                            if root.candidate-models.length > 0: HorizontalLayout {
-                                spacing: 6px;
-                                for cand[i] in root.candidate-models: Button {
-                                    text: cand.text;
-                                    accessible-description: cand.says;
-                                    clicked => { root.choose-candidate(i); }
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 4px;
-                                TabButton {
-                                    text: "Auto";
-                                    active: root.edit-flow == 0;
-                                    accessible-label: "Auto flow";
-                                    accessible-description: "uses the model's default print flow";
-                                    clicked => { root.edit-flow = 0; }
-                                }
-                                TabButton {
-                                    text: "Base";
-                                    active: root.edit-flow == 1;
-                                    accessible-label: "Base flow";
-                                    accessible-description: "forces the Base print flow";
-                                    clicked => { root.edit-flow = 1; }
-                                }
-                                TabButton {
-                                    text: "Mid";
-                                    active: root.edit-flow == 2;
-                                    accessible-label: "Mid flow";
-                                    accessible-description: "forces the Mid print flow";
-                                    clicked => { root.edit-flow = 2; }
-                                }
-                                TabButton {
-                                    text: "High";
-                                    active: root.edit-flow == 3;
-                                    accessible-label: "High flow";
-                                    accessible-description: "forces the High print flow";
-                                    clicked => { root.edit-flow = 3; }
-                                }
-                                TabButton {
-                                    text: "V4";
-                                    active: root.edit-flow == 4;
-                                    accessible-label: "V4 flow";
-                                    accessible-description: "forces the V4 print flow";
-                                    clicked => { root.edit-flow = 4; }
-                                }
-                                TabButton {
-                                    text: "V5";
-                                    active: root.edit-flow == 5;
-                                    accessible-label: "V5 flow";
-                                    accessible-description: "forces the V5 print flow";
-                                    clicked => { root.edit-flow = 5; }
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                Text {
-                                    text: "Head";
-                                    vertical-alignment: center;
-                                    accessible-role: AccessibleRole.none;
-                                }
-                                head-ov := LineEdit {
-                                    width: 68px;
-                                    text: root.override-head;
-                                    placeholder-text: "auto";
-                                    accessible-label: "Printhead override, in dots";
-                                }
-                                Text {
-                                    text: "Pace ms";
-                                    vertical-alignment: center;
-                                    accessible-role: AccessibleRole.none;
-                                }
-                                pace-ov := LineEdit {
-                                    width: 64px;
-                                    text: root.override-pace;
-                                    placeholder-text: "auto";
-                                    accessible-label: "Write pace override, in milliseconds";
-                                }
-                                Button {
-                                    text: root.edit-zero-counters ? "Zero cnt: on" : "Zero cnt: off";
-                                    primary: root.edit-zero-counters;
-                                    accessible-description: "toggles sending zeroed row counters for firmware bring-up";
-                                    clicked => { root.edit-zero-counters = !root.edit-zero-counters; }
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                Button {
-                                    text: "Apply overrides";
-                                    accessible-description: "applies the selected flow, head width, pace and counter overrides";
-                                    clicked => {
-                                        root.apply-overrides(
-                                            root.edit-flow,
-                                            head-ov.text,
-                                            pace-ov.text,
-                                            root.edit-zero-counters,
-                                        );
+                                    Image {
+                                        x: 6px;
+                                        y: 6px;
+                                        width: 14px;
+                                        height: 14px;
+                                        source: @image-url("icons/printer.svg");
+                                        colorize: root.connected ? Theme.ok : Theme.accent;
+                                        image-fit: contain;
+                                        accessible-role: AccessibleRole.none;
                                     }
                                 }
-                                Button {
-                                    text: "Reset overrides";
-                                    accessible-description: "clears all protocol, head, pace and model overrides back to automatic";
-                                    clicked => { root.reset-overrides(); }
+                            }
+                            Text {
+                                text: "Printer, devices and protocol log";
+                                font-weight: 600;
+                                color: Theme.ink;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                accessible-role: AccessibleRole.none;
+                            }
+                            SegmentedRail {
+                                HorizontalLayout {
+                                    padding: 2px;
+                                    spacing: 2px;
+                                    SegmentedItem {
+                                        text: "Devices";
+                                        active: root.tab == 0;
+                                        description: "Bluetooth scanning, saved printers and serial ports";
+                                        clicked => { root.tab = 0; }
+                                    }
+                                    SegmentedItem {
+                                        text: "Printer & RFID";
+                                        active: root.tab == 1;
+                                        description: "connected printer identity, live state, read-only RFID and maintenance actions";
+                                        clicked => { root.tab = 1; }
+                                    }
+                                    SegmentedItem {
+                                        text: "Protocol log";
+                                        active: root.tab == 2;
+                                        description: "wire frames sent and received, for bug reports";
+                                        clicked => {
+                                            root.tab = 2;
+                                            root.refresh-trace();
+                                        }
+                                    }
                                 }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 7px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 7px;
+                                    height: 7px;
+                                    border-radius: 4px;
+                                    background: root.connected
+                                        ? Theme.ok
+                                        : root.scanning
+                                            ? Theme.warn
+                                            : Theme.ink-subtle;
+                                    accessible-role: AccessibleRole.none;
+                                }
+                            }
+                            Text {
+                                text: root.status-line;
+                                color: Theme.ink-muted;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                                accessible-role: AccessibleRole.text;
+                                accessible-label: "Printer summary";
+                                accessible-value: root.status-line;
+                            }
+                        }
+                    }
+                }
+                Divider {}
+
+                // Tab body
+                VerticalLayout {
+                    vertical-stretch: 1;
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    spacing: 6px;
+
+                    // --- Tab 0: Devices ---
+                    if root.tab == 0: Flickable {
+                        vertical-stretch: 1;
+                        content-width: self.width;
+                        content-height: tab0-inner.preferred-height;
+                        tab0-inner := HorizontalLayout {
+                            width: parent.width;
+                            spacing: 12px;
+
+                            // Left card: Bluetooth Low Energy & saved printers
+                            SectionCard {
+                                horizontal-stretch: 1;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+                                    alignment: start;
+
+                                    Text {
+                                        text: "Bluetooth Low Energy";
+                                        font-weight: 600;
+                                        color: Theme.ink;
+                                        accessible-role: AccessibleRole.none;
+                                    }
+                                    Text {
+                                        text: root.step-line;
+                                        color: Theme.ink-muted;
+                                        wrap: word-wrap;
+                                        accessible-role: AccessibleRole.text;
+                                        accessible-label: "Connection status";
+                                        accessible-value: root.step-line;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        StudioButton {
+                                            compact: true;
+                                            text: "Scan BLE";
+                                            primary: !root.connected && !root.scanning;
+                                            enabled: !root.scanning && !root.connected;
+                                            description: "scans for nearby Bluetooth Low Energy label printers";
+                                            clicked => { root.scan-ble(); }
+                                        }
+                                        StudioButton {
+                                            compact: true;
+                                            text: root.show-all ? "Show all devices: on" : "Show all devices: off";
+                                            primary: root.show-all;
+                                            description: "toggles whether BLE scans list every Bluetooth device or only likely printers";
+                                            clicked => { root.toggle-show-all(); }
+                                        }
+                                        if root.connected || root.scanning: StudioButton {
+                                            compact: true;
+                                            danger: root.connected;
+                                            text: root.scanning ? "Stop waiting" : "Disconnect";
+                                            description: root.scanning ? "stops the scan or connection attempt" : "closes the link to the connected printer";
+                                            clicked => { root.stop-or-disconnect(); }
+                                        }
+                                    }
+
+                                    Divider {}
+
+                                    Text {
+                                        text: "Bluetooth devices found";
+                                        font-weight: 600;
+                                        color: Theme.ink;
+                                        accessible-role: AccessibleRole.none;
+                                    }
+                                    if root.ble-devices.length == 0: Text {
+                                        text: "No Bluetooth devices listed yet. Press Scan BLE to search.";
+                                        color: Theme.ink-subtle;
+                                        wrap: word-wrap;
+                                        accessible-role: AccessibleRole.none;
+                                    }
+                                    for dev[i] in root.ble-devices: StudioButton {
+                                        compact: true;
+                                        text: dev.text;
+                                        description: dev.says;
+                                        clicked => { root.connect-ble(i); }
+                                    }
+
+                                    Divider {}
+
+                                    Text {
+                                        text: "Saved printers";
+                                        font-weight: 600;
+                                        color: Theme.ink;
+                                        accessible-role: AccessibleRole.none;
+                                    }
+                                    if root.saved-printers.length == 0: Text {
+                                        text: "No saved printers yet. Printers you connect to are remembered here.";
+                                        color: Theme.ink-subtle;
+                                        wrap: word-wrap;
+                                        accessible-role: AccessibleRole.none;
+                                    }
+                                    for saved[i] in root.saved-printers: Rectangle {
+                                        background: Theme.surface-bg;
+                                        border-width: 1px;
+                                        border-color: Theme.border-subtle;
+                                        border-radius: Theme.r-sm;
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 4px;
+                                            padding-top: 4px;
+                                            padding-bottom: 4px;
+                                            spacing: 8px;
+                                            Text {
+                                                text: saved.text;
+                                                color: Theme.ink;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                                overflow: elide;
+                                                accessible-role: AccessibleRole.text;
+                                                accessible-label: "Saved printer";
+                                                accessible-value: saved.text;
+                                            }
+                                            StudioButton {
+                                                compact: true;
+                                                danger: true;
+                                                text: "Forget";
+                                                label: "Forget " + saved.text;
+                                                description: "removes this printer from the saved list";
+                                                clicked => { root.forget-saved(i); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Right card: USB Serial & Classic Bluetooth serial ports
+                            SectionCard {
+                                horizontal-stretch: 1;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+                                    alignment: start;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "Serial (USB & Bluetooth Classic)";
+                                            font-weight: 600;
+                                            color: Theme.ink;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            accessible-role: AccessibleRole.none;
+                                        }
+                                        StudioButton {
+                                            compact: true;
+                                            text: "Scan serial";
+                                            description: "enumerates USB serial and paired Classic Bluetooth serial ports";
+                                            clicked => { root.scan-serial(); }
+                                        }
+                                    }
+                                    Text {
+                                        text: root.serial-note;
+                                        wrap: word-wrap;
+                                        color: Theme.ink-muted;
+                                        accessible-role: AccessibleRole.none;
+                                    }
+                                    if root.serial-ports.length == 0: Text {
+                                        text: "No serial ports listed. Press Scan serial or enter a path below.";
+                                        color: Theme.ink-subtle;
+                                        wrap: word-wrap;
+                                        accessible-role: AccessibleRole.none;
+                                    }
+                                    for sp[i] in root.serial-ports: StudioButton {
+                                        compact: true;
+                                        text: sp.text;
+                                        enabled: !root.connected && !root.scanning;
+                                        description: sp.says;
+                                        clicked => { root.connect-serial(i); }
+                                    }
+                                    Divider {}
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        serial-path-edit := LineEdit {
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "/dev/ttyUSB0, /dev/cu.usbserial, COM4";
+                                            accessible-label: "Serial port path";
+                                            accepted => { root.connect-serial-path(self.text); }
+                                        }
+                                        StudioButton {
+                                            compact: true;
+                                            text: "Connect serial";
+                                            enabled: !root.connected && !root.scanning;
+                                            description: "connects directly to the typed serial port path";
+                                            clicked => { root.connect-serial-path(serial-path-edit.text); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // --- Tab 1: Printer & RFID ---
+                    if root.tab == 1: Flickable {
+                        vertical-stretch: 1;
+                        content-width: self.width;
+                        content-height: tab1-inner.preferred-height;
+                        tab1-inner := HorizontalLayout {
+                            width: parent.width;
+                            spacing: 12px;
+
+                            // Left column: Identity, live state & read-only RFID
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 8px;
+
+                                SectionCard {
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 6px;
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                text: "Identity";
+                                                font-weight: 600;
+                                                color: Theme.ink;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                                accessible-role: AccessibleRole.none;
+                                            }
+                                            if root.connected: StudioButton {
+                                                compact: true;
+                                                text: "Refresh";
+                                                description: "re-reads battery, auto-shutdown and live heartbeat state";
+                                                clicked => { root.refresh-state(); }
+                                            }
+                                        }
+                                        Text {
+                                            text: root.identity-text;
+                                            color: Theme.ink;
+                                            wrap: word-wrap;
+                                            accessible-role: AccessibleRole.text;
+                                            accessible-label: "Printer identity";
+                                            accessible-value: root.identity-text;
+                                        }
+
+                                        Divider {}
+
+                                        Text {
+                                            text: "Live state (display-only)";
+                                            font-weight: 600;
+                                            color: Theme.ink;
+                                            accessible-role: AccessibleRole.none;
+                                        }
+                                        Text {
+                                            text: root.state-text;
+                                            color: Theme.ink-muted;
+                                            wrap: word-wrap;
+                                            accessible-role: AccessibleRole.text;
+                                            accessible-label: "Printer state";
+                                            accessible-value: root.state-text;
+                                        }
+                                    }
+                                }
+
+                                SectionCard {
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 6px;
+
+                                        Text {
+                                            text: "Consumables (RFID, read-only)";
+                                            font-weight: 600;
+                                            color: Theme.ink;
+                                            accessible-role: AccessibleRole.none;
+                                        }
+                                        Text {
+                                            text: root.rfid-note;
+                                            wrap: word-wrap;
+                                            color: Theme.ink-muted;
+                                            accessible-role: AccessibleRole.none;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            StudioButton {
+                                                compact: true;
+                                                text: "Read RFID tag";
+                                                enabled: root.connected;
+                                                description: "reads the loaded roll's RFID tag without writing anything";
+                                                clicked => { root.read-rfid(); }
+                                            }
+                                            if root.can-remember-roll: StudioButton {
+                                                compact: true;
+                                                primary: true;
+                                                text: "Remember roll size";
+                                                description: "saves the open label's physical dimensions for this RFID barcode";
+                                                clicked => { root.remember-roll(); }
+                                            }
+                                        }
+                                        Text {
+                                            text: root.rfid-text;
+                                            color: Theme.ink;
+                                            wrap: word-wrap;
+                                            accessible-role: AccessibleRole.text;
+                                            accessible-label: "RFID tag";
+                                            accessible-value: root.rfid-text;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Right column: Settings, maintenance & M5 overrides
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 6px;
+
+                                SectionCard {
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 4px;
+
+                                        Text {
+                                            text: "Auto-shutdown";
+                                            font-weight: 600;
+                                            color: Theme.ink;
+                                            accessible-role: AccessibleRole.none;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 5px;
+                                            StudioButton {
+                                                horizontal-stretch: 1;
+                                                compact: true;
+                                                text: "15 min";
+                                                enabled: root.connected;
+                                                description: "sets printer auto-shutdown to 15 minutes";
+                                                clicked => { root.printer-action(3, 1); }
+                                            }
+                                            StudioButton {
+                                                horizontal-stretch: 1;
+                                                compact: true;
+                                                text: "30 min";
+                                                enabled: root.connected;
+                                                description: "sets printer auto-shutdown to 30 minutes";
+                                                clicked => { root.printer-action(3, 2); }
+                                            }
+                                            StudioButton {
+                                                horizontal-stretch: 1;
+                                                compact: true;
+                                                text: "45 min";
+                                                enabled: root.connected;
+                                                description: "sets printer auto-shutdown to 45 minutes";
+                                                clicked => { root.printer-action(3, 3); }
+                                            }
+                                            StudioButton {
+                                                horizontal-stretch: 1;
+                                                compact: true;
+                                                text: "60 min";
+                                                enabled: root.connected;
+                                                description: "sets printer auto-shutdown to 60 minutes";
+                                                clicked => { root.printer-action(3, 4); }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: "Sounds";
+                                            font-weight: 600;
+                                            color: Theme.ink;
+                                            accessible-role: AccessibleRole.none;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 5px;
+                                            StudioButton {
+                                                horizontal-stretch: 1;
+                                                compact: true;
+                                                text: "BT on";
+                                                label: "Bluetooth sound on";
+                                                enabled: root.connected;
+                                                description: "enables the printer's Bluetooth chime";
+                                                clicked => { root.printer-action(4, 1); }
+                                            }
+                                            StudioButton {
+                                                horizontal-stretch: 1;
+                                                compact: true;
+                                                text: "BT off";
+                                                label: "Bluetooth sound off";
+                                                enabled: root.connected;
+                                                description: "disables the printer's Bluetooth chime";
+                                                clicked => { root.printer-action(4, 0); }
+                                            }
+                                            StudioButton {
+                                                horizontal-stretch: 1;
+                                                compact: true;
+                                                text: "Power on";
+                                                label: "Power sound on";
+                                                enabled: root.connected;
+                                                description: "enables the printer's power chime";
+                                                clicked => { root.printer-action(5, 1); }
+                                            }
+                                            StudioButton {
+                                                horizontal-stretch: 1;
+                                                compact: true;
+                                                text: "Power off";
+                                                label: "Power sound off";
+                                                enabled: root.connected;
+                                                description: "disables the printer's power chime";
+                                                clicked => { root.printer-action(5, 0); }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: "Maintenance";
+                                            font-weight: 600;
+                                            color: Theme.ink;
+                                            accessible-role: AccessibleRole.none;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 5px;
+                                            StudioButton {
+                                                horizontal-stretch: 1;
+                                                compact: true;
+                                                text: "Test page";
+                                                enabled: root.connected;
+                                                description: "asks the printer to print its built-in test page";
+                                                clicked => { root.printer-action(0, 0); }
+                                            }
+                                            StudioButton {
+                                                horizontal-stretch: 1;
+                                                compact: true;
+                                                text: "Calibrate";
+                                                enabled: root.connected;
+                                                description: "runs positioning calibration; on a B1 this ejects roughly 15 cm of paper";
+                                                clicked => { root.printer-action(1, 0); }
+                                            }
+                                            StudioButton {
+                                                horizontal-stretch: 1;
+                                                compact: true;
+                                                danger: true;
+                                                text: "Reset settings";
+                                                enabled: root.connected;
+                                                description: "resets the printer's stored settings to factory defaults";
+                                                clicked => { root.printer-action(2, 0); }
+                                            }
+                                        }
+                                        Text {
+                                            text: root.calibration-warning;
+                                            wrap: word-wrap;
+                                            color: Theme.ink-subtle;
+                                            accessible-role: AccessibleRole.none;
+                                        }
+                                    }
+                                }
+
+                                SectionCard {
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 4px;
+
+                                        Text {
+                                            text: "Protocol & head overrides (M5)";
+                                            font-weight: 600;
+                                            color: Theme.ink;
+                                            accessible-role: AccessibleRole.none;
+                                        }
+                                        if root.overrides-banner != "": Rectangle {
+                                            background: Theme.warn-tint;
+                                            border-width: 1px;
+                                            border-color: Theme.warn-border;
+                                            border-radius: Theme.r-sm;
+                                            HorizontalLayout {
+                                                padding: 6px;
+                                                Text {
+                                                    text: root.overrides-banner;
+                                                    color: Theme.warn;
+                                                    font-weight: 600;
+                                                    wrap: word-wrap;
+                                                    accessible-role: AccessibleRole.text;
+                                                    accessible-label: "Active overrides";
+                                                    accessible-value: root.overrides-banner;
+                                                }
+                                            }
+                                        }
+                                        if root.candidate-models.length > 0: HorizontalLayout {
+                                            spacing: 5px;
+                                            for cand[i] in root.candidate-models: StudioButton {
+                                                compact: true;
+                                                text: cand.text;
+                                                description: cand.says;
+                                                clicked => { root.choose-candidate(i); }
+                                            }
+                                        }
+                                        SegmentedRail {
+                                            HorizontalLayout {
+                                                padding: 2px;
+                                                spacing: 2px;
+                                                SegmentedItem {
+                                                    text: "Auto";
+                                                    label: "Auto flow";
+                                                    active: root.edit-flow == 0;
+                                                    description: "uses the model's default print flow";
+                                                    clicked => { root.edit-flow = 0; }
+                                                }
+                                                SegmentedItem {
+                                                    text: "Base";
+                                                    label: "Base flow";
+                                                    active: root.edit-flow == 1;
+                                                    description: "forces the Base print flow";
+                                                    clicked => { root.edit-flow = 1; }
+                                                }
+                                                SegmentedItem {
+                                                    text: "Mid";
+                                                    label: "Mid flow";
+                                                    active: root.edit-flow == 2;
+                                                    description: "forces the Mid print flow";
+                                                    clicked => { root.edit-flow = 2; }
+                                                }
+                                                SegmentedItem {
+                                                    text: "High";
+                                                    label: "High flow";
+                                                    active: root.edit-flow == 3;
+                                                    description: "forces the High print flow";
+                                                    clicked => { root.edit-flow = 3; }
+                                                }
+                                                SegmentedItem {
+                                                    text: "V4";
+                                                    label: "V4 flow";
+                                                    active: root.edit-flow == 4;
+                                                    description: "forces the V4 print flow";
+                                                    clicked => { root.edit-flow = 4; }
+                                                }
+                                                SegmentedItem {
+                                                    text: "V5";
+                                                    label: "V5 flow";
+                                                    active: root.edit-flow == 5;
+                                                    description: "forces the V5 print flow";
+                                                    clicked => { root.edit-flow = 5; }
+                                                }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            Text {
+                                                text: "Head";
+                                                color: Theme.ink-muted;
+                                                font-weight: 500;
+                                                vertical-alignment: center;
+                                                accessible-role: AccessibleRole.none;
+                                            }
+                                            head-ov := LineEdit {
+                                                width: 64px;
+                                                text: root.override-head;
+                                                placeholder-text: "auto";
+                                                accessible-label: "Printhead override, in dots";
+                                            }
+                                            Text {
+                                                text: "Pace ms";
+                                                color: Theme.ink-muted;
+                                                font-weight: 500;
+                                                vertical-alignment: center;
+                                                accessible-role: AccessibleRole.none;
+                                            }
+                                            pace-ov := LineEdit {
+                                                width: 60px;
+                                                text: root.override-pace;
+                                                placeholder-text: "auto";
+                                                accessible-label: "Write pace override, in milliseconds";
+                                            }
+                                            StudioButton {
+                                                compact: true;
+                                                text: root.edit-zero-counters ? "Zero cnt: on" : "Zero cnt: off";
+                                                primary: root.edit-zero-counters;
+                                                description: "toggles sending zeroed row counters for firmware bring-up";
+                                                clicked => { root.edit-zero-counters = !root.edit-zero-counters; }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            StudioButton {
+                                                horizontal-stretch: 1;
+                                                compact: true;
+                                                primary: true;
+                                                text: "Apply overrides";
+                                                description: "applies the selected flow, head width, pace and counter overrides";
+                                                clicked => {
+                                                    root.apply-overrides(
+                                                        root.edit-flow,
+                                                        head-ov.text,
+                                                        pace-ov.text,
+                                                        root.edit-zero-counters,
+                                                    );
+                                                }
+                                            }
+                                            StudioButton {
+                                                horizontal-stretch: 1;
+                                                compact: true;
+                                                text: "Reset overrides";
+                                                description: "clears all protocol, head, pace and model overrides back to automatic";
+                                                clicked => { root.reset-overrides(); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // --- Tab 2: Protocol log ---
+                    if root.tab == 2: VerticalLayout {
+                        vertical-stretch: 1;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: root.trace-summary;
+                                color: Theme.ink-muted;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                accessible-role: AccessibleRole.text;
+                                accessible-label: "Protocol log summary";
+                                accessible-value: root.trace-summary;
+                            }
+                            StudioButton {
+                                compact: true;
+                                text: "Refresh log";
+                                description: "reads the latest frames from the printer link";
+                                clicked => { root.refresh-trace(); }
+                            }
+                            StudioButton {
+                                compact: true;
+                                primary: true;
+                                text: "Copy log";
+                                description: "copies the protocol log to the clipboard";
+                                clicked => { root.copy-trace(); }
+                            }
+                        }
+                        Rectangle {
+                            vertical-stretch: 1;
+                            background: Theme.recessed-bg;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            border-radius: Theme.r-md;
+                            VerticalLayout {
+                                padding: 2px;
+                                TextEdit {
+                                    vertical-stretch: 1;
+                                    read-only: true;
+                                    wrap: no-wrap;
+                                    text: root.trace-text;
+                                    accessible-label: "Protocol log frames";
+                                }
+                            }
+                        }
+                    }
+
+                    if root.action-note != "": Rectangle {
+                        background: Theme.accent-tint;
+                        border-width: 1px;
+                        border-color: Theme.accent-border;
+                        border-radius: Theme.r-sm;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            Text {
+                                text: root.action-note;
+                                color: Theme.ink;
+                                wrap: word-wrap;
+                                accessible-role: AccessibleRole.text;
+                                accessible-label: "Printer action result";
+                                accessible-value: root.action-note;
+                                accessible-live-region: AccessibleLiveness.polite;
                             }
                         }
                     }
                 }
 
-                // --- Tab 2: Protocol log ---
-                if root.tab == 2: VerticalLayout {
-                    vertical-stretch: 1;
-                    spacing: 8px;
+                Divider {}
+
+                // Footer bar
+                Rectangle {
+                    background: Theme.surface-subtle;
+                    border-bottom-left-radius: Theme.r-lg;
+                    border-bottom-right-radius: Theme.r-lg;
                     HorizontalLayout {
-                        spacing: 8px;
-                        Text {
-                            text: root.trace-summary;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                            accessible-role: AccessibleRole.text;
-                            accessible-label: "Protocol log summary";
-                            accessible-value: root.trace-summary;
-                        }
-                        Button {
-                            text: "Refresh log";
-                            accessible-description: "reads the latest frames from the printer link";
-                            clicked => { root.refresh-trace(); }
-                        }
-                        Button {
-                            text: "Copy log";
-                            accessible-description: "copies the protocol log to the clipboard";
-                            clicked => { root.copy-trace(); }
-                        }
-                    }
-                    TextEdit {
-                        vertical-stretch: 1;
-                        read-only: true;
-                        wrap: no-wrap;
-                        text: root.trace-text;
-                        accessible-label: "Protocol log frames";
-                    }
-                }
-
-                if root.action-note != "": Text {
-                    text: root.action-note;
-                    wrap: word-wrap;
-                    accessible-role: AccessibleRole.text;
-                    accessible-label: "Printer action result";
-                    accessible-value: root.action-note;
-                    accessible-live-region: AccessibleLiveness.polite;
-                }
-
-                HorizontalLayout {
-                    alignment: end;
-                    close-btn := Button {
-                        text: "Close";
-                        accessible-description: "closes the printer and devices pane";
-                        clicked => {
-                            root.close();
-                            root.closed();
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        alignment: end;
+                        close-btn := StudioButton {
+                            text: "Close";
+                            primary: true;
+                            description: "closes the printer and devices pane";
+                            clicked => {
+                                root.close();
+                                root.closed();
+                            }
                         }
                     }
                 }

@@ -1,4 +1,5 @@
-import { Button, LineEdit, Palette, ProgressIndicator } from "std-widgets.slint";
+import { LineEdit, ProgressIndicator } from "std-widgets.slint";
+import { Theme, StudioButton, Divider } from "theme.slint";
 import { IssueRow, ChoiceRow } from "types.slint";
 
 // The print pane: what will print, why it could not, the printer link, and Print.
@@ -28,9 +29,9 @@ component ChoiceSlot {
     forward-focus: button;
     inner := HorizontalLayout {
         alignment: start;
-        button := Button {
+        button := StudioButton {
             text: root.choice.text;
-            accessible-description: root.choice.says;
+            description: root.choice.says;
             clicked => {
                 root.clicked();
             }
@@ -42,20 +43,27 @@ component ChoiceSlot {
 component StepArrow {
     in property <string> face;
     callback clicked();
-    width: 24px;
+    width: 26px;
     Rectangle {
         border-width: 1px;
-        border-radius: 4px;
-        border-color: Palette.border;
-        background: touch.pressed ? Palette.border : Palette.control-background;
+        border-radius: Theme.r-sm;
+        border-color: touch.has-hover ? Theme.border-strong : Theme.border;
+        background: touch.pressed
+            ? Theme.control-press
+            : touch.has-hover
+                ? Theme.control-hover
+                : Theme.control-bg;
         Text {
             text: root.face;
+            color: Theme.ink;
+            font-weight: 600;
             horizontal-alignment: center;
             vertical-alignment: center;
             accessible-role: AccessibleRole.none;
         }
     }
     touch := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
         clicked => {
             root.clicked();
         }
@@ -94,7 +102,7 @@ component DensityField {
         root.stepped(-1);
     }
     forward-focus: scope;
-    min-height: 24px;
+    min-height: 26px;
 
     scope := FocusScope {
         key-pressed(event) => {
@@ -110,15 +118,17 @@ component DensityField {
         }
 
         HorizontalLayout {
-            spacing: 2px;
+            spacing: 3px;
             Rectangle {
-                min-width: 32px;
-                border-width: 1px;
-                border-radius: 4px;
-                border-color: scope.has-focus ? Palette.accent-background : Palette.border;
-                background: Palette.control-background;
+                min-width: 34px;
+                border-width: scope.has-focus ? 2px : 1px;
+                border-radius: Theme.r-sm;
+                border-color: scope.has-focus ? Theme.accent : Theme.border;
+                background: Theme.control-bg;
                 Text {
                     text: root.value;
+                    font-weight: 600;
+                    color: Theme.ink;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                     // The spin button above says it.
@@ -126,7 +136,7 @@ component DensityField {
                 }
             }
             StepArrow {
-                face: "-";
+                face: "\u{2212}";
                 clicked => {
                     root.stepped(-1);
                 }
@@ -160,7 +170,7 @@ component TypeSlot {
     visible: root.used;
     min-width: root.used ? inner.min-width + 4px : 0px;
     max-width: root.used ? inner.preferred-width + 4px : 0px;
-    min-height: 24px;
+    min-height: 26px;
     accessible-role: AccessibleRole.radio-button;
     accessible-checkable: true;
     accessible-checked: root.checked;
@@ -174,15 +184,20 @@ component TypeSlot {
     Rectangle {
         x: 4px;
         width: Math.max(0px, parent.width - 4px);
-        border-width: scope.has-focus ? 1px : 0px;
-        border-color: Palette.accent-background;
-        border-radius: 4px;
+        background: touch.has-hover
+            ? Theme.control-hover
+            : (root.checked ? Theme.accent-tint : transparent);
+        border-width: scope.has-focus ? 1px : (root.checked ? 1px : 0px);
+        border-color: scope.has-focus
+            ? Theme.accent
+            : (root.checked ? Theme.accent-border : transparent);
+        border-radius: Theme.r-sm;
     }
     inner := HorizontalLayout {
         x: 4px;
         width: Math.max(0px, parent.width - 4px);
-        padding-left: 4px;
-        padding-right: 4px;
+        padding-left: 7px;
+        padding-right: 8px;
         spacing: 6px;
         VerticalLayout {
             alignment: center;
@@ -195,7 +210,7 @@ component TypeSlot {
                     height: parent.height;
                     source: @image-url("icons/circle-ring.svg");
                     image-fit: contain;
-                    colorize: Palette.foreground;
+                    colorize: root.checked ? Theme.accent : Theme.border-strong;
                 }
                 if root.checked: Image {
                     accessible-role: AccessibleRole.none;
@@ -205,19 +220,22 @@ component TypeSlot {
                     height: 6px;
                     source: @image-url("icons/circle-fill.svg");
                     image-fit: contain;
-                    colorize: Palette.foreground;
+                    colorize: Theme.accent;
                 }
             }
         }
         Text {
             text: root.face;
+            color: root.checked ? Theme.ink : Theme.ink-muted;
+            font-weight: root.checked ? 600 : 400;
             vertical-alignment: center;
             accessible-role: AccessibleRole.none;
         }
     }
-    TouchArea {
+    touch := TouchArea {
         x: 4px;
         width: Math.max(0px, parent.width - 4px);
+        mouse-cursor: MouseCursor.pointer;
         clicked => {
             root.chosen();
         }
@@ -281,6 +299,8 @@ component TypeGroup {
     HorizontalLayout {
         Text {
             text: "Label type";
+            color: Theme.ink-muted;
+            font-weight: 500;
             vertical-alignment: center;
             accessible-role: AccessibleRole.none;
         }
@@ -447,10 +467,13 @@ export component PreviewPane inherits PopupWindow {
     }
 
     Rectangle {
-        background: Palette.background;
+        background: Theme.surface-bg;
         border-width: 1px;
-        border-color: Palette.border;
-        border-radius: 4px;
+        border-color: Theme.border-strong;
+        border-radius: Theme.r-lg;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 6px;
+        drop-shadow-color: Theme.shadow-popup;
         accessible-role: AccessibleRole.groupbox;
         accessible-label: "Print";
 
@@ -475,69 +498,83 @@ export component PreviewPane inherits PopupWindow {
             layout := VerticalLayout {
                 padding: 16px;
                 spacing: 8px;
-                Text {
-                    text: "Print";
-                    font-weight: 600;
-                    // The group box already announces it.
-                    accessible-role: AccessibleRole.none;
-                }
-                Text {
-                    text: root.verdict;
-                    wrap: word-wrap;
-                    accessible-role: AccessibleRole.text;
-                    accessible-label: "Verdict";
-                    accessible-value: root.verdict;
-                    // Announced as the pane opens and whenever it changes: an edit
-                    // behind the pane, or a printer connecting, can change it.
-                    accessible-live-region: AccessibleLiveness.polite;
-                }
-                // Not live: the handshake's steps would be eleven announcements. The
-                // status line says what matters once (`printing`).
-                Text {
-                    text: root.step;
-                    wrap: word-wrap;
-                    color: Palette.foreground.transparentize(35%);
-                    accessible-role: AccessibleRole.text;
-                    accessible-label: "Printer link";
-                    accessible-value: root.step;
-                }
-                // In device pixels, as the canvas's plane is (canvas.slint): the size
-                // is the image's own, so fill is a one-to-one blit, and nearest
-                // neighbour keeps the dots square. Fitted by print.rs to the
-                // pane's width and to `image-room`, never squeezed here.
-                if root.plane-px-w > 0 && root.grey-px-w == 0: HorizontalLayout {
-                    alignment: center;
-                    Image {
-                        source: root.plane;
-                        width: root.plane-px-w * 1phx;
-                        height: root.plane-px-h * 1phx;
-                        image-fit: fill;
-                        image-rendering: pixelated;
-                        accessible-role: AccessibleRole.image;
-                        // What will print, or what is printing while a job runs.
-                        accessible-label: root.image-label;
-                        accessible-description: root.plane-says;
-                    }
-                }
-                // The dots over the grey they were cut from, the same size and with
-                // their left edges aligned, so a column of dots sits above its grey.
-                // The captions are for the eye: each image is named for itself, so
-                // a screen reader hears the dots first, then the grey, and no caption.
-                // In the single image's slot and no taller (print.rs, SPLIT_H). Each
-                // caption is as tall as its image, so a row is never taller than its
-                // image and `image-slot` is what the halves take.
-                if root.plane-px-w > 0 && root.grey-px-w > 0: HorizontalLayout {
-                    alignment: center;
-                    GridLayout {
-                        spacing: 8px;
-                        Row {
-                            Text {
-                                text: "Dots";
-                                width: 56px;
-                                height: root.plane-px-h * 1phx;
-                                vertical-alignment: center;
+
+                // Header row with icon badge, verdict, and link step
+                HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: start;
+                        Rectangle {
+                            width: 26px;
+                            height: 26px;
+                            border-radius: 6px;
+                            background: Theme.accent-tint;
+                            border-width: 1px;
+                            border-color: Theme.accent-border;
+                            accessible-role: AccessibleRole.none;
+                            Image {
+                                x: 6px;
+                                y: 6px;
+                                width: 14px;
+                                height: 14px;
+                                source: @image-url("icons/printer.svg");
+                                colorize: Theme.accent;
+                                image-fit: contain;
                                 accessible-role: AccessibleRole.none;
                             }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: "Print";
+                            font-weight: 600;
+                            color: Theme.ink;
+                            // The group box already announces it.
+                            accessible-role: AccessibleRole.none;
+                        }
+                        Text {
+                            text: root.verdict;
+                            color: Theme.ink;
+                            wrap: word-wrap;
+                            accessible-role: AccessibleRole.text;
+                            accessible-label: "Verdict";
+                            accessible-value: root.verdict;
+                            // Announced as the pane opens and whenever it changes: an edit
+                            // behind the pane, or a printer connecting, can change it.
+                            accessible-live-region: AccessibleLiveness.polite;
+                        }
+                        // Not live: the handshake's steps would be eleven announcements. The
+                        // status line says what matters once (`printing`).
+                        Text {
+                            text: root.step;
+                            wrap: word-wrap;
+                            color: Theme.ink-muted;
+                            accessible-role: AccessibleRole.text;
+                            accessible-label: "Printer link";
+                            accessible-value: root.step;
+                        }
+                    }
+                }
+
+                // Studio preview stage for single thermal-dot proof
+                if root.plane-px-w > 0 && root.grey-px-w == 0: Rectangle {
+                    background: Theme.mat-bg;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    border-radius: Theme.r-md;
+                    HorizontalLayout {
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        alignment: center;
+                        Rectangle {
+                            width: root.plane-px-w * 1phx;
+                            height: root.plane-px-h * 1phx;
+                            background: #ffffff;
+                            drop-shadow-blur: 8px;
+                            drop-shadow-offset-y: 2px;
+                            drop-shadow-color: Theme.shadow-card;
                             Image {
                                 source: root.plane;
                                 width: root.plane-px-w * 1phx;
@@ -545,52 +582,83 @@ export component PreviewPane inherits PopupWindow {
                                 image-fit: fill;
                                 image-rendering: pixelated;
                                 accessible-role: AccessibleRole.image;
+                                // What will print, or what is printing while a job runs.
                                 accessible-label: root.image-label;
                                 accessible-description: root.plane-says;
                             }
                         }
-                        Row {
-                            Text {
-                                text: "Greys";
-                                width: 56px;
-                                height: root.grey-px-h * 1phx;
-                                vertical-alignment: center;
-                                accessible-role: AccessibleRole.none;
+                    }
+                }
+
+                // Studio preview stage for split Dots / Greys comparison
+                if root.plane-px-w > 0 && root.grey-px-w > 0: Rectangle {
+                    background: Theme.mat-bg;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    border-radius: Theme.r-md;
+                    HorizontalLayout {
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        alignment: center;
+                        GridLayout {
+                            spacing: 8px;
+                            Row {
+                                Text {
+                                    text: "Dots";
+                                    color: Theme.ink-muted;
+                                    font-weight: 500;
+                                    width: 56px;
+                                    height: root.plane-px-h * 1phx;
+                                    vertical-alignment: center;
+                                    accessible-role: AccessibleRole.none;
+                                }
+                                Image {
+                                    source: root.plane;
+                                    width: root.plane-px-w * 1phx;
+                                    height: root.plane-px-h * 1phx;
+                                    image-fit: fill;
+                                    image-rendering: pixelated;
+                                    accessible-role: AccessibleRole.image;
+                                    accessible-label: root.image-label;
+                                    accessible-description: root.plane-says;
+                                }
                             }
-                            Image {
-                                source: root.grey;
-                                width: root.grey-px-w * 1phx;
-                                height: root.grey-px-h * 1phx;
-                                image-fit: fill;
-                                image-rendering: pixelated;
-                                accessible-role: AccessibleRole.image;
-                                accessible-label: "Greys, before dots";
-                                accessible-description: root.grey-says;
+                            Row {
+                                Text {
+                                    text: "Greys";
+                                    color: Theme.ink-muted;
+                                    font-weight: 500;
+                                    width: 56px;
+                                    height: root.grey-px-h * 1phx;
+                                    vertical-alignment: center;
+                                    accessible-role: AccessibleRole.none;
+                                }
+                                Image {
+                                    source: root.grey;
+                                    width: root.grey-px-w * 1phx;
+                                    height: root.grey-px-h * 1phx;
+                                    image-fit: fill;
+                                    image-rendering: pixelated;
+                                    accessible-role: AccessibleRole.image;
+                                    accessible-label: "Greys, before dots";
+                                    accessible-description: root.grey-says;
+                                }
                             }
                         }
                     }
                 }
+
                 Text {
                     text: root.facts;
+                    color: Theme.ink-muted;
+                    font-weight: 500;
                     wrap: word-wrap;
                     accessible-role: AccessibleRole.text;
                     accessible-label: "Size and sending";
                     accessible-value: root.facts;
                 }
-                // A list of items, as the canvas's elements are (canvas.slint): each
-                // row is a Tab stop, through a FocusScope that takes no pointer events,
-                // so a screen reader can go through them one by one. The first part
-                // of the pane that gives way when the window is short, and the image
-                // the second: the list scrolls, and a row the keyboard reaches is
-                // scrolled into view, with an animated scroll from Slint 1.19
-                // (i-slint-core 1.19 window.rs:1645-1648), and Tab still stops on a
-                // row the scroll has clipped (window.rs:1728-1731).
-                //
-                // Hidden while a printer is chosen: four choices and the list at its
-                // least are taller than the room the default window leaves, and the
-                // choices cannot scroll without hiding one. The verdict still counts
-                // the issues, and the list comes back, from the same rows, once the
-                // choice is made or cancelled.
+
+                // Issue list with semantic severity rail (crimson refused / amber warning / cobalt note)
                 if root.issues.length > 0 && root.choices.length == 0: Flickable {
                     vertical-stretch: 1;
                     min-height: Math.min(list.preferred-height, 64px);
@@ -605,20 +673,48 @@ export component PreviewPane inherits PopupWindow {
                         accessible-label: "Issues";
                         accessible-item-count: root.issues.length;
                         VerticalLayout {
-                            spacing: 2px;
+                            spacing: 3px;
                             for issue[i] in root.issues: Rectangle {
-                                border-width: row-focus.has-focus ? 1px : 0px;
-                                border-color: Palette.accent-background;
+                                background: issue.tone == 2
+                                    ? Theme.danger-tint
+                                    : issue.tone == 1
+                                        ? Theme.warn-tint
+                                        : Theme.surface-subtle;
+                                border-radius: Theme.r-sm;
+                                border-width: row-focus.has-focus ? 1.5px : 1px;
+                                border-color: row-focus.has-focus
+                                    ? Theme.accent
+                                    : issue.tone == 2
+                                        ? Theme.danger-border
+                                        : issue.tone == 1
+                                            ? Theme.warn-border
+                                            : Theme.border-subtle;
                                 accessible-role: AccessibleRole.list-item;
                                 accessible-item-index: i;
                                 accessible-label: issue.text;
                                 accessible-value: issue.text;
                                 forward-focus: row-focus;
                                 HorizontalLayout {
-                                    padding: 2px;
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    padding-top: 3px;
+                                    padding-bottom: 3px;
+                                    spacing: 8px;
+                                    Rectangle {
+                                        width: 3px;
+                                        border-radius: 2px;
+                                        background: issue.tone == 2
+                                            ? Theme.danger
+                                            : issue.tone == 1
+                                                ? Theme.warn
+                                                : Theme.accent;
+                                        accessible-role: AccessibleRole.none;
+                                    }
                                     Text {
                                         text: issue.text;
+                                        color: Theme.ink;
                                         wrap: word-wrap;
+                                        horizontal-stretch: 1;
                                         accessible-role: AccessibleRole.none;
                                     }
                                 }
@@ -636,6 +732,7 @@ export component PreviewPane inherits PopupWindow {
                         }
                     }
                 }
+
                 VerticalLayout {
                     spacing: 4px;
                     choice0 := ChoiceSlot {
@@ -659,57 +756,71 @@ export component PreviewPane inherits PopupWindow {
                         clicked => { root.choose(3); }
                     }
                 }
+
                 // CSV row browser and loader, shown only when the label has a CSV
                 // binding, a loaded CSV, or row placeholders like `{sku}`.
-                if root.csv-shown: HorizontalLayout {
-                    spacing: 6px;
-                    Text {
-                        text: root.csv-says;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                        overflow: elide;
-                        accessible-role: AccessibleRole.text;
-                        accessible-label: "CSV data";
-                        accessible-value: root.csv-says;
-                    }
-                    if root.csv-can-prev: Button {
-                        text: "\u{2039} Row";
-                        accessible-label: "Previous row";
-                        accessible-description: "previews the previous CSV row";
-                        clicked => { root.csv-step(-1); }
-                    }
-                    if root.csv-can-next: Button {
-                        text: "Row \u{203a}";
-                        accessible-label: "Next row";
-                        accessible-description: "previews the next CSV row";
-                        clicked => { root.csv-step(1); }
-                    }
-                    Button {
-                        text: "Load CSV\u{2026}";
-                        accessible-label: "Load CSV";
-                        accessible-description: "chooses a CSV file to preview and print rows from";
-                        clicked => { root.csv-load(); }
-                    }
-                    if root.csv-can-clear: Button {
-                        text: "Clear CSV";
-                        accessible-label: "Clear CSV";
-                        accessible-description: "unloads the chosen CSV file";
-                        clicked => { root.csv-clear(); }
+                if root.csv-shown: Rectangle {
+                    background: Theme.surface-subtle;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    border-radius: Theme.r-md;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 8px;
+                        padding-top: 6px;
+                        padding-bottom: 6px;
+                        spacing: 6px;
+                        Text {
+                            text: root.csv-says;
+                            color: Theme.ink;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                            accessible-role: AccessibleRole.text;
+                            accessible-label: "CSV data";
+                            accessible-value: root.csv-says;
+                        }
+                        if root.csv-can-prev: StudioButton {
+                            compact: true;
+                            text: "\u{2039} Row";
+                            label: "Previous row";
+                            description: "previews the previous CSV row";
+                            clicked => { root.csv-step(-1); }
+                        }
+                        if root.csv-can-next: StudioButton {
+                            compact: true;
+                            text: "Row \u{203a}";
+                            label: "Next row";
+                            description: "previews the next CSV row";
+                            clicked => { root.csv-step(1); }
+                        }
+                        StudioButton {
+                            compact: true;
+                            text: "Load CSV\u{2026}";
+                            label: "Load CSV";
+                            description: "chooses a CSV file to preview and print rows from";
+                            clicked => { root.csv-load(); }
+                        }
+                        if root.csv-can-clear: StudioButton {
+                            compact: true;
+                            text: "Clear CSV";
+                            label: "Clear CSV";
+                            description: "unloads the chosen CSV file";
+                            clicked => { root.csv-clear(); }
+                        }
                     }
                 }
-                // The density and the label type, shown with Print and gone otherwise:
-                // before a printer is connected, while found printers are offered,
-                // while closing and during a job, when the facts line says what
-                // applies. Before the button row in the tree, so Shift+Tab from Close
-                // still reaches Print, Copies and Disconnect first. The label types go
-                // under the density when the pane is too narrow for both on one line.
+
+                // The density and the label type, shown with Print and gone otherwise.
                 if root.settings-shown: FlexboxLayout {
-                    spacing-horizontal: 32px;
+                    spacing-horizontal: 28px;
                     spacing-vertical: 4px;
                     HorizontalLayout {
                         spacing: 8px;
                         Text {
                             text: "Density";
+                            color: Theme.ink-muted;
+                            font-weight: 500;
                             vertical-alignment: center;
                             // The spin button is named for it.
                             accessible-role: AccessibleRole.none;
@@ -729,7 +840,7 @@ export component PreviewPane inherits PopupWindow {
                         Text {
                             text: root.density-range;
                             vertical-alignment: center;
-                            color: Palette.foreground.transparentize(35%);
+                            color: Theme.ink-subtle;
                             // The spin button's description says it.
                             accessible-role: AccessibleRole.none;
                         }
@@ -742,16 +853,14 @@ export component PreviewPane inherits PopupWindow {
                         }
                     }
                 }
-                // Not live, and never a Tab stop: the status line says a job's start,
-                // a stop, a close held for it and its end, and nothing between. The
-                // bar is never indeterminate: its value is labels printed, and the
-                // printer's own percentages are the words beside it.
+
+                // Job progress strip while a print runs
                 if root.job-shown: HorizontalLayout {
-                    spacing: 8px;
+                    spacing: 10px;
                     VerticalLayout {
                         alignment: center;
                         ProgressIndicator {
-                            width: 120px;
+                            width: 128px;
                             height: 6px;
                             progress: root.job-done;
                             accessible-label: "Print job";
@@ -760,6 +869,7 @@ export component PreviewPane inherits PopupWindow {
                     }
                     Text {
                         text: root.job-says;
+                        color: Theme.ink;
                         wrap: word-wrap;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
@@ -768,17 +878,20 @@ export component PreviewPane inherits PopupWindow {
                         accessible-value: root.job-says;
                     }
                 }
+
+                Divider {}
+
                 HorizontalLayout {
                     spacing: 8px;
                     alignment: end;
                     // Connect, Stop waiting, Cancel or Disconnect, and hidden while a
                     // link is closing or broken. Styled as the primary button only
                     // when it is Connect, so Return in the pane never disconnects.
-                    primary-button := Button {
+                    primary-button := StudioButton {
                         text: root.primary;
                         primary: root.primary-default;
                         visible: root.primary-shown;
-                        accessible-description: root.primary-says;
+                        description: root.primary-says;
                         clicked => {
                             root.act(0);
                         }
@@ -792,9 +905,11 @@ export component PreviewPane inherits PopupWindow {
                         min-width: root.copies-shown ? copies-row.min-width : 0px;
                         max-width: root.copies-shown ? copies-row.preferred-width : 0px;
                         copies-row := HorizontalLayout {
-                            spacing: 4px;
+                            spacing: 6px;
                             Text {
                                 text: "Copies";
+                                color: Theme.ink-muted;
+                                font-weight: 500;
                                 vertical-alignment: center;
                                 // The field is named for it.
                                 accessible-role: AccessibleRole.none;
@@ -823,20 +938,20 @@ export component PreviewPane inherits PopupWindow {
                         horizontal-stretch: 0;
                         min-width: root.print-shown ? job-button.min-width : 0px;
                         max-width: root.print-shown ? job-button.preferred-width : 0px;
-                        job-button := Button {
+                        job-button := StudioButton {
                             text: root.print-face;
-                            accessible-description: root.print-says;
+                            description: root.print-says;
                             clicked => {
                                 root.act(2);
                             }
                         }
                     }
-                    close-button := Button {
+                    close-button := StudioButton {
                         text: "Close";
                         primary: !root.primary-default;
                         // What the label costs, so the button the keyboard lands on
                         // once connected reads the figures the pane shows.
-                        accessible-description: root.close-says;
+                        description: root.close-says;
                         clicked => {
                             root.close();
                             root.act(1);
